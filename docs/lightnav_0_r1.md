@@ -183,6 +183,13 @@ DeepStack GELU, the second projection and pooling in current-window order.
 This keeps the steady cache hit/miss count at `4/1`.
 The shared eager FP16 Qwen3-VL adapter handles both halves of the DeepStack merger.
 
+To compare against a BF16 reference using FP16 weights and KV cache, pass
+`--stable-vision-cache --bf16-logits`. This rounds the scores to BF16 before
+greedy token selection. To study Text accumulation independently, `--text-acc32`
+selects FP32 accumulation at model load time. The episode runner, PTQ evaluator
+and WebSocket server support both options. Offline reports record `bf16_logits`
+and `text_linear_acc32`.
+
 ## Evaluate customer PTQ episodes
 
 The following command runs the real sliding window from the first frame of

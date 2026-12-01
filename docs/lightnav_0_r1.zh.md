@@ -162,6 +162,11 @@ DeepStack 第一次线性投影的输出。每步只对缺失 tubelet 运行 ViT
 输入形状，历史 ViT 的稳态命中/缺失仍为 `4/1`。
 缓存前后的 DeepStack 合并由 Qwen3-VL 的共享 eager FP16 路径实现。
 
+与客户 BF16 输出对齐时，可用 `--stable-vision-cache --bf16-logits`。每步按 BF16 对分数
+舍入后选取 token，Vision、Text 权重和 KV 缓存按 FP16 配置执行。测试 Text 累加精度时，
+可单独使用 `--text-acc32` 在加载时启用 FP32 累加。单段推理、PTQ 评测和 WebSocket
+服务支持这两个选项，离线报告记录 `bf16_logits` 和 `text_linear_acc32`。
+
 ## 客户 PTQ 数据离线评测
 
 下面的命令对每个 episode 从第一帧开始运行真实滑窗，并逐帧比较 `action.json` 中原始

@@ -92,6 +92,8 @@ def main(argv=None) -> int:
     parser.add_argument("--episode-limit", type=int)
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument("--vision-acc32", action="store_true")
+    parser.add_argument("--text-acc32", action="store_true", help="use FP32 accumulation in Text linear layers")
+    parser.add_argument("--bf16-logits", action="store_true", help="round logits to BF16 before greedy selection")
     parser.add_argument("--recompute-vision", action="store_true", help="run Vision on the whole current window in one request")
     parser.add_argument("--stable-vision-cache", action="store_true", help="cache FP16 DeepStack features before GELU")
     parser.add_argument("--warmup-startup-graphs", action="store_true")
@@ -163,12 +165,13 @@ def main(argv=None) -> int:
     )
     bundle.recompute_vision = args.recompute_vision
     bundle.stable_vision_cache = args.stable_vision_cache
+    bundle.bf16_logits = args.bf16_logits
     if args.warmup_startup_graphs:
         inference.reserve_episode_graph_arenas()
     model = RPUModelForConditionalGeneration.from_pretrained(
         checkpoint, dtype=torch.float16, device="rpu",
         rpu_execution={
-            "prefill": {"fast_replay": True},
+            "prefill": {"fast_replay": True, "linear_acc32": args.text_acc32},
             "vision": {"linear_acc32": args.vision_acc32},
         },
         local_files_only=True, trust_remote_code=False,
@@ -267,6 +270,8 @@ def main(argv=None) -> int:
         "frames": total_frames,
         "history_frames": HISTORY_FRAMES,
         "output_tokens": OUTPUT_TOKENS,
+        "text_linear_acc32": args.text_acc32,
+        "bf16_logits": args.bf16_logits,
         "reference": "customer action.json from original LightNav-0",
         "accuracy": {
             "exact_5_tokens": exact_sequences,

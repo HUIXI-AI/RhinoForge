@@ -371,21 +371,26 @@ def _generate_five(
     model, input_ids, prefill: dict[str, Any], cache,
     draft_tokens: list[int] | None = None,
     timing: dict[str, Any] | None = None,
+    *, bf16_logits: bool = False,
 ):
     import torch
 
     def next_token(logits, step=0):
         from rpu_backend.api import greedy_token_ids
 
+        candidates = None
         if getattr(model, "_rpu_lightnav_constrained_head_enabled", False):
             candidates = model._rpu_lightnav_position_token_ids[step]
-            scores = logits[..., : candidates.numel()]
+            logits = logits[..., : candidates.numel()]
             biases = getattr(model, "_rpu_lightnav_position_logit_biases", None)
             if biases is not None:
-                scores = scores + biases[step]
-            token = greedy_token_ids(scores)
-            return candidates.index_select(0, token.reshape(-1)).reshape(token.shape)
-        return greedy_token_ids(logits)
+                logits = logits + biases[step]
+        if bf16_logits:
+            logits = logits.to("cpu", dtype=torch.bfloat16)
+        token = greedy_token_ids(logits)
+        if candidates is not None:
+            token = candidates.index_select(0, token.reshape(-1)).reshape(token.shape)
+        return token
 
     if input_ids.shape[1] + OUTPUT_TOKENS > cache.max_seq_len:
         raise RuntimeError("LightNav prompt outgrew the stable RPU KV cache")
@@ -435,7 +440,7 @@ def _generate_five(
         text_graphs = model.model.language_model._rpu_text_graph_cache
         text_graphs.clear()
         generated, prefill_ms, decode_ms, _ = _generate_five(
-            model, input_ids, prefill, cache, timing=timing,
+            model, input_ids, prefill, cache, timing=timing, bf16_logits=bf16_logits,
         )
         text_graphs.clear()
         return generated, verify_ms + prefill_ms, decode_ms, False
@@ -572,6 +577,7 @@ def _run_request(
         lm_cache,
         draft_tokens,
         generation_parts,
+        bf16_logits=getattr(bundle, "bf16_logits", False),
     )
     result = {
         "offset": offset,

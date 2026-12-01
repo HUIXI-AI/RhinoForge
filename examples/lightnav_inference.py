@@ -134,14 +134,14 @@ def load_processor(checkpoint):
 
 
 @contextmanager
-def open_model(checkpoint, constrained_head, vision_acc32=False):
+def open_model(checkpoint, constrained_head, vision_acc32=False, *, text_acc32=False):
     import torch
     from rpu_backend.api import RPUCache, RPUModelForConditionalGeneration
 
     model = RPUModelForConditionalGeneration.from_pretrained(
         checkpoint, dtype=torch.float16, device="rpu",
         rpu_execution={
-            "prefill": {"fast_replay": True},
+            "prefill": {"fast_replay": True, "linear_acc32": text_acc32},
             "vision": {"linear_acc32": vision_acc32},
         },
         local_files_only=True, trust_remote_code=False,
@@ -270,6 +270,8 @@ def main(argv=None) -> int:
     parser.add_argument("--constrained-head", action="store_true", help="use the action-token allowlist")
     parser.add_argument("--history-draft", action="store_true", help="verify the previous output as a draft")
     parser.add_argument("--vision-acc32", action="store_true", help="use FP32 accumulation in Vision linear layers")
+    parser.add_argument("--text-acc32", action="store_true", help="use FP32 accumulation in Text linear layers")
+    parser.add_argument("--bf16-logits", action="store_true", help="round logits to BF16 before greedy selection")
     parser.add_argument("--recompute-vision", action="store_true", help="run Vision on the whole current window in one request")
     parser.add_argument("--stable-vision-cache", action="store_true", help="cache FP16 DeepStack features before GELU")
     parser.add_argument("--decode-actions", action="store_true", help="include official RVQ waypoints and tracking responses")
@@ -320,13 +322,15 @@ def main(argv=None) -> int:
     processor, data_processor, bundle = load_processor(checkpoint)
     bundle.recompute_vision = args.recompute_vision
     bundle.stable_vision_cache = args.stable_vision_cache
+    bundle.bf16_logits = args.bf16_logits
     if args.decode_actions:
         decode = tracking_decoder(checkpoint, processor.tokenizer, bundle.predict_horizon)
     # Decode every image before loading device weights, so corrupt inputs fail early.
     frames = load_frames(paths, tuple(bundle.video_size))
     if args.warmup_startup_graphs:
         reserve_episode_graph_arenas()
-    with open_model(checkpoint, args.constrained_head, args.vision_acc32) as (model, lm_cache):
+    with open_model(checkpoint, args.constrained_head, args.vision_acc32,
+                    text_acc32=args.text_acc32) as (model, lm_cache):
         vision_cache = VitTubeletCache(max_entries=benchmark.VISION_CACHE_ENTRIES, store_device="cpu")
         graph_cache = model.model.language_model._rpu_text_graph_cache
         warmup_ms = None
@@ -351,6 +355,8 @@ def main(argv=None) -> int:
             "output_tokens": benchmark.OUTPUT_TOKENS,
             "history_frames": args.history_frames,
             "recompute_vision": args.recompute_vision,
+            "text_linear_acc32": args.text_acc32,
+            "bf16_logits": args.bf16_logits,
             "stable_vision_cache": args.stable_vision_cache,
             "lm_head": "action_allowlist" if args.constrained_head else "full_vocabulary",
             "decode_mode": "verified_history_draft" if args.history_draft else "serial",

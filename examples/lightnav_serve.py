@@ -94,8 +94,10 @@ async def serve(args):
     processor, data_processor, bundle = inference.load_processor(args.checkpoint)
     bundle.recompute_vision = args.recompute_vision
     bundle.stable_vision_cache = args.stable_vision_cache
+    bundle.bf16_logits = args.bf16_logits
     decode = inference.tracking_decoder(args.checkpoint, processor.tokenizer, bundle.predict_horizon)
-    with inference.open_model(args.checkpoint, True, args.vision_acc32) as (model, lm_cache):
+    with inference.open_model(args.checkpoint, True, args.vision_acc32,
+                              text_acc32=args.text_acc32) as (model, lm_cache):
         service = TrackingService(
             model, processor, data_processor, bundle, lm_cache, decode, args.history_frames,
         )
@@ -112,6 +114,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8050)
     parser.add_argument("--history-frames", default=9, type=int, choices=range(10), metavar="0..9")
     parser.add_argument("--vision-acc32", action="store_true", help="use FP32 accumulation in Vision linear layers")
+    parser.add_argument("--text-acc32", action="store_true", help="use FP32 accumulation in Text linear layers")
+    parser.add_argument("--bf16-logits", action="store_true", help="round logits to BF16 before greedy selection")
     parser.add_argument("--recompute-vision", action="store_true", help="run Vision on the whole current window in one request")
     parser.add_argument("--stable-vision-cache", action="store_true", help="cache FP16 DeepStack features before GELU")
     args = parser.parse_args(argv)

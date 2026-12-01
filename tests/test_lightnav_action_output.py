@@ -11,6 +11,63 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import lightnav_inference as inference
 
 
+@pytest.mark.parametrize("text_acc32", [False, True])
+def test_lightnav_model_binds_text_accumulation_before_device_install(monkeypatch, text_acc32):
+    import rpu_backend.api as api
+    from rpu_backend.adapters import qwen3_vl
+
+    observed = []
+    owner = SimpleNamespace(close=lambda: observed.append("closed"))
+    model = SimpleNamespace(
+        model=SimpleNamespace(language_model=object()),
+        _qwen3_vl_retirement_owner=owner,
+    )
+
+    def load(_checkpoint, **kwargs):
+        observed.append(kwargs["rpu_execution"])
+        return model
+
+    monkeypatch.setattr(api.RPUModelForConditionalGeneration, "from_pretrained", load)
+    monkeypatch.setattr(api.RPUCache, "from_model", lambda *_args, **_kwargs: "kv")
+    monkeypatch.setattr(qwen3_vl, "_is_retirement_owner", lambda actual, bound: actual is owner and bound is model)
+
+    with inference.open_model("fp16", False, text_acc32=text_acc32) as opened:
+        assert opened == (model, "kv")
+        assert observed == [{
+            "prefill": {"fast_replay": True, "linear_acc32": text_acc32},
+            "vision": {"linear_acc32": False},
+        }]
+    assert observed[-1] == "closed"
+
+
+@pytest.mark.parametrize("bf16_logits, selected", [(False, 11), (True, 10)])
+def test_lightnav_decode_can_match_bf16_logit_tie_breaking(monkeypatch, bf16_logits, selected):
+    import torch
+
+    original_to = torch.Tensor.to
+
+    def to(tensor, device, *args, **kwargs):
+        return tensor if device == "rpu" else original_to(tensor, device, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    monkeypatch.setattr(torch.ops.rpu, "causal_decoder_set_lightnav_head_index", lambda *_: None, raising=False)
+    logits = torch.tensor([[[1.0, 1.0009765625, 100.0]]], dtype=torch.float16)
+
+    class Model:
+        _rpu_lightnav_constrained_head_enabled = True
+        _rpu_lightnav_position_token_ids = [torch.tensor([10, 11])] * 5
+        model = SimpleNamespace(language_model=SimpleNamespace(_rpu_decoder_handle=1))
+
+        def __call__(self, **kwargs):
+            return SimpleNamespace(logits=logits)
+
+    cache = SimpleNamespace(max_seq_len=16, reset_to_position=lambda _: None)
+    tokens, _, _, _ = inference.benchmark._generate_five(
+        Model(), torch.tensor([[1, 2]]), {}, cache, bf16_logits=bf16_logits,
+    )
+    assert tokens == [selected] * 5
+
+
 def test_tracking_frame_passes_decoded_actions_to_simulator(monkeypatch):
     protocol = ModuleType("lightnav.serving.protocol")
     protocol.actions_payload = lambda points, step: {"actions": points, "step": step}

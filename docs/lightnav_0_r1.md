@@ -151,6 +151,38 @@ resizing of all images.
 condition of the performance result below. Applications that use full-vocabulary
 decoding must validate output and performance separately.
 
+For FP16 tracking, `--decode-actions` also returns the checkpoint's decoded
+waypoints, stop and visibility flags, and an upstream-compatible response per
+frame at `inferences[i].response`. Each waypoint is robot-local
+`[forward_m, lateral_left_m, yaw_ccw_rad]`.
+
+For closed-loop simulation, install the upstream `websockets` dependency and run:
+
+```bash
+python examples/lightnav_serve.py \
+  --checkpoint /path/to/LightNav-0-FP16 \
+  --lightnav-source /path/to/LightNav-0-source \
+  --host 127.0.0.1 --port 8050
+```
+
+The client sends `login`, `reset` at each episode boundary, and a numbered
+`next` request with the current RGB image and instruction. Read `data.actions`
+after checking the response sequence and status. The R1 service runs one
+inference at a time. Each connection has its own frame history and Vision cache.
+
+For FP16 accuracy comparisons, pass `--recompute-vision` to the episode
+runner, PTQ evaluator, or WebSocket server. It runs all tubelets in the
+current window in a single Vision request to reduce variation from grouping
+cached and uncached tubelets. The input history and serial text decode use
+the same 9+1 profile. The steady Vision cache hit/miss count is `0/5`.
+
+Use `--stable-vision-cache` to retain the historical Vision cache on FP16.
+It caches the main Vision features and the outputs of the first DeepStack
+projection. Each request runs ViT only for missed tubelets, then applies
+DeepStack GELU, the second projection and pooling in current-window order.
+This keeps the steady cache hit/miss count at `4/1`.
+The shared eager FP16 Qwen3-VL adapter handles both halves of the DeepStack merger.
+
 ## Evaluate customer PTQ episodes
 
 The following command runs the real sliding window from the first frame of
@@ -170,7 +202,8 @@ patterns, and median, mean, and P95 timings for Prepare, Vision, Prefill,
 Decode 5, and the complete frame. The
 first nine frames grow the available history. Steady timing starts at zero-based
 `frame_index=10` (the eleventh image), after excluding the first full-window
-Graph build at `frame_index=9`. The offline 4 Hz
+Graph build at `frame_index=9`. The `accuracy.by_history_phase` field reports
+the sample and match counts for each of those three groups. The offline 4 Hz
 gate is a steady mean frame time no greater than 250 ms. With a 91% original
 closed-loop success rate and an allowed drop of eight percentage points, the
 quantized model must reach at least 83% in closed-loop simulation. Offline token

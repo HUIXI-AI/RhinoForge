@@ -92,6 +92,7 @@ def main(argv=None) -> int:
     parser.add_argument("--episode-limit", type=int)
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument("--vision-acc32", action="store_true")
+    parser.add_argument("--warmup-startup-graphs", action="store_true")
     args = parser.parse_args(argv)
     if args.episode_limit is not None and args.episode_limit < 1:
         parser.error("--episode-limit must be positive")
@@ -158,6 +159,8 @@ def main(argv=None) -> int:
     bundle = _make_bundle(
         None, processor, data_processor, torch.device("cpu"), placeholder_positions, params,
     )
+    if args.warmup_startup_graphs:
+        inference.reserve_episode_graph_arenas()
     model = RPUModelForConditionalGeneration.from_pretrained(
         checkpoint, dtype=torch.float16, device="rpu",
         rpu_execution={
@@ -177,7 +180,9 @@ def main(argv=None) -> int:
     exact_sequences = 0
     matching_tokens = [0] * OUTPUT_TOKENS
     all_timings = []
+    startup_timings = []
     steady_timings = []
+    warmups = []
     steady_cache_patterns = {}
     mismatches = []
     try:
@@ -186,11 +191,20 @@ def main(argv=None) -> int:
                 parse_action_tokens(row.get("raw_text"), vocabulary) for row in actions
             ]
             frames = inference.load_frames(images, tuple(bundle.video_size))
+            if args.warmup_startup_graphs:
+                warmup_ms = inference.prepare_episode_graphs(
+                    model, processor, data_processor, bundle, instruction, lm_cache,
+                    startup_frames=min(len(frames), HISTORY_FRAMES + 1),
+                )
+                warmups.append({"episode": path.name, "ms": round(warmup_ms, 3)})
             results = inference.infer_episode(
                 model, processor, data_processor, bundle, frames, instruction,
                 VitTubeletCache(max_entries=benchmark.VISION_CACHE_ENTRIES, store_device="cpu"),
                 lm_cache, [image.name for image in images], history_frames=HISTORY_FRAMES,
-                prefill_graph_cache=model.model.language_model._rpu_text_graph_cache,
+                prefill_graph_cache=(
+                    None if args.warmup_startup_graphs
+                    else model.model.language_model._rpu_text_graph_cache
+                ),
                 progress=False,
             )
             for frame_index, (actual, expected) in enumerate(zip(results, references)):
@@ -210,6 +224,8 @@ def main(argv=None) -> int:
                     steady_timings.append(timing)
                     pattern = f"{actual['cache_hits']}/{actual['cache_misses']}"
                     steady_cache_patterns[pattern] = steady_cache_patterns.get(pattern, 0) + 1
+                else:
+                    startup_timings.append(timing)
             print(
                 f"[{episode_number}/{len(episode_rows)}] {path.name}: "
                 f"frames={len(results)} exact={sum(result['token_ids'] == reference for result, reference in zip(results, references))}",
@@ -223,6 +239,9 @@ def main(argv=None) -> int:
             raise RuntimeError("Qwen3-VL teardown lost its actual composite retirement owner")
         owner.close()
 
+    startup = summarize_timings(startup_timings)
+    startup["frame_total_max_ms"] = round(max(row["frame_total"] for row in startup_timings), 3)
+    startup["frames_over_250_ms"] = sum(row["frame_total"] > 250.0 for row in startup_timings)
     steady = summarize_timings(steady_timings)
     report = {
         "schema": 1,
@@ -240,6 +259,7 @@ def main(argv=None) -> int:
         },
         "timing_ms": {
             "all_frames": summarize_timings(all_timings),
+            "startup_frames": startup,
             "steady_full_windows": steady,
         },
         "vision_cache": {
@@ -255,11 +275,14 @@ def main(argv=None) -> int:
             "closed_loop_evaluated": False,
         },
         "notes": [
-            "Beginning frames use all available history; steady timing starts at frame_index=10 after the first full-window Graph build.",
+            "Beginning frames use all available history; steady timing starts at frame_index=10 after the first full-window request.",
             "Offline token agreement is a regression metric and does not replace closed-loop simulation.",
             "Model loading and initial per-episode JPEG decode/resize are excluded from frame timings.",
         ],
     }
+    if warmups:
+        report["startup_graph_warmup_ms"] = warmups
+        report["notes"].append("Startup graph warmup has its own timer before frame 0.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"wrote report to {output_path}")

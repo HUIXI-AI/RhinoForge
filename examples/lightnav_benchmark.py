@@ -196,10 +196,9 @@ def _cache_vision(
         miss_grid = torch.tensor(miss_grid_rows, dtype=torch.long)
         vit_started = time.perf_counter()
         with torch.no_grad():
-            output = model.model.visual(
-                torch.cat([unit["pixels"] for unit in vit_units]),
-                grid_thw=miss_grid,
-            )
+            pixel_batch = (vit_units[0]["pixels"].contiguous() if len(vit_units) == 1
+                           else torch.cat([unit["pixels"] for unit in vit_units]))
+            output = model.model.visual(pixel_batch, grid_thw=miss_grid)
         base = output.pooler_output.detach().to("cpu", dtype=torch.float16)
         deepstack = [
             value.detach().to("cpu", dtype=torch.float16)
@@ -286,13 +285,16 @@ def _cache_vision(
                 del pending[key]
                 _put_pooled_tubelet(cache, key, pooled_unit)
             pooled_units.append(pooled_unit)
-        pooled = torch.cat([value[0] for value in pooled_units], dim=0)
         pooled_grid = pooled_units[0][1].clone()
         pooled_grid[0, 0] = tubelets
-        pooled_deepstack = [
-            torch.cat([value[2][layer] for value in pooled_units], dim=0)
-            for layer in range(3)
-        ]
+        if len(pooled_units) == 1:
+            pooled, _, pooled_deepstack = pooled_units[0]
+        else:
+            pooled = torch.cat([value[0] for value in pooled_units], dim=0)
+            pooled_deepstack = [
+                torch.cat([value[2][layer] for value in pooled_units], dim=0)
+                for layer in range(3)
+            ]
         if pooled_deepstack is None or len(pooled_deepstack) != 3:
             raise RuntimeError("LightNav ViT must return three DeepStack levels")
         base_parts.append(pooled.contiguous())

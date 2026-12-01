@@ -59,6 +59,42 @@ def load_frames(paths, video_size):
     return frames
 
 
+def reserve_episode_graph_arenas():
+    """Reserve room for startup graphs before loading the device model."""
+    from rpu_backend.graph import GraphRuntimePolicy
+
+    if not GraphRuntimePolicy.from_environment(graph_arena_count=16).prepare_arenas():
+        raise RuntimeError("startup graph warmup requires R1 graph arena reservation")
+
+
+def prepare_episode_graphs(model, processor, data_processor, bundle, instruction,
+                           lm_cache, *, startup_frames=10):
+    """Prepare growing-window graphs before serving frames with this instruction."""
+    if type(startup_frames) is not int or not 1 <= startup_frames <= 10:
+        raise ValueError("startup graph warmup supports one to ten frames")
+    import torch
+    from lightnav.inference.vit_cache import VitTubeletCache
+
+    started = time.perf_counter()
+    model.model.language_model._rpu_text_graph_cache.clear()
+    bundle.slowfast_tiers = None
+    dummy = torch.zeros((startup_frames, 3, *bundle.video_size), dtype=torch.float32)
+    private_cache = VitTubeletCache(
+        max_entries=benchmark.VISION_CACHE_ENTRIES, store_device="cpu",
+    )
+    try:
+        for history in range(startup_frames):
+            benchmark._run_request(
+                model, processor, data_processor, bundle, private_cache,
+                dummy, history, 0, instruction, lm_cache,
+            )
+        for future in getattr(private_cache, "_rpu_pending_pooled_tubelets", {}).values():
+            future.result()
+    finally:
+        lm_cache.reset_to_position(0)
+    return (time.perf_counter() - started) * 1000
+
+
 def infer_episode(model, processor, data_processor, bundle, frames, instruction,
                   vision_cache, lm_cache, image_names, history_draft=False,
                   history_frames=9, prefill_graph_cache=None, progress=True):
@@ -128,9 +164,15 @@ def main(argv=None) -> int:
     parser.add_argument("--constrained-head", action="store_true", help="use the action-token allowlist")
     parser.add_argument("--history-draft", action="store_true", help="verify the previous output as a draft")
     parser.add_argument("--vision-acc32", action="store_true", help="use FP32 accumulation in Vision linear layers")
+    parser.add_argument(
+        "--warmup-startup-graphs", action="store_true",
+        help="prepare growing-window graphs before recording per-frame timings",
+    )
     args = parser.parse_args(argv)
     if args.history_frames < 0:
         parser.error("--history-frames must be nonnegative")
+    if args.warmup_startup_graphs and (args.history_draft or args.history_frames > 9):
+        parser.error("--warmup-startup-graphs requires at most nine history frames and serial decode")
     input_path = args.input.expanduser().resolve()
     checkpoint = args.checkpoint.expanduser().resolve()
     source_dir = args.lightnav_source.expanduser().resolve() / "src"
@@ -187,6 +229,8 @@ def main(argv=None) -> int:
     )
     # Decode every image before loading device weights, so corrupt inputs fail early.
     frames = load_frames(paths, tuple(bundle.video_size))
+    if args.warmup_startup_graphs:
+        reserve_episode_graph_arenas()
     model = RPUModelForConditionalGeneration.from_pretrained(
         checkpoint, dtype=torch.float16, device="rpu",
         rpu_execution={
@@ -205,11 +249,18 @@ def main(argv=None) -> int:
             model.model.language_model,
             max_seq_len=benchmark.MAX_PREFILL_TOKENS + benchmark.OUTPUT_TOKENS,
         )
+        graph_cache = model.model.language_model._rpu_text_graph_cache
+        warmup_ms = None
+        if args.warmup_startup_graphs:
+            warmup_ms = prepare_episode_graphs(
+                model, processor, data_processor, bundle, instruction, lm_cache,
+                startup_frames=min(len(frames), args.history_frames + 1),
+            )
         results = infer_episode(
             model, processor, data_processor, bundle, frames, instruction,
             vision_cache, lm_cache, data["images"], args.history_draft,
             history_frames=args.history_frames,
-            prefill_graph_cache=model.model.language_model._rpu_text_graph_cache,
+            prefill_graph_cache=None if args.warmup_startup_graphs else graph_cache,
         )
         report = {
             "schema": 1,
@@ -229,6 +280,12 @@ def main(argv=None) -> int:
             },
             "inferences": results,
         }
+        if warmup_ms is not None:
+            report["startup_graph_warmup_ms"] = round(warmup_ms, 3)
+            report["timing_notes"]["graphs"] = (
+                "Startup graph warmup is before frame 0 and has its own timing; "
+                "online timing includes any additional graph construction."
+            )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:

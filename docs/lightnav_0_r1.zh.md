@@ -131,6 +131,37 @@ python examples/lightnav_inference.py \
 `--constrained-head` 对应 LightNav 五位置动作语法，也是下表性能的测试条件。若应用使用
 完整词表解码，必须单独验证输出和性能。
 
+FP16 跟踪推理可加 `--decode-actions`。每帧保留 `token_ids`，并用同一 checkpoint 的
+`action_tokenizer` 解码为 `waypoints`、`stop` 和 `visible`。每条轨迹为十个机器人局部坐标
+`[前向米, 左向米, 偏航弧度]`。逐帧回放时，官方 EVT-Bench 客户端读取
+`inferences[i].response`。整份离线报告应由调用方按帧索引读取。
+
+闭环仿真使用 WebSocket，每次传入当前 RGB 画面和本步指令。FP16 服务需要 Python 环境
+安装上游 LightNav-0 所需的 `websockets` 依赖。
+
+```bash
+python examples/lightnav_serve.py \
+  --checkpoint /path/to/LightNav-0-FP16 \
+  --lightnav-source /path/to/LightNav-0-source \
+  --host 127.0.0.1 --port 8050
+```
+
+客户端按官方协议发送 `login`、每集开始时发送 `reset`、每步发送带 `seq` 的 `next`。
+收到同一序号且含 `data.actions` 的成功响应后，再用仿真已有的控制映射执行轨迹。
+服务最多保留当前帧与最近九帧，历史不足时使用已有帧。每个连接有独立历史与视觉缓存，
+R1 推理逐请求串行执行。
+
+FP16 精度对照时，可向单段推理、PTQ 评测或 WebSocket 服务添加 `--recompute-vision`。
+每次请求把当前窗口的全部 tubelet 一次送入 Vision，避免跨请求的 Vision 合批方式改变
+同一帧的中间特征。历史窗口和文本解码规则保持 9+1 串行口径。稳态缓存计数为
+`0/5`，精度对照时应同时记录其推理延时。
+
+需要保留历史视觉缓存时，FP16 可用 `--stable-vision-cache`。它缓存主视觉特征和
+DeepStack 第一次线性投影的输出。每步只对缺失 tubelet 运行 ViT，然后按当前窗口的
+帧序合并 DeepStack 激活，再做 GELU、第二次线性投影和池化。这样 GELU 使用当前整窗的
+输入形状，历史 ViT 的稳态命中/缺失仍为 `4/1`。
+缓存前后的 DeepStack 合并由 Qwen3-VL 的共享 eager FP16 路径实现。
+
 ## 客户 PTQ 数据离线评测
 
 下面的命令对每个 episode 从第一帧开始运行真实滑窗，并逐帧比较 `action.json` 中原始
@@ -147,7 +178,8 @@ python examples/lightnav_ptq_evaluate.py \
 报告同时给出逐位置 token 一致率、稳态视觉缓存命中/缺失分布，以及准备、Vision、
 Prefill、Decode 5 token、整帧耗时的中位数、平均值和 P95。前 9 帧按已有历史逐步增长；稳定态从零基
 `frame_index=10`（第 11 张图）开始，排除 `frame_index=9` 首次完整窗口的 Graph
-构建。4 Hz 的离线性能门槛是稳定态平均整帧耗时不超过
+构建。`accuracy.by_history_phase` 记录第 1–9 帧、第 10 帧及第 11 帧后的匹配数和样本数。
+4 Hz 的离线性能门槛是稳定态平均整帧耗时不超过
 250 ms。原模型闭环成功率为 91%，允许掉点 8 个百分点时，量化模型闭环成功率门槛为
 83%；离线 token 一致率不能替代闭环仿真结果。
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,111 @@ def load_frames(paths, video_size):
         except (OSError, ValueError) as error:
             raise ValueError(f"cannot preprocess images[{index}] ({path}): {error}") from error
     return frames
+
+
+def tracking_decoder(checkpoint, tokenizer, horizon):
+    """Use the official RVQ and stop/visibility rules for generated token IDs."""
+    from lightnav.serving.protocol import decode_prediction_signals
+    from lightnav.serving.tracking_service import TrackingPrediction
+    from lightnav.tracking import TrackingAgent
+    from lightnav.traj_vocab import load_rvq_bundle
+
+    rvq = load_rvq_bundle(checkpoint / "action_tokenizer", horizon=horizon)
+    agent = TrackingAgent(engine=None, rvq_bundle=rvq)
+
+    def decode(token_ids, timings):
+        raw_text = tokenizer.decode(token_ids, skip_special_tokens=False)
+        waypoints, _ = agent.decode_waypoints(raw_text)
+        signals = decode_prediction_signals(raw_text, is_rvq=True, waypoints=waypoints)
+        return TrackingPrediction(
+            waypoints=waypoints, stop=signals.stop, visible=signals.visible,
+            traj_id=None, tpos_id=signals.tpos_id, apos_id=signals.apos_id,
+            opos_id=signals.opos_id, timings_ms=timings, raw_text=raw_text,
+        )
+
+    return decode
+
+
+def add_tracking_actions(row, decode, history_frames):
+    timings = row["timing_ms"]
+    prediction = decode(row["token_ids"], timings)
+    from lightnav.serving.protocol import actions_payload
+
+    seq = row["frame_index"]
+    history_used = min(seq, history_frames)
+    payload = actions_payload(prediction.waypoints, step=history_used + 1)
+    signals = {
+        "raw_text": prediction.raw_text,
+        "stop": prediction.stop,
+        "visible": prediction.visible,
+    }
+    data = {
+        "rc": 0,
+        "seq": seq,
+        "actions": payload,
+        "latency_ms": timings["frame_total"],
+        "timings_ms": timings,
+        **signals,
+    }
+    row.update(
+        signals, step=seq + 1, seq=seq, history_frames_used=history_used,
+        waypoints=payload["actions"], response={"action": "next", "data": data},
+    )
+
+
+def load_processor(checkpoint):
+    import torch
+    from lightnav.inference.model import _build_data_processor, _make_bundle, _resolve_processing_params
+    from lightnav.processing import VLNQwen3VLProcessor
+
+    def placeholder_positions(**kwargs):
+        ids = kwargs["input_ids"]
+        return {
+            "position_ids": torch.zeros((3, *ids.shape), dtype=torch.long),
+            "rope_deltas": None,
+        }
+
+    params = _resolve_processing_params(str(checkpoint), task_type="trackvla")
+    processor = VLNQwen3VLProcessor.from_pretrained(
+        checkpoint, padding_side="left", local_files_only=True,
+    )
+    data_processor = _build_data_processor(processor, params, placeholder_positions)
+    bundle = _make_bundle(
+        None, processor, data_processor, torch.device("cpu"), placeholder_positions, params,
+    )
+    return processor, data_processor, bundle
+
+
+@contextmanager
+def open_model(checkpoint, constrained_head, vision_acc32=False):
+    import torch
+    from rpu_backend.api import RPUCache, RPUModelForConditionalGeneration
+
+    model = RPUModelForConditionalGeneration.from_pretrained(
+        checkpoint, dtype=torch.float16, device="rpu",
+        rpu_execution={
+            "prefill": {"fast_replay": True},
+            "vision": {"linear_acc32": vision_acc32},
+        },
+        local_files_only=True, trust_remote_code=False,
+    )
+    try:
+        if constrained_head:
+            from rpu_backend.adapters.qwen3_vl import set_lightnav_constrained_lm_head
+
+            set_lightnav_constrained_lm_head(model)
+        lm_cache = RPUCache.from_model(
+            model.model.language_model,
+            max_seq_len=benchmark.MAX_PREFILL_TOKENS + benchmark.OUTPUT_TOKENS,
+        )
+        yield model, lm_cache
+    finally:
+        from rpu_backend.adapters.qwen3_vl import _is_retirement_owner
+
+        owner = getattr(model, "_qwen3_vl_retirement_owner", None)
+        if not _is_retirement_owner(owner, model):
+            raise RuntimeError("Qwen3-VL teardown lost its actual composite retirement owner")
+        owner.close()
 
 
 def reserve_episode_graph_arenas():
@@ -164,6 +270,9 @@ def main(argv=None) -> int:
     parser.add_argument("--constrained-head", action="store_true", help="use the action-token allowlist")
     parser.add_argument("--history-draft", action="store_true", help="verify the previous output as a draft")
     parser.add_argument("--vision-acc32", action="store_true", help="use FP32 accumulation in Vision linear layers")
+    parser.add_argument("--recompute-vision", action="store_true", help="run Vision on the whole current window in one request")
+    parser.add_argument("--stable-vision-cache", action="store_true", help="cache FP16 DeepStack features before GELU")
+    parser.add_argument("--decode-actions", action="store_true", help="include official RVQ waypoints and tracking responses")
     parser.add_argument(
         "--warmup-startup-graphs", action="store_true",
         help="prepare growing-window graphs before recording per-frame timings",
@@ -183,6 +292,8 @@ def main(argv=None) -> int:
         )
         if not (checkpoint / "eval_config.json").is_file():
             raise ValueError("--checkpoint must contain eval_config.json")
+        if args.decode_actions and not (checkpoint / "action_tokenizer/manifest.json").is_file():
+            raise ValueError("--decode-actions requires the checkpoint's RVQ action_tokenizer")
         for relative in (
             "lightnav/inference/vit_cache.py",
             "lightnav/inference/frame_preprocessing.py",
@@ -204,51 +315,19 @@ def main(argv=None) -> int:
     if args.constrained_head:
         os.environ["RPU_LIGHTNAV_CONSTRAINED_HEAD"] = "1"
 
-    import torch
-    from lightnav.inference.model import (
-        _build_data_processor, _make_bundle, _resolve_processing_params,
-    )
     from lightnav.inference.vit_cache import VitTubeletCache
-    from lightnav.processing import VLNQwen3VLProcessor
-    from rpu_backend.api import RPUCache, RPUModelForConditionalGeneration
 
-    def placeholder_positions(**kwargs):
-        ids = kwargs["input_ids"]
-        return {
-            "position_ids": torch.zeros((3, *ids.shape), dtype=torch.long),
-            "rope_deltas": None,
-        }
-
-    params = _resolve_processing_params(str(checkpoint), task_type="trackvla")
-    processor = VLNQwen3VLProcessor.from_pretrained(
-        checkpoint, padding_side="left", local_files_only=True,
-    )
-    data_processor = _build_data_processor(processor, params, placeholder_positions)
-    bundle = _make_bundle(
-        None, processor, data_processor, torch.device("cpu"), placeholder_positions, params,
-    )
+    processor, data_processor, bundle = load_processor(checkpoint)
+    bundle.recompute_vision = args.recompute_vision
+    bundle.stable_vision_cache = args.stable_vision_cache
+    if args.decode_actions:
+        decode = tracking_decoder(checkpoint, processor.tokenizer, bundle.predict_horizon)
     # Decode every image before loading device weights, so corrupt inputs fail early.
     frames = load_frames(paths, tuple(bundle.video_size))
     if args.warmup_startup_graphs:
         reserve_episode_graph_arenas()
-    model = RPUModelForConditionalGeneration.from_pretrained(
-        checkpoint, dtype=torch.float16, device="rpu",
-        rpu_execution={
-            "prefill": {"fast_replay": True},
-            "vision": {"linear_acc32": args.vision_acc32},
-        },
-        local_files_only=True, trust_remote_code=False,
-    )
-    try:
-        if args.constrained_head:
-            from rpu_backend.adapters.qwen3_vl import set_lightnav_constrained_lm_head
-
-            set_lightnav_constrained_lm_head(model)
+    with open_model(checkpoint, args.constrained_head, args.vision_acc32) as (model, lm_cache):
         vision_cache = VitTubeletCache(max_entries=benchmark.VISION_CACHE_ENTRIES, store_device="cpu")
-        lm_cache = RPUCache.from_model(
-            model.model.language_model,
-            max_seq_len=benchmark.MAX_PREFILL_TOKENS + benchmark.OUTPUT_TOKENS,
-        )
         graph_cache = model.model.language_model._rpu_text_graph_cache
         warmup_ms = None
         if args.warmup_startup_graphs:
@@ -262,12 +341,17 @@ def main(argv=None) -> int:
             history_frames=args.history_frames,
             prefill_graph_cache=None if args.warmup_startup_graphs else graph_cache,
         )
+        if args.decode_actions:
+            for row in results:
+                add_tracking_actions(row, decode, args.history_frames)
         report = {
-            "schema": 1,
+            "schema": 2 if args.decode_actions else 1,
             "episode": data.get("episode"),
             "instruction": instruction,
             "output_tokens": benchmark.OUTPUT_TOKENS,
             "history_frames": args.history_frames,
+            "recompute_vision": args.recompute_vision,
+            "stable_vision_cache": args.stable_vision_cache,
             "lm_head": "action_allowlist" if args.constrained_head else "full_vocabulary",
             "decode_mode": "verified_history_draft" if args.history_draft else "serial",
             "timing_notes": {
@@ -288,13 +372,6 @@ def main(argv=None) -> int:
             )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    finally:
-        from rpu_backend.adapters.qwen3_vl import _is_retirement_owner
-
-        owner = getattr(model, "_qwen3_vl_retirement_owner", None)
-        if not _is_retirement_owner(owner, model):
-            raise RuntimeError("Qwen3-VL teardown lost its actual composite retirement owner")
-        owner.close()
     print(f"Wrote {len(results)} inferences to {output_path}")
     return 0
 

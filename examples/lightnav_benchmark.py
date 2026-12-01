@@ -127,6 +127,31 @@ def _prepare_prompt(inputs: dict[str, Any]):
     return input_ids, attention_mask, None
 
 
+def _pool_cached_deepstack(model, plan, raw_grid, pool_factors, merge_size, pool):
+    import torch
+    from rpu_backend.adapters.qwen3_vl.vision import _finish_deepstack_on_device
+
+    visual = model.model.visual
+    entries = [plan.cached_map[unit["key"]] for unit in plan.unit_desc]
+    base = torch.cat([entry.base_embed for entry in entries])
+    # R1's FP16 CPU GELU rounds differently at different input shapes.
+    # Complete DeepStack with the current window in its original order.
+    preactivations = [
+        torch.cat([entry.deepstack_embeds[index] for entry in entries])
+        for index in range(len(visual.deepstack_merger_list))
+    ]
+    deepstack = _finish_deepstack_on_device(visual, preactivations)
+    base, grid, deepstack = pool(
+        base, raw_grid, pool_factors, merge_size, deepstack_embeds=deepstack,
+    )
+    lengths = (grid.prod(-1) // (merge_size * merge_size)).tolist()
+    return {
+        "pooler_output_parts": list(base.split(lengths)),
+        "deepstack_feature_parts": [list(layer.split(lengths)) for layer in deepstack],
+        "cached_prefix_parts": 0,
+    }, grid
+
+
 def _cache_vision(
     model,
     processor,
@@ -157,6 +182,7 @@ def _cache_vision(
     if pool_factors is None:
         pool_factors = torch.ones(raw_grid.shape[0], dtype=torch.long)
 
+    cache_preactivations = sample.get("_rpu_cache_deepstack_preactivations", False)
     vit_units = list(plan.missing_units)
     if prefetch_latest and plan.unit_desc:
         current = plan.unit_desc[-1]
@@ -198,7 +224,8 @@ def _cache_vision(
         with torch.no_grad():
             pixel_batch = (vit_units[0]["pixels"].contiguous() if len(vit_units) == 1
                            else torch.cat([unit["pixels"] for unit in vit_units]))
-            output = model.model.visual(pixel_batch, grid_thw=miss_grid)
+            options = {"_rpu_return_deepstack_preactivations": True} if cache_preactivations else {}
+            output = model.model.visual(pixel_batch, grid_thw=miss_grid, **options)
         base = output.pooler_output.detach().to("cpu", dtype=torch.float16)
         deepstack = [
             value.detach().to("cpu", dtype=torch.float16)
@@ -219,6 +246,22 @@ def _cache_vision(
             if unit["key"] in requested_keys:
                 plan.cached_map[unit["key"]] = entry
         vit_ms = (time.perf_counter() - vit_started) * 1000
+
+    if cache_preactivations:
+        pool_started = time.perf_counter()
+        precomputed, grid = _pool_cached_deepstack(
+            model, plan, raw_grid, pool_factors, merge_size, post_vit_spatial_pool,
+        )
+        if not torch.equal(grid, inputs["video_grid_thw"]):
+            raise RuntimeError("pooled DeepStack grid differs from the processor grid")
+        return precomputed, plan.hit, plan.miss, {
+            "vision_lookup_ms": lookup_ms,
+            "vision_vit_ms": vit_ms,
+            "vision_pool_ms": (time.perf_counter() - pool_started) * 1000,
+            "vision_pool_wait_ms": 0.0,
+            "vision_pool_async_submits": 0,
+            "vision_prefetches": len(vit_units) - len(plan.missing_units),
+        }
 
     pending = getattr(cache, "_rpu_pending_pooled_tubelets", None)
     if pending is None:
@@ -475,15 +518,25 @@ def _run_request(
     capture_vision: bool = False,
     draft_tokens: list[int] | None = None,
     prefetch_latest: bool = False,
+    *,
+    first_frame_id: int | None = None,
 ):
     from lightnav.inference.samples import build_tracking_sample
+
+    if getattr(bundle, "recompute_vision", False):
+        from lightnav.inference.vit_cache import VitTubeletCache
+
+        cache = VitTubeletCache(max_entries=VISION_CACHE_ENTRIES, store_device="cpu")
 
     started = time.perf_counter()
     window = _select_input_window(frames, history_frames, offset)
     sample = build_tracking_sample(window, instruction, None, bundle)
+    if getattr(bundle, "stable_vision_cache", False):
+        sample["_rpu_cache_deepstack_preactivations"] = True
+    first_frame_id = offset if first_frame_id is None else first_frame_id
     for segment in sample["video_segments"]:
         segment["frame_indices"] = [
-            int(value) + offset for value in segment["frame_indices"]
+            int(value) + first_frame_id for value in segment["frame_indices"]
         ]
     sample["_vit_cached_keys"] = cache.cached_keys()
     sample_ms = (time.perf_counter() - started) * 1000

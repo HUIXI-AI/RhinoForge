@@ -92,6 +92,8 @@ def main(argv=None) -> int:
     parser.add_argument("--episode-limit", type=int)
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument("--vision-acc32", action="store_true")
+    parser.add_argument("--recompute-vision", action="store_true", help="run Vision on the whole current window in one request")
+    parser.add_argument("--stable-vision-cache", action="store_true", help="cache FP16 DeepStack features before GELU")
     parser.add_argument("--warmup-startup-graphs", action="store_true")
     args = parser.parse_args(argv)
     if args.episode_limit is not None and args.episode_limit < 1:
@@ -159,6 +161,8 @@ def main(argv=None) -> int:
     bundle = _make_bundle(
         None, processor, data_processor, torch.device("cpu"), placeholder_positions, params,
     )
+    bundle.recompute_vision = args.recompute_vision
+    bundle.stable_vision_cache = args.stable_vision_cache
     if args.warmup_startup_graphs:
         inference.reserve_episode_graph_arenas()
     model = RPUModelForConditionalGeneration.from_pretrained(
@@ -185,6 +189,11 @@ def main(argv=None) -> int:
     warmups = []
     steady_cache_patterns = {}
     mismatches = []
+    history_scores = {
+        "short_history": {"frames": 0, "exact_5_tokens": 0},
+        "first_full_window": {"frames": 0, "exact_5_tokens": 0},
+        "steady_full_windows": {"frames": 0, "exact_5_tokens": 0},
+    }
     try:
         for episode_number, (path, instruction, images, actions) in enumerate(episode_rows, 1):
             references = [
@@ -207,13 +216,22 @@ def main(argv=None) -> int:
                 ),
                 progress=False,
             )
-            for frame_index, (actual, expected) in enumerate(zip(results, references)):
+            for frame_index, (actual, expected) in enumerate(zip(results, references, strict=True)):
                 tokens = actual["token_ids"]
+                exact = tokens == expected
                 total_frames += 1
-                exact_sequences += tokens == expected
+                exact_sequences += exact
+                if frame_index < HISTORY_FRAMES:
+                    phase = "short_history"
+                elif frame_index == HISTORY_FRAMES:
+                    phase = "first_full_window"
+                else:
+                    phase = "steady_full_windows"
+                history_scores[phase]["frames"] += 1
+                history_scores[phase]["exact_5_tokens"] += exact
                 for position, (left, right) in enumerate(zip(tokens, expected)):
                     matching_tokens[position] += left == right
-                if tokens != expected and len(mismatches) < 100:
+                if not exact and len(mismatches) < 100:
                     mismatches.append({
                         "episode": path.name, "frame_index": frame_index,
                         "expected": expected, "actual": tokens,
@@ -256,6 +274,7 @@ def main(argv=None) -> int:
             "matching_tokens_by_position": matching_tokens,
             "token_rate_by_position": [round(value / total_frames, 8) for value in matching_tokens],
             "mismatch_examples": mismatches,
+            "by_history_phase": history_scores,
         },
         "timing_ms": {
             "all_frames": summarize_timings(all_timings),
@@ -264,7 +283,9 @@ def main(argv=None) -> int:
         },
         "vision_cache": {
             "steady_hit_miss_patterns": steady_cache_patterns,
-            "expected_pattern": "4/1",
+            "recompute_vision": args.recompute_vision,
+            "stable_vision_cache": args.stable_vision_cache,
+            "expected_pattern": "0/5" if args.recompute_vision else "4/1",
         },
         "acceptance": {
             "target_hz": 4.0,
@@ -277,7 +298,7 @@ def main(argv=None) -> int:
         "notes": [
             "Beginning frames use all available history; steady timing starts at frame_index=10 after the first full-window request.",
             "Offline token agreement is a regression metric and does not replace closed-loop simulation.",
-            "Model loading and initial per-episode JPEG decode/resize are excluded from frame timings.",
+            "Model loading and initial per-episode image decode/resize are excluded from frame timings.",
         ],
     }
     if warmups:

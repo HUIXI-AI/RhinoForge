@@ -93,6 +93,38 @@ def test_episode_runner_disables_redundant_nine_frame_prefetch(monkeypatch):
     assert calls[9:] == [(9, 0, False), (9, 1, False), (9, 2, False)]
 
 
+def test_episode_graph_warmup_uses_private_visual_inputs_and_resets_kv(monkeypatch):
+    calls = []
+    resets = []
+    clears = []
+    module = types.ModuleType("lightnav.inference.vit_cache")
+    module.VitTubeletCache = lambda **_kwargs: object()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def run_request(_model, _processor, _data_processor, bundle, cache,
+                    frames, history, offset, instruction, _kv):
+        assert bundle.slowfast_tiers is None
+        assert frames.shape == (3, 3, 4, 8)
+        assert frames.dtype == torch.float32 and torch.count_nonzero(frames) == 0
+        calls.append((cache, history, offset, instruction))
+
+    monkeypatch.setattr(BENCHMARK, "_run_request", run_request)
+    graph = types.SimpleNamespace(clear=lambda: clears.append(True))
+    text = types.SimpleNamespace(_rpu_text_graph_cache=graph)
+    model = types.SimpleNamespace(model=types.SimpleNamespace(language_model=text))
+    bundle = types.SimpleNamespace(video_size=(4, 8), slowfast_tiers=[{}])
+    kv = types.SimpleNamespace(reset_to_position=lambda pos: resets.append(pos))
+
+    elapsed = INFERENCE.prepare_episode_graphs(
+        model, object(), object(), bundle, "track", kv, startup_frames=3,
+    )
+
+    assert elapsed >= 0 and clears == [True]
+    assert [call[1:] for call in calls] == [(0, 0, "track"), (1, 0, "track"), (2, 0, "track")]
+    assert len({id(call[0]) for call in calls}) == 1
+    assert resets == [0]
+
+
 def test_lightnav_candidate_head_uses_checked_decode_replay():
     assert "lightnav_candidate_head" in DECODE_REPLAY_SOURCE
     assert "vocab_size_ == 1408" in DECODE_REPLAY_SOURCE

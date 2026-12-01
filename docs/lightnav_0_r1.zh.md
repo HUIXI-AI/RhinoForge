@@ -151,6 +151,26 @@ Prefill、Decode 5 token、整帧耗时的中位数、平均值和 P95。前 9 �
 250 ms。原模型闭环成功率为 91%，允许掉点 8 个百分点时，量化模型闭环成功率门槛为
 83%；离线 token 一致率不能替代闭环仿真结果。
 
+### Episode 启动 Graph 预热
+
+单段推理和客户 PTQ 评测都支持 `--warmup-startup-graphs`。该参数在首帧计时前准备逐步增长的
+历史窗口所需的 Vision、Prefill 和 Decode Graph。预热使用独立的合成画面和视觉缓存。实际推理仍取
+每帧真实可用的历史，使用独立的视觉缓存，并按原有规则生成五个动作 token。
+
+实时服务可在装载模型前调用 `examples/lightnav_inference.py` 中的
+`reserve_episode_graph_arenas()`，为预热保留 16 个 Graph arena。确认指令、分辨率和历史窗口后，
+调用 `prepare_episode_graphs()`，完成后再进入可以接收帧的状态。预热和实际请求使用同一 RPU 模型
+及 KV 缓存，预热结束会重置 KV 位置。调用 `infer_episode()` 时传入 `prefill_graph_cache=None`，
+保留已预热的 Graph。同一进程内准备 Graph 期间应暂停该模型的请求。离线评测在
+`timing_ms.startup_frames` 给出第 1 至 10 帧的均值、
+P95、最大耗时和超过 250 ms 的帧数。启用预热时，报告在 `startup_graph_warmup_ms` 单独列出
+预热成本。进程启动、指令准备和在线帧率应分别测量。
+
+使用交付版 W8A16 权重及第 5 个 token 的校准配置，在 R1 上用 12 个 episode（192 帧）复核。
+基线前 10 帧平均 700.1 ms。预热并去掉单组视觉数据的冗余拼接后，两次独立进程测得
+245.7 ms 和 246.7 ms，五个动作 token 均与基线逐帧一致。预热耗时约 4.6–5.3 秒。
+复跑前 10 帧的 P95 为 298.5 ms，仍有单帧超过 250 ms。第 11 帧起平均约 253.7 ms。
+
 ## 性能
 
 测试条件：

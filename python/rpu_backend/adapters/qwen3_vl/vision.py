@@ -873,13 +873,15 @@ def _convert_vision_merger_for_rpu(merger, cores: int = 8, *, w8a16: bool = Fals
 def _merger_forward_on_device(
     merger, x_cpu_f32: torch.Tensor, *, keep_fp16: bool = False,
     linear_acc32: bool = False,
+    return_preactivations: bool = False,
 ) -> torch.Tensor:
     """Mirror `Qwen3VLVisionPatchMerger.forward` with its GEMMs on device.
 
     `merger.norm` runs on CPU fp32 (as installed); the post-norm `[N/sm², merge_hidden]`
     activation hops to device fp16 for both Linear calls; eager exact-ERF GELU follows the
     registered CPU fallback. The result is an independent CPU FP32 snapshot by
-    default, or FP16 for the internal text consumer. Requires
+    default, or FP16 for the internal text consumer. The preactivation path
+    instead returns a CPU FP16 snapshot before GELU. Requires
     `_convert_vision_merger_for_rpu`.
     """
     x = x_cpu_f32.view(-1, merger._rpu_merge_hidden) if merger.use_postshuffle_norm else x_cpu_f32
@@ -889,7 +891,20 @@ def _merger_forward_on_device(
     xr = torch.ops.rpu.linear_with_accumulation(
         xr, merger._rpu_fc1_w, merger._rpu_fc1_b, 1, 8, linear_acc32,
         merger._rpu_fc1_scale if w8a16 else None)
+    if return_preactivations:
+        return xr.cpu().clone()
+    return _finish_merger_on_device(
+        merger, xr, keep_fp16=keep_fp16, linear_acc32=linear_acc32,
+    )
+
+
+def _finish_merger_on_device(
+    merger, preactivations: torch.Tensor, *, keep_fp16: bool = False,
+    linear_acc32: bool = False,
+) -> torch.Tensor:
+    xr = preactivations if preactivations.device.type == "rpu" else preactivations.to("rpu")
     xr = torch.nn.functional.gelu(xr)  # graph-aware CPU exact-erf fallback
+    w8a16 = getattr(merger, "_rpu_merger_w8a16", False)
     xr = torch.ops.rpu.linear_with_accumulation(
         xr, merger._rpu_fc2_w, merger._rpu_fc2_b, 1, 8, linear_acc32,
         merger._rpu_fc2_scale if w8a16 else None)
@@ -898,6 +913,18 @@ def _merger_forward_on_device(
     # of expanding them to FP32 only to round back before its scatter.
     host = xr.cpu()
     return host.clone() if keep_fp16 else host.float()
+
+
+def _finish_deepstack_on_device(vision_model, preactivations: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Finish eager FP16 DeepStack with preactivations in current window order."""
+    mergers = vision_model.deepstack_merger_list
+    if len(preactivations) != len(mergers):
+        raise ValueError("DeepStack requires one preactivation tensor for each merger")
+    acc32 = getattr(vision_model, "_rpu_vision_linear_acc32", False)
+    return [
+        _finish_merger_on_device(merger, values, keep_fp16=True, linear_acc32=acc32)
+        for merger, values in zip(mergers, preactivations)
+    ]
 
 
 def enable_qwen3_vl_vision_merger_on_device(vision_model, cores: int = 8, *, w8a16: bool = False) -> None:
@@ -2127,10 +2154,19 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     # The composite text path consumes FP16 merged features. Standalone
     # Vision retains its public CPU FP32 merger outputs by default.
     _keep_merged_fp16 = kwargs.pop("_rpu_keep_merged_fp16", False)
+    _return_deepstack_preactivations = kwargs.pop("_rpu_return_deepstack_preactivations", False)
     if type(_keep_merged_fp16) is not bool:
         raise TypeError("Qwen3-VL internal merged-output request must be a bool")
     if _keep_merged_fp16 and not getattr(self, "_rpu_vision_merger_on_device", False):
         raise RuntimeError("FP16 merged snapshots require installed device mergers")
+    if type(_return_deepstack_preactivations) is not bool:
+        raise TypeError("DeepStack preactivation request must be a bool")
+    if _return_deepstack_preactivations and (
+            not getattr(self, "_rpu_vision_merger_on_device", False)
+            or getattr(self, "_rpu_vision_aux_w8a16", False)
+            or getattr(self, "_rpu_vision_fused_merger", False)
+            or _prefix_scatter_consume_only or _merged_consumer is not None):
+        raise ValueError("DeepStack preactivations require the eager FP16 device merger")
     if (_prefix_scatter_consume_only
             and not getattr(
                 self, "_rpu_prefix_scatter_consume_only_allowed", False)):
@@ -2636,7 +2672,8 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
             if merger_on_device:
                 deepstack_features.append(_merger_forward_on_device(
                     ds_merger, snap_packed_cpu, keep_fp16=_keep_merged_fp16,
-                    linear_acc32=getattr(self, "_rpu_vision_linear_acc32", False)))
+                    linear_acc32=getattr(self, "_rpu_vision_linear_acc32", False),
+                    return_preactivations=_return_deepstack_preactivations))
             else:
                 deepstack_features.append(ds_merger(snap_packed_cpu))
 

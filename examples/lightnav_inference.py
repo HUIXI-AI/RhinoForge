@@ -165,16 +165,16 @@ def open_model(checkpoint, constrained_head, vision_acc32=False, *, text_acc32=F
         owner.close()
 
 
-def reserve_episode_graph_arenas():
-    """Reserve room for startup graphs before loading the device model."""
+def reserve_episode_graph_arenas(arena_count=16):
+    """Reserve room for retained episode graphs before loading the device model."""
     from rpu_backend.graph import GraphRuntimePolicy
 
-    if not GraphRuntimePolicy.from_environment(graph_arena_count=16).prepare_arenas():
-        raise RuntimeError("startup graph warmup requires R1 graph arena reservation")
+    if not GraphRuntimePolicy.from_environment(graph_arena_count=arena_count).prepare_arenas():
+        raise RuntimeError("LightNav episode graphs require R1 graph arena reservation")
 
 
 def prepare_episode_graphs(model, processor, data_processor, bundle, instruction,
-                           lm_cache, *, startup_frames=10):
+                           lm_cache, *, startup_frames=10, clear_text_graphs=True):
     """Prepare growing-window graphs before serving frames with this instruction."""
     if type(startup_frames) is not int or not 1 <= startup_frames <= 10:
         raise ValueError("startup graph warmup supports one to ten frames")
@@ -182,7 +182,8 @@ def prepare_episode_graphs(model, processor, data_processor, bundle, instruction
     from lightnav.inference.vit_cache import VitTubeletCache
 
     started = time.perf_counter()
-    model.model.language_model._rpu_text_graph_cache.clear()
+    if clear_text_graphs:
+        model.model.language_model._rpu_text_graph_cache.clear()
     bundle.slowfast_tiers = None
     dummy = torch.zeros((startup_frames, 3, *bundle.video_size), dtype=torch.float32)
     private_cache = VitTubeletCache(

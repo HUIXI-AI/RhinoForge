@@ -110,7 +110,10 @@ def test_tracking_frame_does_not_publish_empty_actions():
     assert "response" not in row
 
 
-def test_tracking_service_slides_absolute_frame_ids_and_resets_vision(monkeypatch):
+@pytest.mark.parametrize("reuse_episode_graphs,optimize_startup_vision",
+                         [(False, False), (True, False), (True, True)])
+def test_tracking_service_slides_absolute_frame_ids_and_resets_vision(
+        monkeypatch, reuse_episode_graphs, optimize_startup_vision):
     import torch
     import lightnav_serve as serving
 
@@ -120,19 +123,24 @@ def test_tracking_service_slides_absolute_frame_ids_and_resets_vision(monkeypatc
     frame_module.rgb_frame_to_model_tensor = lambda frame, _size: torch.tensor(frame)
     monkeypatch.setitem(sys.modules, cache_module.__name__, cache_module)
     monkeypatch.setitem(sys.modules, frame_module.__name__, frame_module)
-    graph = SimpleNamespace(clear=lambda: None)
+    cleared = []
+    graph = SimpleNamespace(clear=lambda: cleared.append(True), size=lambda: 6, max_entries=lambda: 32)
     model = SimpleNamespace(model=SimpleNamespace(
         language_model=SimpleNamespace(_rpu_text_graph_cache=graph)))
     seen = []
+    startup_options = []
 
     def run_request(_model, _processor, _data_processor, _bundle, cache, frames,
-                    history, offset, instruction, _kv, *, first_frame_id):
+                    history, offset, instruction, _kv, *, first_frame_id, **vision_options):
         seen.append((cache, frames.tolist(), history, offset, instruction, first_frame_id))
+        startup_options.append(vision_options)
         return {"token_ids": [1, 2, 3, 4, 5]}
 
     monkeypatch.setattr(serving.inference.benchmark, "_run_request", run_request)
     service = serving.TrackingService(
         model, None, None, SimpleNamespace(video_size=(1, 1)), None, lambda ids, _ms: ids, 9,
+        reuse_episode_graphs=reuse_episode_graphs,
+        optimize_startup_vision=optimize_startup_vision,
     )
     session = service.make_session("a")
     session.reset("first")
@@ -143,12 +151,24 @@ def test_tracking_service_slides_absolute_frame_ids_and_resets_vision(monkeypatc
     assert seen[0] == (first_cache, [0], 0, 0, "first", 0)
     assert seen[9] == (first_cache, list(range(10)), 9, 0, "first", 0)
     assert seen[11] == (first_cache, list(range(2, 12)), 9, 0, "first", 2)
+    if optimize_startup_vision:
+        assert [i for i, opts in enumerate(startup_options, 1) if opts.get("prefetch_first")] == [4, 6, 8]
+        assert [bool(opts.get("split_vision_misses")) for opts in startup_options] == [True] * 10 + [False] * 2
+    else:
+        assert not any(startup_options)
 
     session.reset("second")
     assert session.vision_cache is not first_cache
     session.observe(100)
     asyncio.run(service.predict(session))
     assert seen[-1] == (session.vision_cache, [100], 0, 0, "second", 0)
+    assert len(cleared) == (0 if reuse_episode_graphs else 11)
+
+    if reuse_episode_graphs:
+        graph.size = lambda: serving.TEXT_GRAPH_ARENAS + 1 - inference.benchmark.OUTPUT_TOKENS
+        session.observe(101)
+        asyncio.run(service.predict(session))
+        assert len(cleared) == 1
 
 
 def test_recompute_vision_uses_a_fresh_cache_for_each_request(monkeypatch):

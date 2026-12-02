@@ -159,6 +159,9 @@ def _cache_vision(
     sample: dict[str, Any],
     inputs: dict[str, Any],
     prefetch_latest: bool = False,
+    *,
+    prefetch_first: bool = False,
+    split_misses: bool = False,
 ):
     import torch
     from lightnav.inference.vit_cache import CachedTubeletEmbeds
@@ -184,14 +187,16 @@ def _cache_vision(
 
     cache_preactivations = sample.get("_rpu_cache_deepstack_preactivations", False)
     vit_units = list(plan.missing_units)
-    if prefetch_latest and plan.unit_desc:
+    if (prefetch_latest or prefetch_first) and plan.unit_desc:
         current = plan.unit_desc[-1]
         key = current["key"]
         missing = next(
             (unit for unit in plan.missing_units if unit["key"] == key), None
         )
         if missing is not None and key[0] != key[1]:
-            prefetch_key = (key[1], key[1], key[2], key[3])
+            frame_index = 0 if prefetch_first else 1
+            frame = key[frame_index]
+            prefetch_key = (frame, frame, key[2], key[3])
             if prefetch_key not in cache.cached_keys():
                 temporal = int(processor.video_processor.temporal_patch_size)
                 patch = int(processor.video_processor.patch_size)
@@ -199,14 +204,14 @@ def _cache_vision(
                 frame_columns = patch * patch
                 if temporal != 2 or columns % (temporal * frame_columns):
                     raise RuntimeError(
-                        "LightNav latest-frame prefetch requires temporal_patch_size=2 "
+                        "LightNav frame prefetch requires temporal_patch_size=2 "
                         "and canonical packed video patches"
                     )
                 channels = columns // (temporal * frame_columns)
                 packed = missing["pixels"].reshape(
                     -1, channels, temporal, patch, patch
                 )
-                duplicate = packed[:, :, -1:, :, :].expand(
+                duplicate = packed[:, :, frame_index : frame_index + 1, :, :].expand(
                     -1, -1, temporal, -1, -1
                 ).contiguous().reshape_as(missing["pixels"])
                 vit_units.append({
@@ -219,32 +224,34 @@ def _cache_vision(
         if len(vit_units) != len(plan.missing_units):
             unit = vit_units[-1]
             miss_grid_rows.append([1, int(unit["h"]), int(unit["w"])])
-        miss_grid = torch.tensor(miss_grid_rows, dtype=torch.long)
         vit_started = time.perf_counter()
-        with torch.no_grad():
-            pixel_batch = (vit_units[0]["pixels"].contiguous() if len(vit_units) == 1
-                           else torch.cat([unit["pixels"] for unit in vit_units]))
-            options = {"_rpu_return_deepstack_preactivations": True} if cache_preactivations else {}
-            output = model.model.visual(pixel_batch, grid_thw=miss_grid, **options)
-        base = output.pooler_output.detach().to("cpu", dtype=torch.float16)
-        deepstack = [
-            value.detach().to("cpu", dtype=torch.float16)
-            for value in output.deepstack_features
-        ]
-        split_sizes = [int(unit["out_len"]) for unit in vit_units]
-        base_parts = torch.split(base, split_sizes, dim=0)
-        deep_parts = [torch.split(value, split_sizes, dim=0) for value in deepstack]
         requested_keys = {unit["key"] for unit in plan.missing_units}
-        for index, unit in enumerate(vit_units):
-            entry = CachedTubeletEmbeds(
-                base_embed=base_parts[index].contiguous(),
-                deepstack_embeds=[
-                    layer[index].contiguous() for layer in deep_parts
-                ],
-            )
-            cache.put(unit["key"], entry)
-            if unit["key"] in requested_keys:
-                plan.cached_map[unit["key"]] = entry
+        batches = [(vit_units, miss_grid_rows)]
+        if split_misses and len(vit_units) == 2:
+            batches = [([unit], [row]) for unit, row in zip(vit_units, miss_grid_rows)]
+        for units, grid_rows in batches:
+            miss_grid = torch.tensor(grid_rows, dtype=torch.long)
+            with torch.no_grad():
+                pixel_batch = (units[0]["pixels"].contiguous() if len(units) == 1
+                               else torch.cat([unit["pixels"] for unit in units]))
+                options = {"_rpu_return_deepstack_preactivations": True} if cache_preactivations else {}
+                output = model.model.visual(pixel_batch, grid_thw=miss_grid, **options)
+            base = output.pooler_output.detach().to("cpu", dtype=torch.float16)
+            deepstack = [
+                value.detach().to("cpu", dtype=torch.float16)
+                for value in output.deepstack_features
+            ]
+            split_sizes = [int(unit["out_len"]) for unit in units]
+            base_parts = torch.split(base, split_sizes, dim=0)
+            deep_parts = [torch.split(value, split_sizes, dim=0) for value in deepstack]
+            for index, unit in enumerate(units):
+                entry = CachedTubeletEmbeds(
+                    base_embed=base_parts[index].contiguous(),
+                    deepstack_embeds=[layer[index].contiguous() for layer in deep_parts],
+                )
+                cache.put(unit["key"], entry)
+                if unit["key"] in requested_keys:
+                    plan.cached_map[unit["key"]] = entry
         vit_ms = (time.perf_counter() - vit_started) * 1000
 
     if cache_preactivations:
@@ -525,6 +532,8 @@ def _run_request(
     prefetch_latest: bool = False,
     *,
     first_frame_id: int | None = None,
+    prefetch_first: bool = False,
+    split_vision_misses: bool = False,
 ):
     from lightnav.inference.samples import build_tracking_sample
 
@@ -556,6 +565,7 @@ def _run_request(
     precomputed, hits, misses, vision_parts = _cache_vision(
         model, processor, cache, sample, inputs,
         prefetch_latest=prefetch_latest,
+        prefetch_first=prefetch_first, split_misses=split_vision_misses,
     )
     vision_ms = (time.perf_counter() - vision_started) * 1000
     input_ids, attention_mask, mm_token_type_ids = _prepare_prompt(inputs)

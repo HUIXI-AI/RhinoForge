@@ -170,6 +170,25 @@ The client sends `login`, `reset` at each episode boundary, and a numbered
 after checking the response sequence and status. The R1 service runs one
 inference at a time. Each connection has its own frame history and Vision cache.
 
+Pass `--reuse-episode-graphs` for W8A16 WebSocket serving to build text graphs
+on real requests and retain them across episode resets within a model process.
+Previously seen compatible input shapes replay and new shapes build on demand.
+Each reset clears that connection's frame history and Vision cache, and every
+inference resets the KV position. The service clears the text graph cache when
+it needs room for a request that could build new graphs.
+This path reserves 36 Graph arenas at startup, with a budget of 32 for text
+graphs and four for Vision and the runtime. The measured low-latency W8A16
+configuration on R1 uses `OMP_NUM_THREADS=2 MKL_NUM_THREADS=2` before starting
+the server to control host PyTorch parallelism.
+
+When the opening instruction is known, also pass `--warmup-instruction 'Follow the person in red'`.
+The server prepares graphs for growing history lengths on private synthetic frames before listening
+and logs the warmup duration. Repeat the option to cover multiple instructions. Live requests still
+use the actual frame history and build any uncovered shapes on demand.
+With W8A16 Text and Vision weights, add `--optimize-startup-vision` to compute and cache one
+visual tubelet for the next frame at frames 4, 6, and 8. This reuses single-tubelet Vision graphs
+and shifts some Vision work to the preceding frame.
+
 For FP16 accuracy comparisons, pass `--recompute-vision` to the episode
 runner, PTQ evaluator, or WebSocket server. It runs all tubelets in the
 current window in a single Vision request to reduce variation from grouping

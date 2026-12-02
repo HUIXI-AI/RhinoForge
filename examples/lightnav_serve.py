@@ -19,6 +19,10 @@ else:
     import lightnav_inference as inference
 
 
+TEXT_GRAPH_ARENAS = 32
+VISION_GRAPH_ARENAS = 4
+
+
 class TrackingSession:
     def __init__(self, client_id, video_size, history_frames):
         self.client_id = client_id
@@ -48,7 +52,8 @@ class TrackingSession:
 
 
 class TrackingService:
-    def __init__(self, model, processor, data_processor, bundle, lm_cache, decode, history_frames):
+    def __init__(self, model, processor, data_processor, bundle, lm_cache, decode, history_frames,
+                 *, reuse_episode_graphs=False, optimize_startup_vision=False):
         self.model = model
         self.processor = processor
         self.data_processor = data_processor
@@ -56,11 +61,28 @@ class TrackingService:
         self.lm_cache = lm_cache
         self.decode = decode
         self.history_frames = history_frames
+        self.reuse_episode_graphs = reuse_episode_graphs
+        self.optimize_startup_vision = optimize_startup_vision
         self.bundle.slowfast_tiers = None
         self.graph_cache = model.model.language_model._rpu_text_graph_cache
 
     def make_session(self, client_id=None):
         return TrackingSession(client_id, tuple(self.bundle.video_size), self.history_frames)
+
+    def prepare_startup_graphs(self, instructions):
+        elapsed_ms = 0.0
+        text_limit = min(self.graph_cache.max_entries(), TEXT_GRAPH_ARENAS)
+        for instruction in dict.fromkeys(instructions):
+            elapsed_ms += inference.prepare_episode_graphs(
+                self.model, self.processor, self.data_processor, self.bundle,
+                instruction, self.lm_cache, startup_frames=self.history_frames + 1,
+                clear_text_graphs=False,
+            )
+            if self.graph_cache.size() + inference.benchmark.OUTPUT_TOKENS > text_limit:
+                raise RuntimeError(
+                    "LightNav startup Graphs exceed the online cache budget. Supply fewer warmup instructions."
+                )
+        return elapsed_ms
 
     async def predict(self, session):
         import torch
@@ -69,12 +91,25 @@ class TrackingService:
         # on the server loop so a second session cannot enter it mid-inference.
         started = time.perf_counter()
         frames = torch.stack(tuple(session.frames))
-        if session.observed <= self.history_frames + 1:
+        if self.reuse_episode_graphs:
+            text_limit = min(self.graph_cache.max_entries(), TEXT_GRAPH_ARENAS)
+            # A request can capture one prefill graph and one graph per decode step.
+            if self.graph_cache.size() + inference.benchmark.OUTPUT_TOKENS > text_limit:
+                logging.info("Clearing the LightNav text graph cache to make room for the next request")
+                self.graph_cache.clear()
+        elif session.observed <= self.history_frames + 1:
             self.graph_cache.clear()
+        vision_options = {}
+        if self.optimize_startup_vision and session.observed <= self.history_frames + 1:
+            # The next growing window needs a duplicate of the first frame in this pair.
+            vision_options["prefetch_first"] = (
+                session.observed in (4, 6, 8) and session.observed <= self.history_frames
+            )
+            vision_options["split_vision_misses"] = True
         row = inference.benchmark._run_request(
             self.model, self.processor, self.data_processor, self.bundle,
             session.vision_cache, frames, len(frames) - 1, 0, session.instruction,
-            self.lm_cache, first_frame_id=session.observed - len(frames),
+            self.lm_cache, first_frame_id=session.observed - len(frames), **vision_options,
         )
         timings = {key.removesuffix("_ms"): value for key, value in row.items() if key.endswith("_ms")}
         timings["frame_total"] = (time.perf_counter() - started) * 1000
@@ -96,11 +131,18 @@ async def serve(args):
     bundle.stable_vision_cache = args.stable_vision_cache
     bundle.bf16_logits = args.bf16_logits
     decode = inference.tracking_decoder(args.checkpoint, processor.tokenizer, bundle.predict_horizon)
+    if args.reuse_episode_graphs:
+        inference.reserve_episode_graph_arenas(TEXT_GRAPH_ARENAS + VISION_GRAPH_ARENAS)
     with inference.open_model(args.checkpoint, True, args.vision_acc32,
                               text_acc32=args.text_acc32) as (model, lm_cache):
         service = TrackingService(
             model, processor, data_processor, bundle, lm_cache, decode, args.history_frames,
+            reuse_episode_graphs=args.reuse_episode_graphs,
+            optimize_startup_vision=args.optimize_startup_vision,
         )
+        if args.warmup_instruction:
+            warmup_ms = service.prepare_startup_graphs(args.warmup_instruction)
+            logging.info("Prepared LightNav startup Graphs in %.1f ms", warmup_ms)
         async with websocket_serve(make_handler(service), args.host, args.port, max_size=64 * 1024 * 1024):
             print(f"LightNav R1 READY ws://{args.host}:{args.port}", flush=True)
             await stop.wait()
@@ -118,7 +160,16 @@ def main(argv=None):
     parser.add_argument("--bf16-logits", action="store_true", help="round logits to BF16 before greedy selection")
     parser.add_argument("--recompute-vision", action="store_true", help="run Vision on the whole current window in one request")
     parser.add_argument("--stable-vision-cache", action="store_true", help="cache FP16 DeepStack features before GELU")
+    parser.add_argument("--reuse-episode-graphs", action="store_true", help="retain text graphs across episode resets")
+    parser.add_argument("--warmup-instruction", action="append", default=[],
+                        help="prepare startup Graphs for a known instruction before listening; repeat as needed")
+    parser.add_argument("--optimize-startup-vision", action="store_true",
+                        help="prefetch startup tubelets and replay single-tubelet Vision graphs")
     args = parser.parse_args(argv)
+    if args.warmup_instruction and not args.reuse_episode_graphs:
+        parser.error("--warmup-instruction requires --reuse-episode-graphs")
+    if args.optimize_startup_vision and args.recompute_vision:
+        parser.error("--optimize-startup-vision requires the Vision cache")
     args.checkpoint = args.checkpoint.expanduser().resolve()
     source = args.lightnav_source.expanduser().resolve() / "src"
     if not (args.checkpoint / "action_tokenizer/manifest.json").is_file():

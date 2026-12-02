@@ -93,7 +93,8 @@ def test_episode_runner_disables_redundant_nine_frame_prefetch(monkeypatch):
     assert calls[9:] == [(9, 0, False), (9, 1, False), (9, 2, False)]
 
 
-def test_episode_graph_warmup_uses_private_visual_inputs_and_resets_kv(monkeypatch):
+@pytest.mark.parametrize("clear_text_graphs", [False, True])
+def test_episode_graph_warmup_uses_private_visual_inputs_and_resets_kv(monkeypatch, clear_text_graphs):
     calls = []
     resets = []
     clears = []
@@ -117,9 +118,10 @@ def test_episode_graph_warmup_uses_private_visual_inputs_and_resets_kv(monkeypat
 
     elapsed = INFERENCE.prepare_episode_graphs(
         model, object(), object(), bundle, "track", kv, startup_frames=3,
+        clear_text_graphs=clear_text_graphs,
     )
 
-    assert elapsed >= 0 and clears == [True]
+    assert elapsed >= 0 and clears == ([True] if clear_text_graphs else [])
     assert [call[1:] for call in calls] == [(0, 0, "track"), (1, 0, "track"), (2, 0, "track")]
     assert len({id(call[0]) for call in calls}) == 1
     assert resets == [0]
@@ -320,7 +322,8 @@ def test_vision_cache_reassembles_repeat_and_sliding_windows(monkeypatch):
         merge_size=1, temporal_patch_size=2, patch_size=1,
     ))
 
-    def run(cache, frame_ids, values, *, prefetch=False, pool_factor=1):
+    def run(cache, frame_ids, values, *, prefetch=False, pool_factor=1,
+            prefetch_first=False, split_misses=False):
         tubelets = len(frame_ids) // 2
         grid = torch.tensor([[tubelets, 1, 1]])
         result, hits, misses, timing = BENCHMARK._cache_vision(
@@ -335,6 +338,8 @@ def test_vision_cache_reassembles_repeat_and_sliding_windows(monkeypatch):
                 "_post_vit_pool_factors": torch.tensor([pool_factor]),
             },
             prefetch_latest=prefetch,
+            prefetch_first=prefetch_first,
+            split_misses=split_misses,
         )
         return result, hits, misses, timing
 
@@ -389,6 +394,17 @@ def test_vision_cache_reassembles_repeat_and_sliding_windows(monkeypatch):
         prefetch_cache.values[(9, 9, 1, 1)].base_embed,
         torch.tensor([[51, 51]], dtype=torch.float16),
     )
+
+    startup_cache = Cache()
+    baseline, *_ = run(Cache(), [2, 3], [30, 31])
+    startup, hits, misses, timing = run(
+        startup_cache, [2, 3], [30, 31], prefetch_first=True, split_misses=True,
+    )
+    assert (hits, misses, timing["vision_prefetches"]) == (0, 1, 1)
+    assert visual.rows[-2:] == [1, 1]
+    assert BENCHMARK._vision_feature_max_abs_diff(baseline, startup) == 0
+    assert torch.equal(startup_cache.values[(2, 2, 1, 1)].base_embed,
+                       torch.tensor([[30, 30]], dtype=torch.float16))
 
 
 def test_generate_reuses_and_rewinds_one_rpu_cache(monkeypatch):

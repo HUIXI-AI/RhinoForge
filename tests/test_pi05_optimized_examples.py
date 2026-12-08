@@ -436,22 +436,26 @@ def test_nvfp4_acc16_fusion_resolves_at_cold_entry(
     ("fp16", None, True, "inference_and_close"),
 ])
 def test_measurement_preserves_cold_execution_and_closes_before_reporting(
-        monkeypatch, tmp_path, precision, execution, paired, failure, diagnostics=False, instruction_residency=None):
+        monkeypatch, tmp_path, precision, execution, paired, failure, diagnostics=False,
+        instruction_residency=None, num_steps=10):
     runner = load("examples/runners/pi05/optimized.py")
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
-    quant = {"fp16": None, "w8a16": {"method": "w8a16"},
-             # Missing old scope/group metadata is valid for full-model INT4.
-             "w4a16_kvint8": {"method": "w4a16", "mixed_int8_suffixes": ["k_proj.weight", "v_proj.weight"]},
-             "w8a16_action_nvfp4": {"method": "nvfp4a16", "int4_components": ["expert"],
+    if precision in ("w8a16_action_nvfp4", "w8a16_prefill_w8a8_action_nvfp4"):
+        quant = {"method": "nvfp4a16", "int4_components": ["expert"],
                  "mixed_int8_suffixes": ["k_proj.weight", "v_proj.weight"],
-                 "nvfp4_abi": "striped_v2", "nvfp4_block_size": 16}}[precision]
+                 "nvfp4_abi": "striped_v2", "nvfp4_block_size": 16}
+    else:
+        quant = {"fp16": None, "w8a16": {"method": "w8a16"},
+                 # Missing old scope/group metadata is valid for full-model INT4.
+                 "w4a16_kvint8": {"method": "w4a16", "mixed_int8_suffixes": ["k_proj.weight", "v_proj.weight"]}}[precision]
     if quant is not None:
         (checkpoint / "rpu_quant_config.json").write_text(json.dumps(quant))
     batch_path = tmp_path / "batch.pt"
     torch.save({}, batch_path)
     config = {"pi05": {"precision": precision},
-              "input": {"checkpoint": str(checkpoint), "batch": str(batch_path), "cameras": 3},
+              "input": {"checkpoint": str(checkpoint), "batch": str(batch_path), "cameras": 3,
+                        "num_steps": num_steps, "text_tokens": 32 if num_steps == 10 else 160},
               "cpu": {"threads": 3},
               "run": {"warmup": 2, "runs": 3, "output_dir": str(tmp_path / "result")}}
     if execution is not None:
@@ -464,7 +468,7 @@ def test_measurement_preserves_cold_execution_and_closes_before_reporting(
     expected_execution = deepcopy(execution) if execution is not None else {}
     expected_execution.setdefault("model", {"num_cores": 8})
     if paired:
-        expected_execution.setdefault("prefill", {})["chunk_size"] = 400
+        expected_execution.setdefault("prefill", {})["chunk_size"] = 400 if num_steps == 10 else 464
     phases, calls = {}, []
 
     def event(name):
@@ -493,7 +497,7 @@ def test_measurement_preserves_cold_execution_and_closes_before_reporting(
             event("to")
 
         def prepare_graphs(self, batch, *, num_steps, precompute_adarms):
-            assert num_steps == 10 and precompute_adarms is paired
+            assert num_steps == config["input"]["num_steps"] and precompute_adarms is paired
             assert calls[-1] == "to"
             event("prepare")
             return {"adarms_table": {"dense_w8a16": False} if paired else None, "phase": "READY",
@@ -501,7 +505,7 @@ def test_measurement_preserves_cold_execution_and_closes_before_reporting(
                     "ready_stats": {"denoise": {"recaptures": 0}}}
 
         def predict_action_chunk(self, batch, *, num_steps):
-            assert num_steps == 10
+            assert num_steps == config["input"]["num_steps"]
             event("inference")
             phases.update(vision_ms=1., prefill_ms=2., denoise_ms=3.)
             return torch.zeros(1, 50, 7)
@@ -614,12 +618,14 @@ def test_measurement_preserves_cold_execution_and_closes_before_reporting(
         assert report["artifacts"]["report"] == str(tmp_path / "result/report.json")
         assert len(report["samples_ms"]) == 3 and report["warmup"] == 2
         assert report["cpu_runtime"]["torch_num_threads"] == 3
-        assert report["cpu_runtime"]["torch_num_interop_threads"] == 24
+        assert report["cpu_runtime"]["torch_num_interop_threads"] == (24 if num_steps == 10 else 1)
         assert report["cpu_runtime"]["OMP_NUM_THREADS"] == "3"
         assert report["execution_route"] == ("paired_tp8" if paired else "generic")
-        assert report["precision"] == precision
+        assert report["precision"] == precision and report["num_steps"] == num_steps
         assert report["action_nvfp4_geglu_acc16"] is (
             bound_environment["RPU_PI05_DENOISE_NVFP4_GEGLU_ACC16_M50"] == "1")
+        if num_steps != 10:
+            assert report["action_nvfp4_geglu_acc16"] is True
         if paired:
             assert report["mean_ms"]["denoise_ms"] == 3.
         else:
@@ -652,6 +658,11 @@ def test_measurement_preserves_cold_execution_and_closes_before_reporting(
 def test_diagnostic_profile_is_extra_and_hwperf_starts_before_model_install(monkeypatch, tmp_path):
     test_measurement_preserves_cold_execution_and_closes_before_reporting(
         monkeypatch, tmp_path, "fp16", None, True, None, diagnostics=True)
+
+
+def test_short_nvfp4_schedule_reaches_prepare_and_inference(monkeypatch, tmp_path):
+    test_measurement_preserves_cold_execution_and_closes_before_reporting(
+        monkeypatch, tmp_path, "w8a16_prefill_w8a8_action_nvfp4", None, True, None, num_steps=3)
 
 
 @pytest.mark.parametrize("execution", [

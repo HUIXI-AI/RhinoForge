@@ -1,6 +1,6 @@
 # Pi0.5 配置
 
-本目录使用 LeRobot 的 LIBERO 微调模型。先按相机槽位选择 `2cam/` 或 `3cam/`，再选择精度；两组使用同一套权重配方。输入为 batch1，动作长度 50，十步去噪。
+本目录使用 LeRobot 的 LIBERO 微调模型。先按相机槽位选择 `2cam/` 或 `3cam/`，再选择精度。两组使用同一套权重配方。输入为 batch1，动作长度 50，默认十步去噪。
 
 <a id="选择配置"></a>
 
@@ -45,7 +45,9 @@ W8A16 使用逐输出通道 INT8 权重、FP16 scale 和 FP16 激活。patch emb
 
 `pi05.precision` 改为 `"w8a16_prefill_w8a8_action_nvfp4"`，权重目录不变。唯一新增的量化范围是 VLM 预填充 Gate/Up 的输入激活：由 FP16 转为 INT8，与原有 W8 权重组成 W8A8；其余投影仍为 A16。激活随输入在推理时转换，因此没有新的离线权重包。
 
-以上执行设置由 [runner](../../runners/pi05/optimized.py) 选择；权重处理见[离线转换器](../../../python/rpu_backend/quant/convert_pi05.py)、[Pi0.5 adapter](../../../python/rpu_backend/adapters/pi05/__init__.py)和 [SigLIP adapter](../../../python/rpu_backend/adapters/siglip.py)。
+三图 T160、Action ACC16 的 W8A8 + NVFP4 配置允许将 `input.num_steps` 改为 `1`、`2`、`3` 或 `5`。动作阶段继续使用 GeGLU 融合和预计算的 AdaRMS 表。每个步数单独准备 Graph。
+
+执行与权重处理见 [runner](../../runners/pi05/optimized.py)、[离线转换器](../../../python/rpu_backend/quant/convert_pi05.py)、[Pi0.5 adapter](../../../python/rpu_backend/adapters/pi05/__init__.py)和 [SigLIP adapter](../../../python/rpu_backend/adapters/siglip.py)。
 
 ### 相机数与核数
 

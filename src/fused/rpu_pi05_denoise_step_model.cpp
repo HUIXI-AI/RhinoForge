@@ -133,8 +133,8 @@ bool pi05_action_prefix_admitted(int64_t prefix) {
 // Bounded schedule extension. Per-body kernels are unchanged; the
 // prepared table, COMPLETE manifest, graph signature and body count bind the
 // selected schedule. This does not admit other denoise counts or certify quality.
-bool pi05_action_steps_admitted(int64_t steps) {
-    return steps == 4 || steps == 10;
+bool pi05_action_steps_admitted(int64_t steps, bool nvfp4_fused) {
+    return steps == 4 || steps == 10 || (nvfp4_fused && steps >= 1 && steps <= 5);
 }
 
 template <typename Layers>
@@ -794,7 +794,7 @@ bool Pi05DenoiseStepModel::use_pi05_kv1_direct_cache(int64_t rows) const {
              ? !pi05_kv1_pair_owner_full_owners_
              : !pi05_kv1_direct_pair_owners_) ||
         !planned_route_profile_valid_ || !planned_loop_mode_ ||
-        !pi05_action_steps_admitted(planned_num_steps_) ||
+        !pi05_action_steps_admitted(planned_num_steps_, pi05_nvfp4_geglu_m50_opt_in_) ||
         (planned_num_steps_ != 10 &&
          (!pi05_kv1_pair_owner_opt_in_ || !use_spm_adarms_table())) ||
         !pi05_action_prefix_admitted(planned_prefix_len_) ||
@@ -1006,7 +1006,7 @@ std::vector<int64_t> Pi05DenoiseStepModel::pi05_nvfp4_geglu_m50_arguments() cons
 bool Pi05DenoiseStepModel::use_pi05_nvfp4_geglu_m50(int64_t rows) const {
     return !linear_acc32_ && pi05_nvfp4_geglu_m50_opt_in_ && nvfp4_.enabled() &&
         num_cores() == 8 && attn_tp() == 8 && mlp_tp() == 8 && rows == 50 &&
-        planned_num_steps_ == 10 &&
+        pi05_action_steps_admitted(planned_num_steps_, pi05_nvfp4_geglu_m50_opt_in_) &&
         (planned_prefix_len_ == 544 || planned_prefix_len_ == 672 ||
          planned_prefix_len_ == 800 || planned_prefix_len_ == 928) &&
         pi05_nvfp4_weight_profile_admitted() && use_pi05_xor3_gated_mlp(rows) &&
@@ -1512,7 +1512,7 @@ void Pi05DenoiseStepModel::set_rope_position(int64_t position) {
 }
 
 bool Pi05DenoiseStepModel::use_pi05_rope_register_patch() const {
-    return loop_mode_ && num_steps_ == 10 &&
+    return loop_mode_ && (num_steps_ == 10 || pi05_nvfp4_geglu_m50_opt_in_) &&
         rope_position_ >= 0 && rope_position_ <= UINT32_MAX &&
         !pi05_q_rope_epilogue_opt_in_ &&
         use_pi05_kv1_direct_cache(chunk_size_);
@@ -2358,13 +2358,13 @@ void Pi05DenoiseStepModel::denoise_loop_forward(
          attention_mask_4d.sizes() == at::IntArrayRef({1, 1, 50, prefix_len + 50})),
         "Pi W4 GeGLU loop arguments changed the exact ten-step profile");
     TORCH_CHECK(!pi05_xor3_gated_mlp_opt_in_ ||
-        (pi05_action_steps_admitted(num_steps) && pi05_action_prefix_admitted(prefix_len) &&
+        (pi05_action_steps_admitted(num_steps, pi05_nvfp4_geglu_m50_opt_in_) && pi05_action_prefix_admitted(prefix_len) &&
          attention_mask_4d.sizes() == at::IntArrayRef({1, 1, 50, prefix_len + 50})),
-        "Pi MLP XOR3+gated loop arguments changed the exact four/ten-step profile");
+        "Pi MLP XOR3+gated loop arguments changed the prepared profile");
     TORCH_CHECK(!pi05_geglu_m50_opt_in_ ||
-        (pi05_action_steps_admitted(num_steps) && pi05_action_prefix_admitted(prefix_len) &&
+        (pi05_action_steps_admitted(num_steps, pi05_nvfp4_geglu_m50_opt_in_) && pi05_action_prefix_admitted(prefix_len) &&
          attention_mask_4d.sizes() == at::IntArrayRef({1, 1, 50, prefix_len + 50})),
-        "Pi M50 GeGLU loop arguments changed the exact four/ten-step profile");
+        "Pi M50 GeGLU loop arguments changed the prepared profile");
     TORCH_CHECK(!pi05_q_rope_epilogue_opt_in_ ||
         (num_steps==10 && pi05_action_prefix_admitted(prefix_len) &&
          attention_mask_4d.sizes()==at::IntArrayRef({1,1,50,prefix_len + 50})),
@@ -2945,10 +2945,10 @@ Pi05DenoiseStepModel::physical_manifest_forward_capability(
 
 bool Pi05DenoiseStepModel::use_spm_adarms_table() const {
     // The prepared schedule is independent of camera count and projection
-    // precision. Allocate the actual four/ten-body table and bind its count
-    // before planning; no ten-step table can be reused for four-step replay.
+    // precision. Bind the actual table length before planning so replay
+    // cannot reuse a table prepared for a different step count.
     return planned_route_profile_valid_ && planned_loop_mode_
-        && pi05_action_steps_admitted(planned_num_steps_)
+        && pi05_action_steps_admitted(planned_num_steps_, pi05_nvfp4_geglu_m50_opt_in_)
         && pi05_action_prefix_admitted(planned_prefix_len_)
         && chunk_size_ == 50 && hidden_size() == 1024 && num_layers() == 18
         && num_cores() == 8 && attn_tp() == 8 && adarms_table_.defined()
@@ -3709,7 +3709,7 @@ void Pi05DenoiseStepModel::build_layer_subgraph(int layer_idx, const ChunkInfo& 
     if (kv1_pair_owner) {
         TORCH_CHECK(
             ctx().has_complete_physical_manifest() && loop_mode_ &&
-                pi05_action_steps_admitted(num_steps_) && num_steps_ == planned_num_steps_ &&
+                pi05_action_steps_admitted(num_steps_, pi05_nvfp4_geglu_m50_opt_in_) && num_steps_ == planned_num_steps_ &&
                 chunk.idx == 0 && chunk.offset == 0 &&
                 ctx().position == planned_prefix_len_ && ctx().body_iter >= 0 &&
                 ctx().body_iter < num_steps_,
@@ -3726,7 +3726,7 @@ void Pi05DenoiseStepModel::build_layer_subgraph(int layer_idx, const ChunkInfo& 
     } else if (kv1_direct) {
         TORCH_CHECK(
             ctx().has_complete_physical_manifest() && loop_mode_ &&
-                pi05_action_steps_admitted(num_steps_) && num_steps_ == planned_num_steps_ &&
+                pi05_action_steps_admitted(num_steps_, pi05_nvfp4_geglu_m50_opt_in_) && num_steps_ == planned_num_steps_ &&
                 chunk.idx == 0 && chunk.offset == 0 &&
                 ctx().position == planned_prefix_len_ && ctx().body_iter >= 0 &&
                 ctx().body_iter < num_steps_,
@@ -4151,7 +4151,7 @@ void Pi05DenoiseStepModel::emit_pi05_geglu_m50_mlp(
     const LayerWeights& weights, const ChunkInfo& chunk, uint32_t mlp_gate) {
     TORCH_CHECK(
         use_pi05_geglu_m50(chunk.len) && loop_mode_ &&
-            pi05_action_steps_admitted(num_steps_) && num_steps_ == planned_num_steps_ &&
+            pi05_action_steps_admitted(num_steps_, pi05_nvfp4_geglu_m50_opt_in_) && num_steps_ == planned_num_steps_ &&
             ctx().has_complete_physical_manifest() &&
             chunk.idx == 0 && chunk.offset == 0 && ctx().position == planned_prefix_len_ &&
             ctx().batch_size == 1 && !ctx().is_causal &&
@@ -4173,7 +4173,7 @@ void Pi05DenoiseStepModel::emit_pi05_w4_xor3_mlp(
     TORCH_CHECK(
         pi05_w4_fastpath_opt_in_ && !pi05_geglu_m50_opt_in_ &&
             use_pi05_xor3_gated_mlp(chunk.len) && loop_mode_ &&
-            pi05_action_steps_admitted(num_steps_) && num_steps_ == planned_num_steps_ &&
+            pi05_action_steps_admitted(num_steps_, pi05_nvfp4_geglu_m50_opt_in_) && num_steps_ == planned_num_steps_ &&
             ctx().has_complete_physical_manifest() &&
             chunk.idx == 0 && chunk.offset == 0 && ctx().position == planned_prefix_len_ &&
             ctx().batch_size == 1 && !ctx().is_causal &&

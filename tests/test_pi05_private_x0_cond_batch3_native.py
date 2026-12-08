@@ -213,14 +213,14 @@ struct Pi05DenoiseStepModel {
  bool loop_mode_=true,dt_pinned_=false;
  c10::Half dt_=c10::Half(-0.1f);int pi05_graph_dma_policy_=0;
  bool pi05_w4_geglu_m50_opt_in_=false,pi05_xor3_gated_mlp_opt_in_=false;
- bool pi05_geglu_m50_opt_in_=false,pi05_q_rope_epilogue_opt_in_=false;
+ bool pi05_geglu_m50_opt_in_=false,pi05_q_rope_epilogue_opt_in_=false,pi05_nvfp4_geglu_m50_opt_in_=false;
  at::Tensor adarms_table_,x0_ref_,cond_all_ref_,x_out_ref_,action_emb_stage_;
  uint64_t x0_src_base_=0,cond_all_src_base_=0,x_out_dst_base_=0;
  at::Tensor expected_x0,expected_cond,expected_output,consumed_x0,consumed_cond;
  int num_layers(){return layers;}int64_t hidden_size(){return 1024;}
  int num_cores(){return cores;}
  bool pi05_action_prefix_admitted(int64_t){return true;}
- bool pi05_action_steps_admitted(int64_t){return true;}
+ bool pi05_action_steps_admitted(int64_t,bool){return true;}
  void restore_planned_route_profile(at::IntArrayRef,bool,int64_t,int64_t,int64_t){}
  void invalidate_model_state(bool){++invalidations;}
  void validate_planned_route_profile(bool,int64_t){}

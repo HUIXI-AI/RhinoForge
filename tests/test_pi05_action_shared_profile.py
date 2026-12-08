@@ -26,7 +26,7 @@ def test_action_real_prefix_fp16_owner_and_payload_admission(tmp_path, monkeypat
     methods=[]
     for name,kind in (('use_spm_adarms_table','bool'),('use_pi05_graph_dma_profile','bool'),
                       ('use_pi05_ring_xor3','bool'),('use_pi05_xor3_gated_attn','bool'),
-                      ('use_pi05_kv1_direct_cache','bool'),
+                      ('use_pi05_kv1_direct_cache','bool'),('use_pi05_rope_register_patch','bool'),
                       ('use_pi05_geglu_m50','bool'),('pi05_geglu_m50_arguments','std::vector<int64_t>'),
                       ('validate_pi05_geglu_m50_manifest','void')):
         method=_function(source,kind+' Pi05DenoiseStepModel::'+name+'(')
@@ -67,11 +67,12 @@ struct Model {
  struct { bool enabled()const{return false;} } nvfp4_;
 __POLICY__
  int64_t planned_prefix_len_=800,rope_position_=-1,planned_num_steps_=10,chunk_size_=50;
+ int64_t num_steps_=10;
  int64_t planned_kv_physical_rows_=64,planned_k_rope_cache_capacity_=2048,max_action_dim_=32;
- bool planned_route_profile_valid_=true,planned_loop_mode_=true;
+ bool planned_route_profile_valid_=true,planned_loop_mode_=true,loop_mode_=true;
  bool pi05_kv1_direct_cache_opt_in_=true,pi05_kv1_pair_owner_opt_in_=true;
  bool pi05_kv1_pair_owner_full_owners_=true,pi05_kv1_direct_pair_owners_=false;
- bool pi05_geglu_m50_opt_in_=true;
+ bool pi05_geglu_m50_opt_in_=true,pi05_nvfp4_geglu_m50_opt_in_=false;
  bool pi05_ring_xor3_opt_in_=true,pi05_xor3_gated_attn_opt_in_=true,pi05_k_rope_insert_opt_in_=true;
  bool pi05_gateup_resident_opt_in_=false,pi05_adarms_body_stream_opt_in_=false;
  bool pi05_elide_unused_dma_opt_in_=false,pi05_spm_action_staging_opt_in_=false;
@@ -170,9 +171,22 @@ int main(){
  for(int64_t steps:{0,1,3,5,9,11}){
   owner.planned_num_steps_=steps;
   owner.adarms_table_=at::empty({steps,37,3072},at::kHalf);
-  assert(!pi05_action_steps_admitted(steps));
+  assert(!pi05_action_steps_admitted(steps,false));
   assert(!owner.use_spm_adarms_table()&&!owner.use_pi05_kv1_direct_cache(50));
  }
+ owner.pi05_nvfp4_geglu_m50_opt_in_=true;
+ owner.rope_position_=530;
+ for(int64_t steps:{0,1,2,3,4,5,6,9,10,11}){
+  owner.planned_num_steps_=owner.num_steps_=steps;
+  owner.adarms_table_=at::empty({steps,37,3072},at::kHalf);
+  const bool admitted=(steps>=1&&steps<=5)||steps==10;
+  assert(pi05_action_steps_admitted(steps,true)==admitted);
+  assert(owner.use_spm_adarms_table()==admitted);
+  assert(owner.use_pi05_kv1_direct_cache(50)==admitted);
+  assert(owner.use_pi05_rope_register_patch()==admitted);
+ }
+ owner.pi05_nvfp4_geglu_m50_opt_in_=false;
+ owner.rope_position_=-1;
  owner.planned_num_steps_=10;owner.adarms_table_=at::empty({10,37,3072},at::kHalf);
  auto saved=owner.layer_weights_[7];
  owner.layer_weights_[7].down_ws=at::empty({1024},at::kHalf);assert(!pi05_fp16_projection_owners_admitted(owner.layer_weights_));

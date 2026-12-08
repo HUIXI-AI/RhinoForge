@@ -354,8 +354,9 @@ def validate_example_config(config: dict) -> None:
     if type(inputs.get("cameras")) is not int or inputs["cameras"] not in (2, 3):
         raise ValueError("[input].cameras must be 2 or 3 actual computed images")
     _validate_text_profile(inputs.get("text_tokens", 32), cameras=inputs["cameras"])
-    if type(inputs.get("num_steps", 10)) is not int or inputs.get("num_steps", 10) != 10:
-        raise ValueError("Pi0.5 examples require num_steps=10")
+    steps = inputs.get("num_steps", 10)
+    if type(steps) is not int or steps not in (1, 2, 3, 5, 10):
+        raise ValueError("[input].num_steps must be one of 1, 2, 3, 5, 10")
     for key in ("checkpoint", "batch"):
         if not isinstance(inputs.get(key), str) or not inputs[key].strip():
             raise ValueError(f"[input].{key} must be a nonempty path or checkpoint alias")
@@ -372,7 +373,14 @@ def validate_example_config(config: dict) -> None:
             raise ValueError(f"[run].{key} must be boolean")
     if (run.get("profile") or run.get("hwperf")) and not run.get("output_dir"):
         raise ValueError("Pi0.5 diagnostics require [run].output_dir")
-    resolve_execution(_example_arguments(config))
+    args = _example_arguments(config)
+    execution, paired, _ = resolve_execution(args)
+    _, _, _, action = _execution_config(execution)
+    if steps != 10 and not (
+        paired and args.prefill_w8a8 and args.cameras == 3 and args.text_tokens == 160
+        and not action.get("action", {}).get("linear_acc32", False)
+    ):
+        raise ValueError("Short Pi0.5 schedules require the three-camera T160 Prefill W8A8 + Action NVFP4 ACC16 profile")
 
 
 def _example_arguments(config):
@@ -385,6 +393,7 @@ def _example_arguments(config):
         instruction_residency=profile.get("instruction_residency"),
         profile=run.get("profile", False), hwperf=run.get("hwperf", False),
         cameras=inputs["cameras"], text_tokens=inputs.get("text_tokens", 32),
+        num_steps=inputs.get("num_steps", 10),
         prefill_chunk_size=None, prefill_w8a8=precision == "w8a16_prefill_w8a8_action_nvfp4",
         vision_owner_ln=True, checkpoint=inputs["checkpoint"],
         batch=Path(inputs["batch"]).expanduser(), warmup=run.get("warmup", 2),
@@ -513,6 +522,7 @@ _RESULTS = vars(_result_helpers)
 def run_profile(args, *, bind_libraries=False) -> dict:
     execution, paired, chunk_size = resolve_execution(args)
     cores = execution["model"]["num_cores"]
+    num_steps = getattr(args, "num_steps", 10)
     if paired:
         env = profile_environment(args.precision, prefill_w8a8=args.prefill_w8a8,
                                   vision_owner_ln=args.vision_owner_ln, cameras=args.cameras,
@@ -534,7 +544,7 @@ def run_profile(args, *, bind_libraries=False) -> dict:
                    RPU_PI05_DENOISE_NVFP4_GEGLU_M50="0", RPU_PI05_PREFILL_GATEUP_W8A8="0",
                    RPU_PI05_VISION_OWNER_LN="0")
     _, _, _, action = _execution_config(execution)
-    # The uniform ACC16 fusion has a bounded M50/T32-or-T160/ten-step ABI.
+    # The uniform ACC16 fusion has a bounded M50/T32-or-T160 ABI.
     # Component overrides take precedence over the root accumulation mode.
     env["RPU_PI05_DENOISE_NVFP4_GEGLU_ACC16_M50"] = str(int(
         paired and args.precision == "w4a16" and args.text_tokens in (32, 160)
@@ -628,7 +638,7 @@ def run_profile(args, *, bind_libraries=False) -> dict:
                                         valid_tokens=valid_tokens, precision=args.precision,
                                         prefill_w8a8=args.prefill_w8a8)
                 policy.to("rpu")
-                prepared = policy.prepare_graphs(batch, num_steps=10, precompute_adarms=paired)
+                prepared = policy.prepare_graphs(batch, num_steps=num_steps, precompute_adarms=paired)
                 if args.precision == "fp16" and (prepared.get("adarms_table") or {}).get("dense_w8a16", False):
                     raise RuntimeError("FP16 profile unexpectedly installed quantized AdaRMS dense weights")
                 rows = []
@@ -638,7 +648,7 @@ def run_profile(args, *, bind_libraries=False) -> dict:
                         torch.manual_seed(args.seed)
                         phases.clear()
                         start = time.perf_counter()
-                        output = policy.predict_action_chunk(batch, num_steps=10).cpu()
+                        output = policy.predict_action_chunk(batch, num_steps=num_steps).cpu()
                         total_ms = (time.perf_counter() - start) * 1000
                         if tuple(output.shape) != (1, 50, 7) or not torch.isfinite(output).all():
                             raise RuntimeError("expected finite action output [1,50,7]")
@@ -650,12 +660,12 @@ def run_profile(args, *, bind_libraries=False) -> dict:
                     from rpu_backend.runtime.performance import _profile_ctx
                     with _profile_ctx(True) as profiler:
                         torch.manual_seed(args.seed)
-                        policy.predict_action_chunk(batch, num_steps=10).cpu()
+                        policy.predict_action_chunk(batch, num_steps=num_steps).cpu()
                     profiler.export_chrome_trace(str(args.output_dir / "profile.trace.json"))
                     (args.output_dir / "profile.txt").write_text(
                         profiler.key_averages().table(sort_by="self_cpu_time_total", row_limit=100))
                 report.update({
-                    "precision": getattr(args, "public_precision", args.precision), "num_steps": 10, "num_cores": cores,
+                    "precision": getattr(args, "public_precision", args.precision), "num_steps": num_steps, "num_cores": cores,
                     "execution_route": "paired_tp8" if paired else "generic",
                     "timed_phases": list(rows[0]),
                     "profile": getattr(args, "profile", False), "hwperf_enabled": getattr(args, "hwperf", False),

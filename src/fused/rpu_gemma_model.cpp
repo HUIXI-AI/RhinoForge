@@ -874,10 +874,6 @@ public:
                         k_caches, v_caches),
                 "Pi Prefill KV1 pair/direct requires its proven cold owner "
                 "and exact capacity-2048 cache/RoPE owners");
-            pi05_down_pair_require_graph();
-            physical_manifest_forward_capability(
-                decode_fmb_prefill_stage_candidate(
-                    planned_stage_descriptor).physical_manifest);
         }
         if (pi05_prefill_gateup_pair_) {
             TORCH_CHECK(
@@ -888,16 +884,11 @@ public:
         if (pi05_prefill_o_pair_) {
             TORCH_CHECK(pi05_o_pair_owner(),
                 "Pi paired O requires OwnerNorm+Down exact owner, QKV-pair OFF, and row W8 weights/scales");
-            pi05_down_pair_require_graph();
-            physical_manifest_forward_capability(
-                decode_fmb_prefill_stage_candidate(planned_stage_descriptor).physical_manifest);
         }
         if (pi05_prefill_qkv_pair_) {
             TORCH_CHECK(pi05_qkv_pair_owner(),
                 "Pi paired QKV requires AB/mask/XOR3, exact W8 column weights/scales, Down/Owner/O/RoPE-cache OFF");
             pi05_qkv_pair_require_graph();
-            physical_manifest_forward_capability(
-                decode_fmb_prefill_stage_candidate(planned_stage_descriptor).physical_manifest);
         }
         if (pi05_prefill_owner_norm_) {
             TORCH_CHECK(pi05_owner_norm_owner(),
@@ -906,28 +897,34 @@ public:
         if (pi05_prefill_down_pair_) {
             TORCH_CHECK(pi05_down_pair_owner(),
                 "Pi paired Down requires AB, mask, XOR3, exact W8 geometry, and O-chain/RoPE-cache OFF");
-            pi05_down_pair_require_graph();
-            physical_manifest_forward_capability(
-                decode_fmb_prefill_stage_candidate(planned_stage_descriptor).physical_manifest);
         }
-        if (pi05_prefill_mask_resident_) {
-            // Reject before changing model state, allocating tensors/SPM, or
-            // emitting any Graph node. Decode only owns ordinary CPU vectors.
+        const bool signed_down_profile = pi05_prefill_kv1_pair_direct_ ||
+            pi05_prefill_o_pair_ || pi05_prefill_down_pair_;
+        if (signed_down_profile) {
+            pi05_down_pair_require_graph();
+        }
+        // The same descriptor authorizes every enabled paired route and the mask layout.
+        if (signed_down_profile || pi05_prefill_qkv_pair_ || pi05_prefill_mask_resident_) {
             const auto candidate = decode_fmb_prefill_stage_candidate(
                 planned_stage_descriptor);
-            const bool explicit_mask = attention_mask.has_value() &&
-                attention_mask->defined() && attention_mask->scalar_type() == at::kHalf &&
-                (attention_mask->dim() == 2 ||
-                 (attention_mask->dim() == 4 && attention_mask->size(0) == 1 &&
-                  attention_mask->size(1) == 1));
-            TORCH_CHECK(pi05_prefill_mask_request_eligible(
-                hidden_states.dim() == 3 ? hidden_states.size(0) : -1,
-                seq_len, position, is_causal, explicit_mask,
-                explicit_mask ? attention_mask->size(-2) : -1,
-                explicit_mask ? attention_mask->size(-1) : -1, candidate),
-                "RPU_PLANNER_REJECT:CAPABILITY: Pi mask-resident requires "
-                "exact W8 P800/C400/K400, batch1, position0, an explicit "
-                "noncausal 800x800 mask, and two canonical chunks");
+            if (signed_down_profile || pi05_prefill_qkv_pair_) {
+                physical_manifest_forward_capability(candidate.physical_manifest);
+            }
+            if (pi05_prefill_mask_resident_) {
+                const bool explicit_mask = attention_mask.has_value() &&
+                    attention_mask->defined() && attention_mask->scalar_type() == at::kHalf &&
+                    (attention_mask->dim() == 2 ||
+                     (attention_mask->dim() == 4 && attention_mask->size(0) == 1 &&
+                      attention_mask->size(1) == 1));
+                TORCH_CHECK(pi05_prefill_mask_request_eligible(
+                    hidden_states.dim() == 3 ? hidden_states.size(0) : -1,
+                    seq_len, position, is_causal, explicit_mask,
+                    explicit_mask ? attention_mask->size(-2) : -1,
+                    explicit_mask ? attention_mask->size(-1) : -1, candidate),
+                    "RPU_PLANNER_REJECT:CAPABILITY: Pi mask-resident requires "
+                    "exact W8 P800/C400/K400, batch1, position0, an explicit "
+                    "noncausal 800x800 mask, and two canonical chunks");
+            }
         }
         set_chunk_size_override(0);
 

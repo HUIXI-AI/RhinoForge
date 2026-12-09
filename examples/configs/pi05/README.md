@@ -145,10 +145,12 @@ TOML 中填写实际绝对路径。保留模板 registry 别名时，`pi05-liber
 | `rpu_execution.prefill.chunk_size` | auto | 自动或有效整数 | NVFP4/A8 使用上述两段预填充尺寸 |
 | `rpu_execution.prefill/vision/action.linear_acc32` | 未写时 false | false / true | 分组件选择 ACC16/ACC32，权重目录不变 |
 | `pi05.instruction_residency` | 模板省略 | auto / off | 按运行条件选择快照重放；off 保留普通 Graph replay |
-| `cpu.threads` | T160 NVFP4 模板为 4；其他模板省略、入口默认 8 | 正整数 | CPU 线程，与设备核数分别设置；限制同机应用争抢 |
+| `cpu.threads` | 三图 T160 预填充 W8A8 + 动作 NVFP4 模板为 1；其他模板省略、入口默认 8 | 正整数 | CPU 线程，与设备核数分别设置；限制同机应用争抢 |
 | `run.warmup/runs/seed` | 2 / 6 / 0 | 预热≥0、采样≥1、seed≥0 | `input.noise` 可指定固定 CPU 噪声文件 |
 
 例如 T64/96/128/160 时，两图 chunk 为 288/304/320/336，三图为 416/432/448/464。公共运行、诊断和输出字段见[参数说明](../PARAMETERS.md)；运行库采用[正式 main/DDR 两份 REF](../../../docs/runtime_assets.md)。更换权重、核数或 ACC 后使用新进程。
+
+三图 T160 预填充 W8A8 + 动作 NVFP4 模板把 Torch 的两个 CPU 线程池都设为 1。在独立推理进程中直接使用 `Pi05Policy` 时，可以在进程启动、执行任何 Torch 并行工作之前分别调用 `torch.set_num_threads(1)` 和 `torch.set_num_interop_threads(1)`，复用同样的线程设置。
 
 ## 输出
 

@@ -56,7 +56,7 @@ def test_shipped_configs_resolve_physical_choices_and_registered_scope():
     expected.add(CONFIGS / "3cam/w8a16_prefill_w8a8_action_nvfp4_t160.toml")
     assert paths == expected
     assert common.load_config(
-        CONFIGS / "3cam/w8a16_prefill_w8a8_action_nvfp4_t160.toml")["cpu"]["threads"] == 2
+        CONFIGS / "3cam/w8a16_prefill_w8a8_action_nvfp4_t160.toml")["cpu"]["threads"] == 1
     registered = set()
     for path in sorted(paths):
         config = common.load_config(path)

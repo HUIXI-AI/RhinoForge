@@ -376,7 +376,7 @@ def _language_weight_identity(model):
 
 
 def _assemble_packed_prefix_ondevice(self, packed_emb, tokens):
-    """Assemble image + language prefix on device with an LRU-1 text cache.
+    """Assemble image + language prefix on device with a two-entry text cache.
 
     `assemble_inputs_embeds` normally gathers from a full vocabulary. Here the
     already-scaled language rows form a tiny per-prompt vocabulary: image rows
@@ -403,20 +403,17 @@ def _assemble_packed_prefix_ondevice(self, packed_emb, tokens):
 
     image_rows = int(packed_emb.shape[1])
     weight_identity = _language_weight_identity(self)
-    cache = getattr(self, "_pi05_language_prefix_cache", None)
-    cache_hit = (
-        weight_identity is not None
-        and cache is not None
-        and cache["image_rows"] == image_rows
-        and cache["weight_identity"] == weight_identity
-        and cache["tokens"].shape == tokens.shape
-        and cache["tokens"].dtype == tokens.dtype
-        and torch.equal(cache["tokens"], tokens)
-    )
-    if cache_hit:
-        lang_emb = cache["lang_cpu"]
-        lang_rpu = cache["lang_rpu"]
-        ids_rpu = cache["ids_rpu"]
+    entries = getattr(self, "_pi05_language_prefix_cache", None) or ()
+    for entry in entries:
+        if (entry["image_rows"] == image_rows
+            and entry["weight_identity"] == weight_identity
+            and entry["tokens"].shape == tokens.shape
+            and entry["tokens"].dtype == tokens.dtype
+            and torch.equal(entry["tokens"], tokens)):
+            lang_emb = entry["lang_cpu"]
+            lang_rpu = entry["lang_rpu"]
+            ids_rpu = entry["ids_rpu"]
+            break
     else:
         lang_emb = self.paligemma_with_expert.embed_language_tokens(tokens)
         lang_emb = lang_emb * math.sqrt(lang_emb.shape[-1])
@@ -437,20 +434,29 @@ def _assemble_packed_prefix_ondevice(self, packed_emb, tokens):
         if lang_rows == 0 or assembly_bytes > _SPM_PLANNING_BUDGET_BYTES:
             return None, lang_emb
         lang_rpu = lang_emb.squeeze(0).contiguous().to("rpu")
-        ids = torch.empty(
-            image_rows + lang_rows, dtype=torch.int32, device="cpu"
+        # Row indices are independent of the prompt and weight contents.
+        ids_rpu = next(
+            (entry["ids_rpu"] for entry in entries
+             if entry["image_rows"] == image_rows
+             and entry["lang_cpu"].shape[1] == lang_rows),
+            None,
         )
-        ids[:image_rows].zero_()
-        ids[image_rows:] = torch.arange(lang_rows, dtype=torch.int32)
-        ids_rpu = ids.to("rpu").contiguous()
-        self._pi05_language_prefix_cache = {
-            "image_rows": image_rows,
-            "weight_identity": weight_identity,
-            "tokens": tokens.detach().clone(),
-            "lang_cpu": lang_emb,
-            "lang_rpu": lang_rpu,
-            "ids_rpu": ids_rpu,
-        } if weight_identity is not None else None
+        if ids_rpu is None:
+            ids = torch.empty(image_rows + lang_rows, dtype=torch.int32, device="cpu")
+            ids[:image_rows].zero_()
+            ids[image_rows:] = torch.arange(lang_rows, dtype=torch.int32)
+            ids_rpu = ids.to("rpu").contiguous()
+        if weight_identity is not None:
+            entry = {
+                "image_rows": image_rows,
+                "weight_identity": weight_identity,
+                "tokens": tokens.detach().clone(),
+                "lang_cpu": lang_emb,
+                "lang_rpu": lang_rpu,
+                "ids_rpu": ids_rpu,
+            }
+            valid = tuple(old for old in entries if old["weight_identity"] == weight_identity)
+            self._pi05_language_prefix_cache = (entry, *valid[:1])
 
     assembled = torch.ops.rpu.assemble_inputs_embeds(
         lang_rpu,

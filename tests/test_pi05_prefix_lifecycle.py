@@ -204,13 +204,14 @@ def test_prepare_then_changed_input_prefix_in_opposite_mode(
                 result = adapter.prepare_graphs({"image": 1, "tokens": tokens})
             assert result["phase"] == "READY" and result["action_bit_equal"]
             assert len(calls) == 3 and model._pi05_prefix_assembly_ok is True
-            cached_language = model._pi05_language_prefix_cache["lang_rpu"]
+            cached_language = calls[-1][0]
+            cached_indices = calls[-1][1]
             retained = prefixes[-1].cpu().clone()
             with torch.inference_mode(not prepare_inference), torch.no_grad():
                 # Same prompt, changed image: the language cache is reusable,
                 # but the image rows must be fetched from the producer anew.
                 changed = predict({"image": 3, "tokens": tokens}, num_steps=1)
-                assert model._pi05_language_prefix_cache["lang_rpu"] is cached_language
+                assert calls[-1][0] is cached_language
                 assert (changed[:, :6] == 3).all()
                 assert torch.equal(changed[:, 6:], retained[:, 6:])
                 assert torch.equal(prefixes[-2].cpu(), retained)
@@ -218,16 +219,20 @@ def test_prepare_then_changed_input_prefix_in_opposite_mode(
                 # identity alone is insufficient, so its detached copy matters.
                 tokens[0, 0] = 4
                 changed_tokens = predict({"image": 3, "tokens": tokens}, num_steps=1)
-                assert model._pi05_language_prefix_cache["lang_rpu"] is not cached_language
+                assert calls[-1][0] is not cached_language
+                assert calls[-1][1] is cached_indices
                 assert not torch.equal(changed_tokens[:, 6:], changed[:, 6:])
                 tokens[0, 0] = 1
                 restored = predict({"image": 1, "tokens": tokens}, num_steps=1)
                 assert torch.equal(restored, retained)
-            cached_language = model._pi05_language_prefix_cache["lang_rpu"]
+                assert calls[-1][0] is cached_language
+                assert calls[-1][1] is cached_indices
             with torch.no_grad():
                 vlm.embed_tokens.weight.add_(1)
                 changed_weights = predict({"image": 1, "tokens": tokens}, num_steps=1)
-            assert model._pi05_language_prefix_cache["lang_rpu"] is not cached_language
+            assert calls[-1][0] is not cached_language
+            assert calls[-1][1] is cached_indices
+            assert len(model._pi05_language_prefix_cache) == 1
             assert torch.equal(changed_weights[:, :6], retained[:, :6])
             assert not torch.equal(changed_weights[:, 6:], retained[:, 6:])
             assert torch.equal(prefixes[-2].cpu(), retained)

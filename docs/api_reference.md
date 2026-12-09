@@ -322,6 +322,15 @@ inputs. Omitting it preserves the policy's normal seeded noise generation.
 Pi0.5 example TOML files expose this as `input.noise`, a path to a tensor saved
 with `torch.save`; the optimized examples require shape `[1, 50, 32]`.
 
+Pass `cache_frames=2` when constructing a Pi0.5 policy to try reusing the
+previous frame's visual and language prefix for one action-chunk inference.
+The default `cache_frames=1` refreshes on every inference. Reuse starts after
+`prepare_graphs` validates the fused, unrolled denoise path. A change to the
+language tokens or mask, supplied CPU state, camera slots or image masks forces
+a refresh. A hit uses the previous camera pixels and runs denoise with the
+current call's noise. Calls to `select_action` that only drain the action queue
+do not advance the cache. Use `[pi05].cache_frames = 2` in a paired TP8 example.
+
 Pi0.5 `prepare_graphs()` reports Graph readiness and replay diagnostics.
 It checks shape, dtype, finite values and Graph invariants.
 `replay_parity.numerical_status` is `DIAGNOSTIC`; `task_quality` is `NOT_EVALUATED`.

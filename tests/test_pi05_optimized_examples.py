@@ -85,6 +85,23 @@ def test_shipped_configs_resolve_physical_choices_and_registered_scope():
     assert registered == required - {retired}
 
 
+def test_two_frame_candidate_is_opt_in_for_paired_examples():
+    common = load("examples/common/config.py")
+    runner = load("examples/runners/pi05/optimized.py")
+    config = common.load_config(CONFIGS / "3cam/w8a16_prefill_w8a8_action_nvfp4_t160.toml")
+    assert runner.example_arguments(config).cache_frames == 1
+    config["pi05"]["cache_frames"] = 2
+    assert runner.example_arguments(config).cache_frames == 2
+    for invalid in (False, 0, 3):
+        config["pi05"]["cache_frames"] = invalid
+        with pytest.raises(ValueError, match="cache_frames"):
+            runner.example_arguments(config)
+    config = common.load_config(CONFIGS / "generic/3cam/fp16_tp4.toml")
+    config["pi05"]["cache_frames"] = 2
+    with pytest.raises(ValueError, match="paired TP8"):
+        runner.example_arguments(config)
+
+
 def test_source_distribution_entries_use_public_catalog_without_manifests(tmp_path):
     for relative in ("examples/common", "examples/runners/pi05", "examples/configs/pi05"):
         shutil.copytree(ROOT / relative, tmp_path / relative,

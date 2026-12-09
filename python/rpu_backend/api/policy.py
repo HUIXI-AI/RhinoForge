@@ -25,6 +25,11 @@ def _validate_batch(batch: dict, *, entry_point: str) -> dict:
     return batch
 
 
+def _validate_cache_frames(cache_frames: int) -> None:
+    if type(cache_frames) is not int or cache_frames not in (1, 2):
+        raise ValueError("cache_frames must be 1 or 2")
+
+
 def _validate_num_steps(num_steps: int | None, *, entry_point: str) -> int | None:
     if num_steps is None:
         return None
@@ -80,6 +85,7 @@ class Pi05Policy:
         rpu_execution=None,
         graph_runtime_policy=None,
         max_seq_len: int | None = None,
+        cache_frames: int = 1,
         **lerobot_kwargs: Any,
     ) -> "Pi05Policy":
         """D-01 canonical (delegates to loader.py per D-3-03).
@@ -88,6 +94,7 @@ class Pi05Policy:
         ``rpu_backend.adapters.pi05.loader`` (v5-02 D-12 relocated from
         ``transformers/pi05/``).
         """
+        _validate_cache_frames(cache_frames)
         if max_seq_len is not None and (type(max_seq_len) is not int or max_seq_len < 1):
             raise ValueError("max_seq_len must be a positive integer")
         if graph_runtime_policy is not None:
@@ -139,6 +146,7 @@ class Pi05Policy:
             0 if chunk_size == "auto" else int(chunk_size)
         )
         policy._adapter._vlm_chunk_size = policy._vlm_chunk_size
+        policy._cache_frames = cache_frames
         return policy
 
     @classmethod
@@ -149,6 +157,7 @@ class Pi05Policy:
         rpu_execution=None,
         graph_runtime_policy=None,
         max_seq_len: int | None = None,
+        cache_frames: int = 1,
     ) -> "Pi05Policy":
         """D-01 convenience.
 
@@ -157,6 +166,7 @@ class Pi05Policy:
         relocated from ``transformers/pi05/adapter.py``; the class body now
         sits in the package's ``__init__.py``).
         """
+        _validate_cache_frames(cache_frames)
         if max_seq_len is not None and (type(max_seq_len) is not int or max_seq_len < 1):
             raise ValueError("max_seq_len must be a positive integer")
         if graph_runtime_policy is not None:
@@ -168,6 +178,7 @@ class Pi05Policy:
         from rpu_backend.api._execution import PI05_EXECUTION_COMPONENTS, PI05_EXECUTION_SUPPORTED
         from rpu_backend.api._execution import bind_rpu_execution
         inst = cls.__new__(cls)
+        inst._cache_frames = cache_frames
         inst._lerobot_policy = lerobot_policy
         owner = getattr(lerobot_policy, "model", lerobot_policy)
         execution_config = bind_rpu_execution(
@@ -296,7 +307,19 @@ class Pi05Policy:
             kwargs["num_steps"] = num_steps
         if noise is not None:
             kwargs["noise"] = noise
-        return self._lerobot_policy.predict_action_chunk(batch, **kwargs)
+        return self._predict_with_frame_cache(
+            self._lerobot_policy.predict_action_chunk, batch, **kwargs
+        )
+
+    def _predict_with_frame_cache(self, predict, batch, **kwargs):
+        if getattr(self, "_cache_frames", 1) == 1:
+            return predict(batch, **kwargs)
+        from rpu_backend.adapters.pi05.runtime import _FRAME_CACHE_REQUEST
+        token = _FRAME_CACHE_REQUEST.set((self._lerobot_policy, batch))
+        try:
+            return predict(batch, **kwargs)
+        finally:
+            _FRAME_CACHE_REQUEST.reset(token)
 
     @torch.no_grad()
     def select_action(self, batch: dict) -> torch.Tensor:
@@ -312,7 +335,9 @@ class Pi05Policy:
         from rpu_backend.runtime.hw_attrs import mark_first_forward_done
         mark_first_forward_done(self._lerobot_policy)
 
-        result = self._lerobot_policy.select_action(batch)
+        result = self._predict_with_frame_cache(
+            self._lerobot_policy.select_action, batch
+        )
 
 
         queue = getattr(self._lerobot_policy, '_action_queue', None)

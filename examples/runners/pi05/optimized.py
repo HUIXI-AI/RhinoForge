@@ -338,7 +338,7 @@ def validate_example_config(config: dict) -> None:
     from examples.common.config import validate_logging_config
     validate_logging_config(config)
     allowed = {
-        "pi05": {"precision", "instruction_residency"},
+        "pi05": {"precision", "instruction_residency", "cache_frames"},
         "input": {"checkpoint", "batch", "noise", "cameras", "text_tokens", "num_steps"},
         "run": {"warmup", "runs", "seed", "output_dir", "profile", "hwperf", "cpu_threads", "torch_num_threads"},
     }
@@ -351,6 +351,9 @@ def validate_example_config(config: dict) -> None:
         raise ValueError(f"[pi05].precision must be one of {_EXAMPLE_PRECISIONS}")
     if "instruction_residency" in profile and profile["instruction_residency"] not in ("auto", "off"):
         raise ValueError("[pi05].instruction_residency must be auto or off")
+    cache_frames = profile.get("cache_frames", 1)
+    if type(cache_frames) is not int or cache_frames not in (1, 2):
+        raise ValueError("[pi05].cache_frames must be 1 or 2")
     if type(inputs.get("cameras")) is not int or inputs["cameras"] not in (2, 3):
         raise ValueError("[input].cameras must be 2 or 3 actual computed images")
     _validate_text_profile(inputs.get("text_tokens", 32), cameras=inputs["cameras"])
@@ -376,6 +379,8 @@ def validate_example_config(config: dict) -> None:
     args = _example_arguments(config)
     execution, paired, _ = resolve_execution(args)
     _, _, _, action = _execution_config(execution)
+    if cache_frames == 2 and not paired:
+        raise ValueError("[pi05].cache_frames=2 requires the paired TP8 profile")
     if steps != 10 and not (
         paired and args.prefill_w8a8 and args.cameras == 3 and args.text_tokens == 160
         and not action.get("action", {}).get("linear_acc32", False)
@@ -391,6 +396,7 @@ def _example_arguments(config):
         precision="w4a16" if "nvfp4" in precision else precision,
         public_precision=precision,
         instruction_residency=profile.get("instruction_residency"),
+        cache_frames=profile.get("cache_frames", 1),
         profile=run.get("profile", False), hwperf=run.get("hwperf", False),
         cameras=inputs["cameras"], text_tokens=inputs.get("text_tokens", 32),
         num_steps=inputs.get("num_steps", 10),
@@ -521,6 +527,7 @@ _RESULTS = vars(_result_helpers)
 
 def run_profile(args, *, bind_libraries=False) -> dict:
     execution, paired, chunk_size = resolve_execution(args)
+    cache_frames = getattr(args, "cache_frames", 1)
     cores = execution["model"]["num_cores"]
     num_steps = getattr(args, "num_steps", 10)
     if paired:
@@ -620,6 +627,8 @@ def run_profile(args, *, bind_libraries=False) -> dict:
             policy = None
             try:
                 policy_options = {}
+                if cache_frames == 2:
+                    policy_options["cache_frames"] = cache_frames
                 if getattr(args, "instruction_residency", None) is not None:
                     from rpu_backend.graph import GraphRuntimePolicy
                     policy_options["graph_runtime_policy"] = GraphRuntimePolicy.from_environment(
@@ -652,6 +661,8 @@ def run_profile(args, *, bind_libraries=False) -> dict:
                         total_ms = (time.perf_counter() - start) * 1000
                         if tuple(output.shape) != (1, 50, 7) or not torch.isfinite(output).all():
                             raise RuntimeError("expected finite action output [1,50,7]")
+                        if cache_frames == 2 and set(phases) == {"denoise_ms"}:
+                            phases.update(vision_ms=0.0, prefill_ms=0.0)
                         if paired and set(phases) != {"vision_ms", "prefill_ms", "denoise_ms"}:
                             raise RuntimeError(f"incomplete optimized timing boundaries: {sorted(phases)}")
                         if index >= args.warmup:
@@ -671,6 +682,8 @@ def run_profile(args, *, bind_libraries=False) -> dict:
                     "profile": getattr(args, "profile", False), "hwperf_enabled": getattr(args, "hwperf", False),
                     "rpu_execution": execution,
                     "instruction_residency": getattr(args, "instruction_residency", None),
+                    "cache_frames": cache_frames,
+                    "frame_cache_hits": sum(row.get("prefill_ms") == 0.0 for row in rows),
                     "cameras": args.cameras, "vision_rows": 256 * args.cameras,
                     "prefix_rows": 256 * args.cameras + args.text_tokens,
                     "text_tokens": args.text_tokens, "valid_text_tokens": valid_tokens,

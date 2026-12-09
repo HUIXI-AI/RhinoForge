@@ -94,6 +94,10 @@ to change allocator mode. [Runtime configuration](../../docs/runtime_config.md#m
   Shape and finite-value validation precede inference; omitting noise keeps
   the default sampling behavior. Keep numerical safety checks enabled. [Policy API](../../docs/api_reference.md#policy-apis)
   [Noise validation tests](../../tests/test_pi05_explicit_noise.py)
+- The opt-in `cache_frames=2` candidate can reuse one prepared visual/language
+  prefix across consecutive action-chunk inferences. Denoise still runs each
+  time. Changes to prompt tensors or supplied state refresh the prefix, while
+  camera pixels may be one inference old. [Policy API](../../docs/api_reference.md#policy-apis)
 - Cold installation reserves capacity for four retained component/safety
   Graphs and one immediate queue before weight transformation. The example
   constructs persistent tensors outside inference mode so version-based

@@ -21,6 +21,7 @@ and replaced nested _run_denoise with dispatcher.
 """
 from __future__ import annotations
 from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import threading
 import weakref
@@ -217,6 +218,22 @@ _PI05_HANDLES: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary
 _PI05_PREPARED_GRAPH_PROFILES: "weakref.WeakKeyDictionary[Any, dict]" = (
     weakref.WeakKeyDictionary()
 )
+_FRAME_CACHE_REQUEST = ContextVar("pi05_frame_cache_request", default=None)
+
+
+def _frame_cache_inputs(model, images, img_masks, tokens, masks):
+    request = _FRAME_CACHE_REQUEST.get()
+    if request is None or request[0].model is not model or images is None:
+        return None
+    policy, batch = request
+    cameras = tuple(key for key in policy.config.image_features if key in batch)
+    geometry = tuple((image.shape, image.dtype, image.device) for image in images)
+    inputs = (tokens, masks, *img_masks)
+    if "observation.state" in batch:
+        inputs += (batch["observation.state"],)
+    if not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in inputs):
+        return None
+    return policy._action_queue, (cameras, geometry, len(img_masks)), inputs
 
 # The first fused call checks the CPU output boundary and records reference
 # differences. Floating-point error metrics are diagnostic, not universal
@@ -1696,17 +1713,32 @@ def install_sample_actions_patch() -> None:
     def _patched_sample_actions(self, images, img_masks, tokens, masks,
                                  noise=None, num_steps=None, **kwargs):
         """CR-R3 Finding 6: EXACT signature match with lerobot modeling_pi05.py:786-795."""
+        prepared = _PI05_PREPARED_GRAPH_PROFILES.get(self)
+        # READY owns both the reusable KV storage and its one-use receipt.
+        previous = prepared.pop("frame_prefix", None) if prepared is not None else None
         # Helper 1: resolve handle + RTC + allowlist + bsize guard
         proceed, fallback = _resolve_handle_and_validate(
             self, images, img_masks, tokens, masks, noise, num_steps, kwargs)
         if not proceed:
             return fallback
 
-        vars(self)["_rpu_last_execution_plan"] = {}
-
         if num_steps is None:
             num_steps = self.config.num_inference_steps
         _validate_prepared_graph_profile(self, num_steps)
+        frame_inputs = None
+        if (prepared is not None and prepared.get("ready_replay_validated")
+                and prepared["runtime"]["denoise_unroll"]):
+            frame_inputs = _frame_cache_inputs(self, images, img_masks, tokens, masks)
+        hit = (
+            previous is not None and frame_inputs is not None
+            and frame_inputs[0] is previous[0]
+            and frame_inputs[1] == previous[1]
+            and len(frame_inputs[2]) == len(previous[2])
+            and all(current.dtype == saved.dtype and torch.equal(current, saved)
+                    for current, saved in zip(frame_inputs[2], previous[2]))
+        )
+        if not hit:
+            vars(self)["_rpu_last_execution_plan"] = {}
 
         # The fused denoise loop is the previous prediction's final subsystem
         # and intentionally keeps its graph-owned SPM plan alive. Reset the
@@ -1723,14 +1755,15 @@ def install_sample_actions_patch() -> None:
         # =====================================================================
 
         # Helper 2: resolve device device (top-level)
-        rpu_device = _resolve_rpu_device(self)
+        rpu_device = _resolve_rpu_device(self) if not hit else None
 
         # Helper 3: noise sampling (top-level)
         x_t = _sample_noise(self, bsize, noise)
 
         # Helper 4: VLM prefill (top-level)
-        past_key_values, prefix_pad_masks, prefix_len = _prefill_prefix_embs(
+        prefix = previous[3] if hit else _prefill_prefix_embs(
             self, images, img_masks, tokens, masks, rpu_device)
+        past_key_values, prefix_pad_masks, prefix_len = prefix
 
         # Helper 5: apply shared KV cache to expert (top-level)
         _apply_kv_cache(self, past_key_values)
@@ -1739,6 +1772,11 @@ def install_sample_actions_patch() -> None:
         x_t = _run_denoise(self, x_t, prefix_pad_masks, past_key_values,
                            num_steps, prefix_len, bsize)
 
+        if not hit and frame_inputs is not None:
+            queue, geometry, inputs = frame_inputs
+            prepared["frame_prefix"] = (
+                queue, geometry, tuple(t.clone() for t in inputs), prefix
+            )
         return x_t
 
     PI05Pytorch.sample_actions = _patched_sample_actions

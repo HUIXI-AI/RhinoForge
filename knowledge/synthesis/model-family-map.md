@@ -98,6 +98,9 @@ to change allocator mode. [Runtime configuration](../../docs/runtime_config.md#m
   prefix across consecutive action-chunk inferences. Denoise still runs each
   time. Changes to prompt tensors or supplied state refresh the prefix, while
   camera pixels may be one inference old. [Policy API](../../docs/api_reference.md#policy-apis)
+- The Action NVFP4 converter can search nearby FP8 block scales for lower weight
+  reconstruction error with the same runtime format. Compare action outputs
+  with matching denoise steps and noise. [Quantization](../../docs/quantization.md#optimized-action-nvfp4-format)
 - Cold installation reserves capacity for four retained component/safety
   Graphs and one immediate queue before weight transformation. The example
   constructs persistent tensors outside inference mode so version-based

@@ -114,6 +114,8 @@ python -m rpu_backend.quant.convert_pi05 --src SOURCE_DIR --dst NVFP4_DIR --acti
 
 `--action-w4` 默认使用 NVFP4 `striped_v2` ABI、block16；Action Q/O/Gate/Up/Down
 使用 NVFP4，K/V 和 VLM 保持 W8。元数据写入 `rpu_quant_config.json`。
+
+可加 `--nvfp4-scale-search` 在转换时搜索相邻的 FP8 块缩放值，降低动作权重的重建误差。权重格式和运行配置保持一致。评估实际使用的去噪步数时，用浮点模型的动作输出作对照。
 选择两相机或三相机的
 [`w8a16_action_nvfp4` 模板](../examples/configs/pi05/README.md)。
 `w8a16_prefill_w8a8_action_nvfp4` 模板在安装时另选 Prefill GateUp A8。

@@ -136,6 +136,11 @@ The `w8a16_prefill_w8a8_action_nvfp4` variant also selects Prefill GateUp A8
 at installation. Keep the checkpoint recipe paired with the selected template;
 `--real-w4` produces the separate per-channel INT4/KV8 format described above.
 
+Add `--nvfp4-scale-search` to compare nearby FP8 block scales and minimize
+Action weight reconstruction error during conversion. The result uses the
+same NVFP4 format and runtime profile. Compare action outputs against the
+floating reference for the intended inference schedule.
+
 The same Action-only converter also accepts these explicit formats:
 
 | `--action-w4-format` | Action weight and scale storage |

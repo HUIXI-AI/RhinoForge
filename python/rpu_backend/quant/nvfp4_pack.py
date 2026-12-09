@@ -43,13 +43,14 @@ def fp4_e2m1_encode(values: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_nvfp4(
-    weight: torch.Tensor,
+    weight: torch.Tensor, *, scale_search: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize [N,K] weight.
 
     Returns ``(fp4_codes[N,K], fp8_scale_codes[K/16,N], tensor_scale[])``.
     The dequantized value is
     ``decode(fp4) * decode(fp8_scale[g,n]) * tensor_scale``.
+    With ``scale_search``, compare nearby FP8 block scales by squared error.
     """
     if weight.dim() != 2:
         raise ValueError(f"expected [N,K], got {tuple(weight.shape)}")
@@ -85,12 +86,41 @@ def quantize_nvfp4(
         (effective_scale == 0).unsqueeze(2),
         torch.zeros_like(codes),
         codes,
-    ).view(n, k)
+    )
+    if scale_search:
+        codes, scale_codes_ng = _refine_block_scales(
+            blocked, codes, scale_codes_ng, tensor_scale
+        )
     return (
-        codes.contiguous(),
+        codes.view(n, k).contiguous(),
         scale_codes_ng.t().contiguous(),
         tensor_scale.contiguous(),
     )
+
+
+def _refine_block_scales(blocked, codes, original_scales, tensor_scale):
+    levels = _FP4_VALUES.to(blocked.device)
+    boundaries = (levels[:-1] + levels[1:]) * 0.5
+    magnitude = blocked.abs()
+    effective = original_scales.view(torch.float8_e4m3fn).float() * tensor_scale
+    original = levels[(codes & 7).long()] * effective.unsqueeze(-1)
+    best_error = (magnitude - original).square().sum(dim=-1)
+    best_scales = original_scales
+
+    # Positive E4M3 encodings are monotonic, so adjacent codes are nearby scales.
+    for offset in (-1, 1, -2, 2, -3, 3, -4, 4):
+        candidate = (original_scales.to(torch.int16) + offset).clamp_(1, 126).to(torch.uint8)
+        scale = (candidate.view(torch.float8_e4m3fn).float() * tensor_scale).unsqueeze(-1)
+        rounded = levels[torch.bucketize(magnitude / scale, boundaries)]
+        error = (magnitude - rounded * scale).square().sum(dim=-1)
+        better = (error < best_error) & (original_scales != 0)
+        best_error = torch.where(better, error, best_error)
+        best_scales = torch.where(better, candidate, best_scales)
+
+    effective = best_scales.view(torch.float8_e4m3fn).float() * tensor_scale
+    refined = fp4_e2m1_encode(blocked / effective.masked_fill(effective == 0, 1).unsqueeze(-1))
+    codes = torch.where((best_scales != original_scales).unsqueeze(-1), refined, codes)
+    return codes, best_scales
 
 
 def dequantize_nvfp4(

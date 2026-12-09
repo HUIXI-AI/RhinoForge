@@ -45,7 +45,7 @@ W8A16 使用逐输出通道 INT8 权重、FP16 scale 和 FP16 激活。patch emb
 
 `pi05.precision` 改为 `"w8a16_prefill_w8a8_action_nvfp4"`，权重目录不变。唯一新增的量化范围是 VLM 预填充 Gate/Up 的输入激活：由 FP16 转为 INT8，与原有 W8 权重组成 W8A8；其余投影仍为 A16。激活随输入在推理时转换，因此没有新的离线权重包。
 
-三图 T160、Action ACC16 的 W8A8 + NVFP4 配置允许将 `input.num_steps` 改为 `1`、`2`、`3` 或 `5`。动作阶段继续使用 GeGLU 融合和预计算的 AdaRMS 表。每个步数单独准备 Graph。
+三图 T160、Action NVFP4 ACC16 配置允许将 `input.num_steps` 改为 `1`、`2`、`3` 或 `5`。预填充可选 W8A16 或 W8A8，动作阶段继续使用 GeGLU 融合和预计算的 AdaRMS 表。每个步数单独准备 Graph。使用 W8A16 预填充时，`RPU_PI05_PREFILL_KEY_MASK` 应设为 `0`。
 
 候选开关 `[pi05].cache_frames = 2` 在融合去噪 Graph 准备完成后，每两次动作块推理刷新一次视觉和预填充。语言输入、传入的机器人状态或相机槽位变化时提前刷新。命中时使用上一帧图像生成的缓存，当前请求仍执行完整去噪。默认值为 `1`，每次刷新。报告中的 `frame_cache_hits` 统计计时区间内的命中次数。
 

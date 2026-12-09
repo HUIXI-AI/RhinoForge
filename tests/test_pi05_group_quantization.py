@@ -105,6 +105,31 @@ def test_nvfp4_loader_keeps_fp32_tensor_scale_and_rejects_precision_mismatch():
     assert (reconstructed - weight).norm() / weight.norm() < .15
 
 
+def test_nvfp4_scale_search_reduces_block_error_without_changing_storage():
+    from rpu_backend.quant.nvfp4_pack import dequantize_nvfp4
+
+    name = "model" + PI05_EXPERT_ANCHOR + "0.mlp.down_proj.weight"
+    weight = torch.randn(8, 64, generator=torch.Generator().manual_seed(12)).half()
+    weight[0].zero_()
+    weight[1, 0] = 8
+    base, _, _, base_bytes = _convert_tensor(name, weight, bits=4, w4_format="nvfp4")
+    tuned, _, _, tuned_bytes = _convert_tensor(
+        name, weight, bits=4, w4_format="nvfp4", nvfp4_scale_search=True
+    )
+    assert tuned_bytes == base_bytes
+    assert all(tuned[key].dtype == value.dtype and tuned[key].shape == value.shape
+               for key, value in base.items())
+    scale = name.removesuffix(".weight") + ".weight_scale"
+    tensor_scale = name.removesuffix(".weight") + ".tensor_scale"
+    assert torch.equal(tuned[tensor_scale], base[tensor_scale])
+    assert torch.equal(tuned[scale][:, 0], base[scale][:, 0])
+    errors = [(dequantize_nvfp4(tensors[name], tensors[scale], tensors[tensor_scale])
+               - weight.float()).square().view(8, 4, 16).sum(dim=-1)
+              for tensors in (base, tuned)]
+    assert torch.all(errors[1] <= errors[0])
+    assert errors[1].sum() < errors[0].sum()
+
+
 def test_native_optional_tensor_list_schemas_parse_without_loading_rpu():
     import re
     from pathlib import Path

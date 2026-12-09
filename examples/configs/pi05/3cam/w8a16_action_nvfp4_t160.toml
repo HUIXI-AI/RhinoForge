@@ -7,6 +7,7 @@ checkpoint = "/path/to/pi05_action_nvfp4"
 batch = "/path/to/pi05_3cam_t160_batch.pt"
 cameras = 3
 text_tokens = 160
+# With Action ACC16, 1, 2, 3, and 5 also use the fused denoise graph.
 num_steps = 10
 # noise = "/path/to/fixed_cpu_noise.pt"
 

@@ -112,6 +112,7 @@ def _convert_tensor(
     bits: int,
     int8_keep_suffixes: tuple[str, ...] = (),
     w4_format: str = "legacy_int4",
+    nvfp4_scale_search: bool = False,
 ) -> tuple[dict[str, torch.Tensor], int, int, int]:
     bytes_in = tensor.numel() * tensor.element_size()
     if _is_pi05_quant_proj(name):
@@ -129,7 +130,7 @@ def _convert_tensor(
                 f"with dtype {tensor.dtype}"
             )
         if eff_bits == 4 and w4_format == "nvfp4":
-            codes, scale, tensor_scale = quantize_nvfp4(tensor)
+            codes, scale, tensor_scale = quantize_nvfp4(tensor, scale_search=nvfp4_scale_search)
             out = {name: codes, _scale_name(name): scale,
                    name.removesuffix(".weight") + ".tensor_scale": tensor_scale}
             return out, 1, 0, sum(t.numel() * t.element_size() for t in out.values())
@@ -228,9 +229,12 @@ def convert_checkpoint(
     real_w4: bool = False,
     action_w4: bool = False,
     action_w4_format: str = "nvfp4",
+    nvfp4_scale_search: bool = False,
 ) -> dict:
     if action_w4_format not in ("nvfp4", "int4_g128", "legacy_int4"):
         raise ValueError("action_w4_format must be nvfp4, int4_g128, or legacy_int4")
+    if nvfp4_scale_search and not (action_w4 and action_w4_format == "nvfp4"):
+        raise ValueError("nvfp4_scale_search requires Action NVFP4")
     if action_w4:
         bits, real_w4 = 4, True
     src = Path(src).expanduser().resolve()
@@ -280,6 +284,7 @@ def convert_checkpoint(
                     name, tensors[name], bits=(8 if action_w4 and target == "vlm" else bits),
                     int8_keep_suffixes=int8_keep_suffixes,
                     w4_format=action_w4_format if action_w4 else "legacy_int4",
+                    nvfp4_scale_search=nvfp4_scale_search,
                 )
                 out.update(converted)
                 stats["n_quantized"] += n_quant
@@ -331,6 +336,8 @@ def convert_checkpoint(
                                     nvfp4_block_size=16,
                                     note="Action Q/O/Gate/Up/Down E2M1 + FP8 block16 + FP32 tensor scale; K/V and VLM W8; accumulation selected by cold linear_acc32 config.")
                 quant_config.pop("int4_group_size")
+                if nvfp4_scale_search:
+                    quant_config["nvfp4_scale_selection"] = "block_mse"
             stats["method"] = quant_config["method"]
         with (tmp / "config.json").open("w") as f:
             json.dump(config, f, indent=2)
@@ -380,6 +387,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Action Q/O/Gate/Up/Down W4 (default NVFP4); K/V and VLM W8")
     parser.add_argument("--action-w4-format", choices=("nvfp4", "int4_g128", "legacy_int4"),
                         default="nvfp4", help="NVFP4 (default), true K128 INT4, or legacy per-channel INT4")
+    parser.add_argument("--nvfp4-scale-search", action="store_true",
+                        help="try nearby NVFP4 block scales to minimize weight reconstruction error")
     args = parser.parse_args(argv)
     bits = 4 if args.fake_w4 or args.action_w4 else 8
 
@@ -405,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
             args.src, args.dst, bits=bits, int8_keep_suffixes=int8_keep_suffixes,
             real_w4=args.real_w4, action_w4=args.action_w4,
             action_w4_format=args.action_w4_format,
+            nvfp4_scale_search=args.nvfp4_scale_search,
         )
     except (FileExistsError, FileNotFoundError, TypeError, ValueError) as exc:
         print(f"[convert_pi05] error: {exc}", file=sys.stderr)

@@ -635,7 +635,9 @@ def test_measurement_preserves_cold_execution_and_closes_before_reporting(
         assert report["artifacts"]["report"] == str(tmp_path / "result/report.json")
         assert len(report["samples_ms"]) == 3 and report["warmup"] == 2
         assert report["cpu_runtime"]["torch_num_threads"] == 3
-        assert report["cpu_runtime"]["torch_num_interop_threads"] == (24 if num_steps == 10 else 1)
+        assert report["cpu_runtime"]["torch_num_interop_threads"] == (
+            1 if num_steps != 10 and precision == "w8a16_prefill_w8a8_action_nvfp4" else 24
+        )
         assert report["cpu_runtime"]["OMP_NUM_THREADS"] == "3"
         assert report["execution_route"] == ("paired_tp8" if paired else "generic")
         assert report["precision"] == precision and report["num_steps"] == num_steps
@@ -677,9 +679,10 @@ def test_diagnostic_profile_is_extra_and_hwperf_starts_before_model_install(monk
         monkeypatch, tmp_path, "fp16", None, True, None, diagnostics=True)
 
 
-def test_short_nvfp4_schedule_reaches_prepare_and_inference(monkeypatch, tmp_path):
+@pytest.mark.parametrize("precision", ["w8a16_action_nvfp4", "w8a16_prefill_w8a8_action_nvfp4"])
+def test_short_nvfp4_schedule_reaches_prepare_and_inference(monkeypatch, tmp_path, precision):
     test_measurement_preserves_cold_execution_and_closes_before_reporting(
-        monkeypatch, tmp_path, "w8a16_prefill_w8a8_action_nvfp4", None, True, None, num_steps=3)
+        monkeypatch, tmp_path, precision, None, True, None, num_steps=5)
 
 
 @pytest.mark.parametrize("execution", [

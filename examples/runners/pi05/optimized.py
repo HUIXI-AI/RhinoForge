@@ -382,10 +382,10 @@ def validate_example_config(config: dict) -> None:
     if cache_frames == 2 and not paired:
         raise ValueError("[pi05].cache_frames=2 requires the paired TP8 profile")
     if steps != 10 and not (
-        paired and args.prefill_w8a8 and args.cameras == 3 and args.text_tokens == 160
+        paired and args.precision == "w4a16" and args.cameras == 3 and args.text_tokens == 160
         and not action.get("action", {}).get("linear_acc32", False)
     ):
-        raise ValueError("Short Pi0.5 schedules require the three-camera T160 Prefill W8A8 + Action NVFP4 ACC16 profile")
+        raise ValueError("Short Pi0.5 schedules require the three-camera T160 Action NVFP4 ACC16 profile")
 
 
 def _example_arguments(config):

@@ -412,13 +412,13 @@ _RPU_ALLOWED_SAMPLE_ACTIONS_KWARGS = {"num_steps"}
 
 
 # ===========================================================================
-# B3·A·2 (2026-05-27): prefix 4D attention mask LRU-1 cache + helpers.
+# B3·A·2 (2026-05-27): prefix 4D attention mask cache + helpers.
 # Spec §5.2 + Rev 4 corrections C3/C4/C5/C6/R3-* / R4-3.
 # ===========================================================================
 
 # Atomic tuple snapshot — readers grab `snap = _PREFIX_MASK_SNAPSHOT`
 # locally before comparing key. Writers serialize via the lock.
-_PREFIX_MASK_SNAPSHOT: "tuple | None" = None  # (key, mask4d, pos_ids) or None
+_PREFIX_MASK_SNAPSHOT: tuple = ()  # Up to two (key, mask4d, pos_ids) entries.
 _PREFIX_MASK_LOCK = threading.Lock()
 _PREFIX_MASK_CACHE_HITS: int = 0
 _PREFIX_MASK_CACHE_MISSES: int = 0
@@ -475,7 +475,7 @@ def _make_cache_key(prefix_pad_masks, prefix_att_masks):
 def _cached_build_prefix_mask_4d(
     prefix_pad_masks, prefix_att_masks, prepare_4d_fn, *, output_dtype=None,
 ):
-    """Build (mask_4d, position_ids) with LRU-1 cache + fast-path guard.
+    """Build (mask_4d, position_ids) with a two-entry cache and fast-path guard.
 
     Spec §5.2 Rev 4:
     - C3: helper accepts prefix_att_masks; only fast-paths when att is truly
@@ -498,10 +498,10 @@ def _cached_build_prefix_mask_4d(
         return (mask4d, torch.cumsum(prefix_pad_masks, dim=1) - 1)
 
     key = _make_cache_key(prefix_pad_masks, prefix_att_masks) + (output_dtype,)
-    snap = _PREFIX_MASK_SNAPSHOT  # GIL-atomic read of tuple/None
-    if snap is not None and snap[0] == key:
-        _PREFIX_MASK_CACHE_HITS += 1
-        return snap[1], snap[2]
+    for cached_key, mask4d, pos_ids in _PREFIX_MASK_SNAPSHOT:
+        if cached_key == key:
+            _PREFIX_MASK_CACHE_HITS += 1
+            return mask4d, pos_ids
 
     _PREFIX_MASK_CACHE_MISSES += 1
     # Fast-path guard: att must be truly all-zero for outer-product shortcut.
@@ -516,7 +516,8 @@ def _cached_build_prefix_mask_4d(
     pos_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
     with _PREFIX_MASK_LOCK:
-        _PREFIX_MASK_SNAPSHOT = (key, mask4d, pos_ids)  # atomic re-assign
+        previous = tuple(entry for entry in _PREFIX_MASK_SNAPSHOT if entry[0] != key)
+        _PREFIX_MASK_SNAPSHOT = ((key, mask4d, pos_ids), *previous[:1])
 
     return mask4d, pos_ids
 
@@ -525,7 +526,7 @@ def _reset_prefix_mask_cache():
     """Reset cache state — test fixture helper (Rev 3 C7)."""
     global _PREFIX_MASK_SNAPSHOT, _PREFIX_MASK_CACHE_HITS, _PREFIX_MASK_CACHE_MISSES
     with _PREFIX_MASK_LOCK:
-        _PREFIX_MASK_SNAPSHOT = None
+        _PREFIX_MASK_SNAPSHOT = ()
         _PREFIX_MASK_CACHE_HITS = 0
         _PREFIX_MASK_CACHE_MISSES = 0
 
@@ -945,7 +946,7 @@ def _prefill_prefix_embs(self, images, img_masks, tokens, masks, rpu_device):
     _pi05_probe_save("prefix_embs", prefix_embs)
     _pi05_probe_save("prefix_pad_masks", prefix_pad_masks)
     _pi05_probe_save("prefix_att_masks", prefix_att_masks)
-    # B3·A·2 (2026-05-27): cache hit returns last (mask4d, pos_ids) verbatim;
+    # B3·A·2 (2026-05-27): cache hit returns the matching mask and positions;
     # cache miss with all-zero att uses pad-outer-product fast-path; otherwise
     # calls upstream make_att_2d_masks. Spec §5.2.
     prefix_att_2d_masks_4d, prefix_position_ids = _cached_build_prefix_mask_4d(
@@ -1062,9 +1063,9 @@ def _build_attention_mask_4d(self, prefix_pad_masks, prefix_len, bsize,
             str(dtype),
             str(device),
         )
-        snapshot = self._rpu_denoise_mask_cache
-        if snapshot is not None and snapshot[0] == cache_key:
-            return snapshot[1]
+        for key, cached_mask in self._rpu_denoise_mask_cache or ():
+            if key == cache_key:
+                return cached_mask
 
     from lerobot.policies.pi05.modeling_pi05 import make_att_2d_masks
     suffix_pad_masks = torch.ones(bsize, chunk_size, dtype=torch.bool, device=device)
@@ -1079,7 +1080,9 @@ def _build_attention_mask_4d(self, prefix_pad_masks, prefix_len, bsize,
     full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
     if cache_enabled:
         full_att_2d_masks_4d = versioned_cpu_mask(full_att_2d_masks_4d)
-        self._rpu_denoise_mask_cache = (cache_key, full_att_2d_masks_4d)
+        previous = tuple(entry for entry in self._rpu_denoise_mask_cache or ()
+                         if entry[0] != cache_key)
+        self._rpu_denoise_mask_cache = ((cache_key, full_att_2d_masks_4d), *previous[:1])
     return full_att_2d_masks_4d
 
 

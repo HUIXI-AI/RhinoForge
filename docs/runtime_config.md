@@ -342,7 +342,7 @@ model construction and first capture.
 | `RPU_PI05_GEMMA_GRAPH` | **PB(true)** | VLM construction / **MODEL** | Enables the Gemma GraphCache path. It requires stable prefix/cache owners. |
 | `RPU_PI05_KEEP_CPU` | Unset/empty only; any non-empty value, including `0`, raises | Pi0.5 installation / **MODEL** | Retired-path tripwire. CPU weight retention through this variable is intentionally unsupported. |
 | `RPU_PI05_KVINSERT_PAD16` | **B01(false)** | Expert construction / **MODEL** | Pads and masks KV rows. It changes cache layout and Graph signatures. |
-| `RPU_PI05_PREFIX_MASK_CACHE` | **PB(true)** | Each action call / **CALL** | Reuses a one-entry host mask cache. `0` recomputes it; correctness still requires stable Graph inputs. |
+| `RPU_PI05_PREFIX_MASK_CACHE` | **PB(true)** | Each action call / **CALL** | Reuses up to two host masks and position tables keyed by mask contents. `0` recomputes them; correctness still requires stable Graph inputs. |
 | `RPU_PI05_PREFIX_PAD16` | **PB(true)** | Prefix planning / **CALL**; rebuild Graph for a new plan | Adds masked prefix padding for admitted shapes. It changes execution length/signature, not logical prefix length. |
 | `RPU_PI05_SIGLIP_BATCH` | **PB(true)** | SigLIP construction / **MODEL** | Packs compatible camera inputs. Disabling changes Graph shapes and host/device traffic. |
 | `RPU_PI05_SIGLIP_GRAPH` | **PB(true)** | SigLIP construction / **MODEL** | Enables the SigLIP GraphCache path. `0` is a diagnostic fallback with different timing. |

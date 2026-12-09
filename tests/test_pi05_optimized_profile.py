@@ -312,7 +312,7 @@ def test_fp16_precomputed_adarms_table_does_not_call_weight_quantizer(monkeypatc
 
 def test_fp16_mask_cache_binds_dtype_and_mask_content(monkeypatch):
     monkeypatch.setattr(runtime, "_prefix_mask_cache_enabled", lambda: True)
-    monkeypatch.setattr(runtime, "_PREFIX_MASK_SNAPSHOT", None)
+    monkeypatch.setattr(runtime, "_PREFIX_MASK_SNAPSHOT", ())
     pads = torch.tensor([[True, True, False]])
     att = torch.zeros_like(pads)
     def prepare(value):
@@ -321,11 +321,16 @@ def test_fp16_mask_cache_binds_dtype_and_mask_content(monkeypatch):
     mask16, _ = runtime._cached_build_prefix_mask_4d(pads, att, prepare, output_dtype=torch.float16)
     assert mask16.dtype == torch.float16
     assert torch.equal(mask16, mask32.half())
+    assert runtime._cached_build_prefix_mask_4d(pads, att, prepare)[0] is mask32
     hit, _ = runtime._cached_build_prefix_mask_4d(pads, att, prepare, output_dtype=torch.float16)
     assert hit is mask16
     pads[0, 2] = True
     changed, _ = runtime._cached_build_prefix_mask_4d(pads, att, prepare, output_dtype=torch.float16)
     assert changed is not mask16 and not torch.equal(changed, mask16)
+    pads[0, 2] = False
+    assert runtime._cached_build_prefix_mask_4d(pads, att, prepare, output_dtype=torch.float16)[0] is mask16
+    rebuilt, _ = runtime._cached_build_prefix_mask_4d(pads, att, prepare)
+    assert rebuilt is not mask32 and torch.equal(rebuilt, mask32)
 
 
 def test_public_prepare_forwards_table_option_and_rejects_nonbool():

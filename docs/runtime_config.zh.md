@@ -319,7 +319,7 @@ Pi0.5 loader 负责这些设置。Graph selector 必须在模型构造和首次 
 | `RPU_PI05_GEMMA_GRAPH` | **PB(true)** | VLM 构造 / **MODEL** | 启用 Gemma GraphCache 路径。需要稳定 prefix/cache owner。 |
 | `RPU_PI05_KEEP_CPU` | 只接受未设置/空；任意非空值（包括 `0`）都会引发错误 | Pi0.5 安装 / **MODEL** | retired-path tripwire。刻意不支持通过该变量保留 CPU 权重。 |
 | `RPU_PI05_KVINSERT_PAD16` | **B01(false)** | Expert 构造 / **MODEL** | 对 KV row 做 padding/mask。它会改变 cache layout 和 Graph signature。 |
-| `RPU_PI05_PREFIX_MASK_CACHE` | **PB(true)** | 每次 action 调用 / **CALL** | 复用 one-entry host mask cache。`0` 会重新计算；正确性仍要求稳定 Graph input。 |
+| `RPU_PI05_PREFIX_MASK_CACHE` | **PB(true)** | 每次 action 调用 / **CALL** | 按掩码内容复用最多两组主机掩码和位置表。`0` 会重新计算，Graph 仍要求输入契约保持稳定。 |
 | `RPU_PI05_PREFIX_PAD16` | **PB(true)** | Prefix 规划 / **CALL**；新 plan 需重建 Graph | 为允许的 shape 增加 masked prefix padding。它改变 execution length/signature，不改变 logical prefix length。 |
 | `RPU_PI05_SIGLIP_BATCH` | **PB(true)** | SigLIP 构造 / **MODEL** | 打包兼容 camera input。禁用会改变 Graph shape 和 host/设备 traffic。 |
 | `RPU_PI05_SIGLIP_GRAPH` | **PB(true)** | SigLIP 构造 / **MODEL** | 启用 SigLIP GraphCache 路径。`0` 是 timing 不同的诊断 fallback。 |

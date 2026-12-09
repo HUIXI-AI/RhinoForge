@@ -158,3 +158,9 @@ def test_pi05_denoise_content_cache_publishes_versioned_mask(monkeypatch):
         assert a is not b and a.shape == b.shape
         assert not a.is_inference() and not b.is_inference()
         assert a[0, 0, 0, 1] == 0 and torch.isneginf(b[0, 0, 0, 1])
+        prefix[0, 1] = True
+        assert get(owner, prefix, 3, 1, 4, torch.float32, "cpu") is a
+        assert get(owner, prefix, 3, 1, 4, torch.float16, "cpu") is not a
+        assert get(owner, prefix, 3, 1, 4, torch.float32, "cpu") is not a
+        prefix[0, 1] = False
+        assert torch.equal(get(owner, prefix, 3, 1, 4, torch.float32, "cpu"), b)

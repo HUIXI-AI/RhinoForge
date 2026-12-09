@@ -647,7 +647,7 @@ def test_b3a2_env_optout(monkeypatch):
     assert call_count[0] == 2, f'env opt-out should call upstream every time; got {call_count[0]}'
     assert _rt._PREFIX_MASK_CACHE_MISSES == 0
     assert _rt._PREFIX_MASK_CACHE_HITS == 0
-    assert _rt._PREFIX_MASK_SNAPSHOT is None
+    assert _rt._PREFIX_MASK_SNAPSHOT == ()
 
 def test_b3a2_thread_safety():
     from rpu_backend.adapters.pi05 import runtime as _rt
@@ -690,7 +690,7 @@ def test_b3a2_device_mismatch():
     assert key_cpu != key_rpu, 'device should be part of the key'
     assert isinstance(key_cpu, tuple) and len(key_cpu) == 8
 
-def test_denoise_mask_cache_lru1_content_key():
+def test_denoise_mask_cache_keeps_alternating_content_keys():
     from rpu_backend.adapters.pi05.runtime import _build_attention_mask_4d
 
     class _Policy:
@@ -709,3 +709,4 @@ def test_denoise_mask_cache_lru1_content_key():
     mask_b = _build_attention_mask_4d(policy, pad_b, 8, 1, 4, torch.float16, torch.device('cpu'))
     assert mask_b is not mask_a
     assert not torch.equal(mask_b, mask_a)
+    assert _build_attention_mask_4d(policy, pad_a, 8, 1, 4, torch.float16, torch.device('cpu')) is mask_a

@@ -522,6 +522,22 @@ def _cached_build_prefix_mask_4d(
     return mask4d, pos_ids
 
 
+def _build_prefill_key_mask(pad_masks, att_masks, prepare_4d):
+    """Keep only the common key mask for contiguous, bidirectional Pi0.5 prefixes."""
+    if (pad_masks.device.type != "cpu" or pad_masks.shape != (1, 928)
+        or pad_masks.dtype != torch.bool or att_masks.shape != pad_masks.shape
+        or torch.count_nonzero(att_masks)):
+        raise ValueError("Pi0.5 key mask requires a bidirectional C464 prefix")
+    valid_length = int(pad_masks.sum())
+    rows = torch.arange(928, device="cpu")
+    if valid_length < 768 or not torch.equal(pad_masks[0], rows < valid_length):
+        raise ValueError("Pi0.5 key mask requires a contiguous prefix with right padding")
+    # A padded query can differ locally, but its K/V remains hidden at every
+    # layer and during denoise. Only K/V for visible queries affects actions.
+    mask = prepare_4d(pad_masks[:, None, :]).to(torch.float16)
+    return mask.expand(1, 1, 928, 928), rows.clamp_max(valid_length - 1).unsqueeze(0)
+
+
 def _reset_prefix_mask_cache():
     """Reset cache state — test fixture helper (Rev 3 C7)."""
     global _PREFIX_MASK_SNAPSHOT, _PREFIX_MASK_CACHE_HITS, _PREFIX_MASK_CACHE_MISSES
@@ -949,12 +965,17 @@ def _prefill_prefix_embs(self, images, img_masks, tokens, masks, rpu_device):
     # B3·A·2 (2026-05-27): cache hit returns the matching mask and positions;
     # cache miss with all-zero att uses pad-outer-product fast-path; otherwise
     # calls upstream make_att_2d_masks. Spec §5.2.
-    prefix_att_2d_masks_4d, prefix_position_ids = _cached_build_prefix_mask_4d(
-        prefix_pad_masks, prefix_att_masks, self._prepare_attention_masks_4d,
-        output_dtype=(torch.float16 if getattr(
-            self, "_pi05_prefill_mask_fp16", False
-        ) else None),
-    )
+    if getattr(self, "_pi05_prefill_key_mask", False):
+        prefix_att_2d_masks_4d, prefix_position_ids = _build_prefill_key_mask(
+            prefix_pad_masks, prefix_att_masks, self._prepare_attention_masks_4d,
+        )
+    else:
+        prefix_att_2d_masks_4d, prefix_position_ids = _cached_build_prefix_mask_4d(
+            prefix_pad_masks, prefix_att_masks, self._prepare_attention_masks_4d,
+            output_dtype=(torch.float16 if getattr(
+                self, "_pi05_prefill_mask_fp16", False
+            ) else None),
+        )
     _pi05_probe_save("prefix_att_2d_masks_4d", prefix_att_2d_masks_4d)
     _pi05_probe_save("prefix_position_ids", prefix_position_ids)
     self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001

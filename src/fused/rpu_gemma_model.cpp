@@ -958,6 +958,15 @@ public:
         // rpu_gemma2_model.cpp is the sibling that already had both; this is its
         // treatment verbatim.
         bool has_explicit_mask = attention_mask.has_value() && attention_mask->defined();
+        if (pi05_prefill_key_mask_) {
+            TORCH_CHECK(pi05_prefill_a8_ && pi05_pair_slab_compact() && kv_only_entry &&
+                            position == 0 && seq_len == pi05_prefix_rows() &&
+                            has_explicit_mask && attention_mask->device().is_cpu() &&
+                            attention_mask->scalar_type() == at::kHalf &&
+                            attention_mask->sizes() == at::IntArrayRef({1, 1, seq_len, seq_len}) &&
+                            attention_mask->stride(-2) == 0,
+                        "Pi0.5 compact key mask requires the exact C464 KV-only W8A8 profile and a broadcast mask");
+        }
         std::optional<at::Tensor> effective_mask = attention_mask;
         if (has_explicit_mask) {
             is_causal = false;
@@ -1232,7 +1241,7 @@ protected:
                     append(FmbRouteFamily::GRAPH_SCHEDULE, PI05_DOWN_PAIR_SCHEDULE_SITE,
                            1, 0, pi05_down_pair_arguments(), half);
                 append(FmbRouteFamily::GRAPH_SCHEDULE, PI05_DOWN_PAIR_MASK_SITE,
-                       pi05_pair_mask_selector(half), 0, {pi05_pair_mask_bytes(), half}, half);
+                       pi05_pair_mask_selector(half), 0, {pi05_pair_mask_transfer_bytes(), half}, half);
                 if (o_pair) {
                     // Compact companion is named by the independent O route.
                 } else if (owner_norm) {
@@ -1352,7 +1361,7 @@ protected:
                 // this chunk, not the full cache read by Gemma attention.
                 {/*batch=*/1, chunk.len, position + physical_len,
                  num_q_heads(), num_kv_heads(), head_dim(), attn_tp(),
-                 /*MASK_2D=*/4},
+                 pi05_prefill_key_mask_ ? 5 : 4},
                 chunk.idx);
             if (o_pair) continue;  // O and both compact norm chains run in COMP1.
             if (fused_o_chain) {
@@ -2212,7 +2221,7 @@ protected:
                 (resident_masks ? static_cast<uint32_t>(chunk.idx * pi05_pair_mask_bytes()) : 0);
         if (paired_down) ctx().consume_physical_route(FmbRouteFamily::GRAPH_SCHEDULE,
             PI05_DOWN_PAIR_MASK_SITE, pi05_pair_mask_selector(chunk.idx), 0,
-            {pi05_pair_mask_bytes(), chunk.idx}, chunk.idx);
+            {pi05_pair_mask_transfer_bytes(), chunk.idx}, chunk.idx);
         if (paired_down ? pi05_pair_mask_upload(layer_idx, chunk.idx) : (!resident_masks || layer_idx == 0)) {
             gemma_upload_chunk_pm(chunk_masks_[chunk.idx], mask_offset, seq_len,
                                   ctx().position + seq_len_, tp);
@@ -2442,6 +2451,9 @@ private:
     int64_t pi05_pair_owner_bytes() const { return pi05_pair_slab_bytes() / 8; }
     int64_t pi05_pair_owner_elements() const { return pi05_pair_owner_bytes() / 2; }
     int64_t pi05_pair_mask_bytes() const { return pi05_pair_rows() * pi05_prefix_rows() * 2; }
+    int64_t pi05_pair_mask_transfer_bytes() const {
+        return pi05_prefill_key_mask_ ? pi05_prefix_rows() * 2 : pi05_pair_mask_bytes();
+    }
     int64_t pi05_pair_tile_rows() const {
         return pi05_pair_rows() == 464 ? 80 : pi05_pair_rows() == 448 ? 96 :
             (pi05_pair_rows() == 432 ? 112 : (pi05_pair_rows() == 416 ? 128 : 160));
@@ -3930,7 +3942,7 @@ private:
             for (int half = 0; half != 2; ++half) {
                 if (!pi05_prefill_o_pair_)
                     add(PI05_DOWN_PAIR_SCHEDULE_SITE, FmbRouteFamily::GRAPH_SCHEDULE, 1, pi05_down_pair_arguments(), half);
-                add(PI05_DOWN_PAIR_MASK_SITE, FmbRouteFamily::GRAPH_SCHEDULE, pi05_pair_mask_selector(half), {pi05_pair_mask_bytes(), half}, half);
+                add(PI05_DOWN_PAIR_MASK_SITE, FmbRouteFamily::GRAPH_SCHEDULE, pi05_pair_mask_selector(half), {pi05_pair_mask_transfer_bytes(), half}, half);
                 if (pi05_prefill_o_pair_) {
                     // Dedicated compact norm/companion routes are checked separately.
                 } else if (pi05_prefill_owner_norm_) {
@@ -4134,6 +4146,8 @@ private:
         !linear_acc32_ && pi05_kernel_opt_in("RPU_PI05_PREFILL_CARRY_AB");
     const bool pi05_prefill_mask_resident_ =
         !linear_acc32_ && pi05_kernel_opt_in("RPU_PI05_PREFILL_MASK_RESIDENT");
+    const bool pi05_prefill_key_mask_ =
+        pi05_kernel_opt_in("RPU_PI05_PREFILL_KEY_MASK");
     int64_t pi05_prefill_dma_policy() const {
         return (pi05_prefill_carry_a_ ? 1 : 0) |
             (pi05_prefill_carry_ab_ ? 2 : 0) |
@@ -4339,6 +4353,7 @@ private:
             const auto o_policy = pi05_o_pair_arguments();
             identity.insert(identity.end(), o_policy.begin(), o_policy.end());
         }
+        if (pi05_prefill_key_mask_) identity.push_back(5);
         identity.push_back(static_cast<int64_t>(rmsnorm_spm_contract_.capability));
         append_kvinsert_cost_scalar_identity(identity, eps_);
         identity.push_back(static_cast<int64_t>(layer_weights_.size()));
@@ -4425,6 +4440,14 @@ private:
 
         const uint64_t generation = installed_model_state_generation();
         const int64_t total_kv_seq_len = ctx().position + ctx().seq_len;
+        if (pi05_prefill_key_mask_) {
+            auto key_mask = raw_mask_->select(0, 0).select(0, 0).narrow(0, 0, 1);
+            auto prepared = gemma_build_chunk_pm(key_mask, false, 1, total_kv_seq_len,
+                                                sdpa_stable_mask_cache(), 0);
+            prepared.mask_type = 5;
+            chunk_masks_.assign(plan.num_chunks, prepared);
+            return;
+        }
         // The raw input's full backing matters: contiguous()/dtype conversion
         // can otherwise hide a CPU alias of a private slot, including its tail.
         uintptr_t source_base = 0;

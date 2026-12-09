@@ -237,6 +237,10 @@ def patch_gemma_model_for_rpu_all_layers_once(
         "RPU_PI05_PREFILL_KV_ONLY", default=False,
         cpp_mirror="src/fused/rpu_gemma_model.cpp",
     )
+    _prefill_key_mask = rpu_env_bool(
+        "RPU_PI05_PREFILL_KEY_MASK", default=False,
+        cpp_mirror="src/fused/rpu_gemma_model.cpp",
+    )
 
     def _run_gemma_prefill(
         self,
@@ -330,7 +334,9 @@ def patch_gemma_model_for_rpu_all_layers_once(
 
         # D-13: Mask normalization (matching model_converter.py:1188-1195)
         if attention_mask is not None:
-            attention_mask = attention_mask.to(dtype=torch.float16).cpu().contiguous()
+            attention_mask = attention_mask.to(dtype=torch.float16).cpu()
+            if not _prefill_key_mask:
+                attention_mask = attention_mask.contiguous()
 
         # ---------------------------------------------------------- #
         # Gather by position_ids so masked rows do not shift later tokens.

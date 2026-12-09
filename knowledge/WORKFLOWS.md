@@ -109,6 +109,9 @@ For Pi0.5 fixed-input comparisons, use the public `input.noise` field for both
 Graph preparation and inference; retain default-input failures separately.
 Prepare a separate Graph for each `input.num_steps` in the
 [three-camera T160 W8A8 + NVFP4 example](../examples/configs/pi05/3cam/w8a16_prefill_w8a8_action_nvfp4_t160.toml).
+When evaluating a [compact prefill key mask](../docs/runtime_config.md), replay
+different right-padded lengths on the same Graph and compare their actions with
+the dense-mask run.
 See the [policy API](../docs/api_reference.md#policy-apis) and
 [model family map](synthesis/model-family-map.md#pi05).
 For RhinoVLA v3 RTC, bind `rtc` at construction and validate the paired

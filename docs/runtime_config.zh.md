@@ -609,6 +609,7 @@ heading 之后。
 | `RPU_PI05_DENOISE_GATEUP_RESIDENT_LAYERS` | 0 | 字面值 `0`、`1` 或 `5` | 为固定 P800/M50、TP8、十步循环将首层或前五层动作 W8 Gate/Up 权重组成驻留包；要求已准备 AdaRMS 及 body streaming，独立 GateUp 驻留开关须关闭。 |
 | `RPU_PI05_PREFILL_KV_ONLY` | 0 | `0`/`1`；空值关闭，拒绝其他值 | 在支持的配对 TP8 Pi0.5 prefill 配置中，末层只生成 K/V，省略未使用的 hidden 输出；要求专用 KV-only 入口及 ACC16 prefill，部分模板显式开启。 |
 | `RPU_PI05_PREFILL_MASK_FP16` | 0 | `0`/`1`、`false`/`true`、`off`/`on`，忽略大小写 | 在 CPU 上以 FP16 准备并缓存前缀加性 mask，类型纳入缓存键；部分配对 TP8 模板显式开启。 |
+| `RPU_PI05_PREFILL_KEY_MASK` | 0 | 字面值 `0` 或 `1` | 构造模型前设置。三相机 T160 配对 W8A8 KV-only 预填充每次注意力只上传一行 FP16 键掩码。要求相机行齐全、双向前缀连续且右侧补齐。动作专家继续屏蔽补齐位置的 K/V。 |
 | `RPU_PI05_PREFILL_ROPE_CACHE` | 0 | `0`/`1`；空值关闭，拒绝其他值 | 按源张量身份、版本和位置缓存一次 RoPE 上传；原生稳定槽仍刷新，配对 Down、KV-direct 和 KV-only 配置要求关闭。 |
 | `RPU_PI05_PROBE_DIR` | 未设置 | 目录路径 | 将具名 Pi0.5 中间张量和 K/V 快照写入指定目录；每次导出读取，未设置则不写文件。 |
 | `RPU_RHINOVLA_ADARMS_RESIDENT` | 0 | `0`/`1`、`false`/`true`、`off`/`on`，忽略大小写 | 将固定 v3 专家的预计算 AdaRMS 表装入 SPM：non-RTC 驻留十步表；RTC 逐步驻留 state/prefix/suffix 三组表并在该步 18 层复用。要求预计算表，并拒绝 SKIP_ADARMS_GEMV。 |

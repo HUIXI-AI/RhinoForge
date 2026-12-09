@@ -538,6 +538,11 @@ class Pi05Adapter:
             model_state["_pi05_prefill_mask_fp16"] = rpu_env_bool(
                 "RPU_PI05_PREFILL_MASK_FP16", default=False
             )
+        if "_pi05_prefill_key_mask" not in model_state:
+            model_state["_pi05_prefill_key_mask"] = rpu_env_bool(
+                "RPU_PI05_PREFILL_KEY_MASK", default=False,
+                cpp_mirror="src/fused/rpu_gemma_model.cpp",
+            )
         existing_session = getattr(model, "_execution_session", None)
         inherited_capacity = getattr(existing_session, "_pi05_cache_capacity", None)
         if max_seq_len is None:

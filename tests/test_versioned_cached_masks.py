@@ -164,3 +164,27 @@ def test_pi05_denoise_content_cache_publishes_versioned_mask(monkeypatch):
         assert get(owner, prefix, 3, 1, 4, torch.float32, "cpu") is not a
         prefix[0, 1] = False
         assert torch.equal(get(owner, prefix, 3, 1, 4, torch.float32, "cpu"), b)
+
+
+@pytest.mark.parametrize("valid", [768, 913, 915, 928])
+def test_pi05_prefill_key_mask_preserves_visible_queries_and_positions(valid):
+    build = _functions("adapters/pi05/runtime.py", {"_build_prefill_key_mask"})[
+        "_build_prefill_key_mask"
+    ]
+    pads = torch.arange(928)[None, :] < valid
+    attention = torch.zeros_like(pads)
+
+    def prepare(mask):
+        return torch.where(mask[:, None], 0.0, float("-inf"))
+
+    compact, positions = build(pads, attention, prepare)
+    dense = prepare(pads[:, :, None] & pads[:, None, :]).half()
+    assert compact.stride(-2) == 0 and compact.untyped_storage().nbytes() == 928 * 2
+    assert torch.equal(compact[..., :valid, :], dense[..., :valid, :])
+    assert torch.equal(positions, pads.cumsum(dim=1) - 1)
+    pads[0, 3] = False
+    with pytest.raises(ValueError, match="contiguous prefix"):
+        build(pads, attention, prepare)
+    attention[0, 0] = True
+    with pytest.raises(ValueError, match="bidirectional"):
+        build(pads, attention, prepare)

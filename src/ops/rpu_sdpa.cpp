@@ -341,7 +341,7 @@ static void launch_sdpa_spm_unified_impl(
   // parameter computation in this function (cache strides assume virtual_attn_tp).
   SdpaConfig cfg{SdpaKernelType::FLASH_ATTN_SPM,
                  head_dim, virtual_num_heads, virtual_num_kv_heads,
-                 static_cast<int>(vtp), attn_mask_type};
+                 static_cast<int>(vtp), attn_mask_type == MASK_1D ? MASK_2D : attn_mask_type};
   SdpaTiling t = sdpa_compute_tiling(cfg, seq_q);
   if (qwen3vl_tm160) {
     const auto tile_k = choose_tile_k_conservative(10, t.tile_n_v16, 0, 4);
@@ -472,7 +472,8 @@ static void launch_sdpa_spm_unified_impl(
       uint32_t q_spm_addr_v16 = SPM_ALLOC.addr(i, q_off) >> 5;
       uint32_t out_spm_addr_v16 = SPM_ALLOC.addr(i, output_off) >> 5;
       uint32_t tmp_addr_v16 = tmp_addr_v16_vec[i];
-      uint32_t mask_addr_v16 = (mask_type == MASK_2D) ? (SPM_ALLOC.addr(i, sdpa_mask_off) >> 5) : 0;
+      uint32_t mask_addr_v16 = (mask_type == MASK_2D || mask_type == MASK_1D)
+          ? (SPM_ALLOC.addr(i, sdpa_mask_off) >> 5) : 0;
 
       int scm_base = SCM_REG_OFFSET + i * SCM_PARAMS_PER_CORE;
       rpu_set_scm_u32_checked(
@@ -792,7 +793,7 @@ void sdpa_dma_mask_to_spm(
     if (mask.mask_type <= 1) return;  // MASK_NONE or MASK_LTM — no DMA needed
 
     int64_t seq_k_v16 = CeilDiv(seq_k, (int64_t)16);
-    int64_t mask_elements = seq_q * seq_k_v16 * 16;
+    int64_t mask_elements = (mask.mask_type == MASK_1D ? 1 : seq_q) * seq_k_v16 * 16;
 
     // mask.ddr_tensor is the stable Route B slot (see sdpa_prepare_mask);
     // DMA src is safe to bake. Graph-mode broadcast DMA replaces the legacy

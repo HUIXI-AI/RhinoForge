@@ -256,6 +256,12 @@ Qwen3.5 Dense uses this loader for text-only and image-text requests; its
 adapter is selected from checkpoint metadata. Gemma4 has a separate adapter
 entry. See [model entries](model_support.md) and [compute topology](planner_core_topology.md).
 
+Passing the original Qwen-Drive-1.0-4B base checkpoint loads its embedded Qwen3.5
+vision-language model in FP16 with the same `Qwen3_5Cache` interface.
+The [Qwen-Drive example](../examples/configs/qwen3_5/README.md#qwen-drive-vqa)
+prepares VQA inputs and uses the controlled Qwen3.5 Vision opt-in. The entry
+returns a conditional-generation model for image-text requests.
+
 ### Qwen3.5 27B
 
 Official 27B uses uniform W8 Text/VL at 4/6/8 cores or W4 group32 at 8 cores. Root6 assigns MLP to 6 cores and attention/GDN/head/Vision to 4. It requires the existing quantization opt-in and, for image inputs, the Vision opt-in. It uses caching allocation, four cold Graph arenas, finalized uploads from CPU weights, physical KV24, bounded one-shot prefill and retained decode. FP16 runtime is not provided. [Configuration and weights](../examples/configs/qwen3_5/README.md).

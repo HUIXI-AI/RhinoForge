@@ -295,6 +295,7 @@ CPU 列为请求值，`继承` 表示按运行器或环境设置。固定 P/D �
 | [qwen3_5/vl/9b/fp16_p4096_d4096.toml](qwen3_5/vl/9b/fp16_p4096_d4096.toml) | [run.py](../run.py)<br>固定 P/D 复现 | `fp16`；图像=448；P=4096；D=4096；TP=8 | 12 | `CONTROLLED_EVALUATION`<br>`QWEN35_VISION_HW_UNVERIFIED` |
 | [qwen3_5/vl/9b/fp16_p512_d192.toml](qwen3_5/vl/9b/fp16_p512_d192.toml) | [run.py](../run.py)<br>固定 P/D 复现 | `fp16`；图像=448；P=512；D=192；TP=8 | 12 | `CONTROLLED_EVALUATION`<br>`QWEN35_VISION_HW_UNVERIFIED` |
 | [qwen3_5/vl/9b/w8a16_text.toml](qwen3_5/vl/9b/w8a16_text.toml) | [run.py](../run.py)<br>运行模板 | `w8a16`；D=32；TP=8 | 继承 | `CONTROLLED_EVALUATION`<br>`QWEN35_QUANT_VISION_IMPLEMENTED_UNVERIFIED_HW` |
+| [qwen3_5/vl/drive_4b/fp16.toml](qwen3_5/vl/drive_4b/fp16.toml) | [run.py](../run.py)<br>运行模板 | `fp16`；D=63 | 继承 | `CONTROLLED_EVALUATION`<br>`QWEN35_VISION_NUMERIC_BLOCKED` |
 
 ## qwen3_asr
 
@@ -414,4 +415,4 @@ CPU 列为请求值，`继承` 表示按运行器或环境设置。固定 P/D �
 | [wall_oss/legacy/w4a16_g32.toml](wall_oss/legacy/w4a16_g32.toml) | [run.py](../run.py)<br>历史复现 | `w4a16-pgrp` | 继承 | `EXPERIMENTAL`<br>`WALL_OSS_W4A16_PGRP_EXPERIMENTAL_RETEST` |
 | [wall_oss/legacy/w8a16.toml](wall_oss/legacy/w8a16.toml) | [run.py](../run.py)<br>历史复现 | `w8a16` | 继承 | `EXPERIMENTAL`<br>`WALL_OSS_W8A16_EXPERIMENTAL_RETEST` |
 
-合计 **289** 份配置。
+合计 **290** 份配置。

@@ -566,6 +566,10 @@ def load_qwen3_5_model(
     quant = parse_quant_config(config)
 
     if quant is None:
+        if getattr(config, "_rpu_qwen_drive_vlm", False):
+            from .drive import load_drive_vlm
+
+            return load_drive_vlm(pretrained_name_or_path, config, dtype, **hf_kwargs)
         # Preserve the exact public behaviour from before the adapter-specific
         # loader hook: FP16 owns the full Qwen3_5ForConditionalGeneration model,
         # including its lazy Vision tower. Using AutoModelForCausalLM here silently

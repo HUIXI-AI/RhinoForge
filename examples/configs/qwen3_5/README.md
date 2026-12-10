@@ -6,6 +6,30 @@
 
 ## 配置说明
 
+<a id="qwen-drive-vqa"></a>
+
+### Qwen-Drive-1.0-4B 图文问答
+
+使用官方基础权重和 [FP16 图文问答配置](vl/drive_4b/fp16.toml)。
+配置复用 Qwen3.5 图文运行器，按 Qwen-Drive 的图像切块和对话格式组织输入。
+将模型保存在 `$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B`，从仓库根目录运行。
+
+```bash
+modelscope download --model Qwen/Qwen-Drive-1.0-4B \
+  --revision 9d2eb187c2fe03d0e30fd58c0638058980ee6267 \
+  --include 'config.json' 'generation_config.json' 'model.safetensors' \
+    'preprocessor_config.json' 'tokenizer.json' 'tokenizer_config.json' \
+  --local_dir "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B"
+
+python -m examples.run --config examples/configs/qwen3_5/vl/drive_4b/fp16.toml --check-config
+python -m examples.run --config examples/configs/qwen3_5/vl/drive_4b/fp16.toml
+```
+
+示例使用单个图文请求，图像、提示词以及解码所需的缓存位置合计最多 384 个 token。
+图像较大时可调低 `input.image_size` 或更换图片。输出为文本答案。
+该配置沿用 `QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED=1` 受控评估开关，设备端数值和端到端验证待完成。
+官方轨迹规划和 3D 感知分别使用独立的权重和推理流程。[官方模型卡](https://huggingface.co/Qwen/Qwen-Drive-1.0-4B)
+
 <a id="选择配置"></a>
 
 <a id="weight-recipes"></a>

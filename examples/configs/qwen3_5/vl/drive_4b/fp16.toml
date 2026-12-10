@@ -1,0 +1,26 @@
+[example]
+profile_id = "qwen-drive-1.0-4b.fp16.vqa-controlled"
+registry_alias = "qwen-drive-1.0-4b"
+target = "qwen3_5_vision"
+dtype = "fp16"
+architecture = "Qwen3_5ForConditionalGeneration"
+
+[example.opt_in]
+QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED = "1"
+
+[input]
+images = ["assets/test_frame.png"]
+prompt = "Describe the scene in one sentence."
+decode_steps = 63
+stop_on_eos = true
+
+[run]
+warmup = 2
+runs = 3
+seed = 0
+
+[rpu_execution.prefill]
+chunk_size = "auto"
+
+[rpu_execution.vision]
+chunk_size = "auto"

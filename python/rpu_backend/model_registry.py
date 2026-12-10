@@ -28,6 +28,7 @@ MODELS: Dict[str, str] = {
     "qwen3_5-2b": "Qwen3.5-2B",      # symmetric GDN 16/16
     "qwen3_5-4b": "Qwen3.5-4B",      # GQA-GDN 16/32 (key-replicated)
     "qwen3_5-9b": "Qwen3.5-9B",      # GQA-GDN 16/32 + untied lm_head
+    "qwen-drive-1.0-4b": "Qwen-Drive-1.0-4B",
     # Exact 35B-A3B TP8 controlled bundle. The adapter additionally validates
     # the complete mixed-E4M3 inventory before materializing model weights.
     "qwen3_5-35b-a3b-mixed": "Qwen3.5-35B-A3B-rpu-fp8-mixed",

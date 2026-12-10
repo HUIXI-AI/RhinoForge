@@ -575,6 +575,40 @@
       "variant": "default"
     },
     {
+      "asset_alias": "qwen-drive-1.0-4b",
+      "authority": "fmb-qwen35-vision",
+      "component": "vision",
+      "controlled_gates": [
+        {
+          "kind": "env",
+          "name": "QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED",
+          "value": "1"
+        }
+      ],
+      "example": {
+        "eligible": true,
+        "runner_target": "qwen3_5_vision"
+      },
+      "family": "qwen3-5",
+      "hw_status": "IMPLEMENTED_UNVERIFIED_HW",
+      "id": "qwen-drive-1.0-4b.fp16.vqa-controlled",
+      "input_envelope": {
+        "kind": "BOUNDED",
+        "limits": {
+          "max_sequence_tokens": 384,
+          "text_fusion_max_chunk_size": 128,
+          "text_fusion_max_rows": 384
+        }
+      },
+      "owner": "fmb-qwen35-vision",
+      "precision": "fp16",
+      "support": {
+        "reason_code": "QWEN35_VISION_NUMERIC_BLOCKED",
+        "status": "CONTROLLED_EVALUATION"
+      },
+      "variant": "default"
+    },
+    {
       "asset_alias": "qwen3_5-9b",
       "authority": "fmb-qwen35-text",
       "component": "text",

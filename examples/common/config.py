@@ -223,6 +223,11 @@ def validate_checkpoint_profile(config: dict, checkpoint: str) -> None:
     """
     profile = planner_profiles()[config["example"]["profile_id"]]
     limits = profile["input_envelope"]["limits"]
+    if profile["asset_alias"] == "qwen-drive-1.0-4b":
+        metadata = json.loads((Path(checkpoint) / "config.json").read_text(encoding="utf-8"))
+        if metadata.get("model_type") != "qwen_drive":
+            raise ConfigError("profile requires the Qwen-Drive-1.0-4B base checkpoint")
+        return
     if _is_official_qwen35_27b_profile(profile):
         metadata = json.loads((Path(checkpoint) / "config.json").read_text(encoding="utf-8"))
         scope = _backend_leaf("adapters/qwen3_5/quant_scope.py")

@@ -37,7 +37,7 @@ python -m examples.run --config examples/configs/qwen3_5/vl/drive_4b/fp16.toml
 准备同一版本模型中的 `perception/` 和 `planner-sft/`，或为推理式规划准备 `planner-rl/`。
 从 [Qwen-Drive 官方仓库](https://github.com/QwenLM/Qwen-Drive-1.0/tree/28091c1532e869bc7aee91fc0aef6b3e6fd0b2e0)
 取指定版本的 `src/` 和 `data/demo/`，并将 `src/` 加入 `PYTHONPATH`。
-规划演示需要 `pyarrow` 读取官方 Parquet 图像。
+如果只准备官方 Parquet 图像包，规划演示需要 `pyarrow`。
 
 ```bash
 export QWEN_DRIVE_SOURCE=/absolute/path/to/Qwen-Drive-1.0

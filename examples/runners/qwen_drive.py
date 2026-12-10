@@ -29,7 +29,9 @@ def main():
     import numpy as np
     import torch
     from transformers import AutoTokenizer
-    from rpu_backend.api.qwen_drive import infer_bev, load_backbone, load_bev_head, load_planner
+    from rpu_backend.api.qwen_drive import (
+        extract_bev_features, infer_bev_features, load_backbone, load_bev_head, load_planner,
+    )
 
     torch.set_num_threads(args.threads)
     max_seq_len = 8192
@@ -50,7 +52,8 @@ def main():
             head = load_bev_head(args.checkpoint)
 
             def infer():
-                return infer_bev(head, backbone, inputs, metadata, cache=cache)
+                vit, llm = extract_bev_features(backbone, inputs, metadata, cache=cache)
+                return infer_bev_features(head, vit, llm, metadata)
 
             sample = frame.token
         else:
@@ -60,8 +63,12 @@ def main():
 
             planner = load_planner(args.checkpoint, args.planner, backbone=backbone,
                                    backbone_device=args.backbone, max_seq_len=max_seq_len)
-            archive = ImageArchive.open(args.demo_root / "frames.parquet")
-            scene = next(read_scene_file(args.demo_root / "planning_scenes.jsonl", image_archive=archive))
+            image_source = (
+                {"image_root": args.demo_root}
+                if (args.demo_root / "frames").is_dir()
+                else {"image_archive": ImageArchive.open(args.demo_root / "frames.parquet")}
+            )
+            scene = next(read_scene_file(args.demo_root / "planning_scenes.jsonl", **image_source))
             mode = (InferenceMode.REASONING_PLANNING if args.task == "reasoning"
                     else InferenceMode.DIRECT_PLANNING)
             inputs = planner.processor(scene.scene, with_reasoning=args.task == "reasoning")

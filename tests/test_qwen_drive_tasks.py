@@ -1,7 +1,10 @@
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from rpu_backend.api.cache import RPUCache
-from rpu_backend.api.qwen_drive import _planner_cache, _voxel_pool_cpu
+from rpu_backend.api.qwen_drive import _planner_cache, _voxel_pool_cpu, infer_bev_features
 
 
 def test_planner_cache_preserves_live_positions_and_original_heads():
@@ -33,3 +36,13 @@ def test_voxel_pool_sums_sweeps_and_depth_within_each_camera():
     actual = _voxel_pool_cpu(features.float(), depths, coordinates, mask, (1, 1, 2))
     expected = torch.tensor([[[[[[15.5], [15.0]]]], [[[[35.0], [22.0]]]]]])
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_bev_rejects_nonfinite_scores_before_decoding():
+    def forward(_vit, _llm, _metadata):
+        return {"occ_pred": torch.tensor(float("nan"))}
+
+    features = torch.zeros(1)
+    head = SimpleNamespace(bev_modeling=forward)
+    with pytest.raises(ValueError, match="nonfinite scores"):
+        infer_bev_features(head, features, features, {})

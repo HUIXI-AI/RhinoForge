@@ -174,8 +174,10 @@ def load_bev_head(checkpoint):
 
 
 @torch.inference_mode()
-def infer_bev(head, backbone, inputs, metadata, *, cache=None):
-    """Use the camera-aligned Qwen3.5 features to predict boxes, occupancy and map."""
+def extract_bev_features(backbone, inputs, metadata, *, cache=None):
+    """Return the two normalized camera grids consumed by the released BEV head."""
+    from qwen_drive_perception import QwenDrivePerception
+
     ids, grid = inputs["input_ids"], inputs["image_grid_thw"]
     count = len(metadata["cam_order"])
     if count not in (6, 8) or grid.shape[0] < count or (grid[-count:].tolist() != [[1, 32, 56]] * count):
@@ -198,9 +200,11 @@ def infer_bev(head, backbone, inputs, metadata, *, cache=None):
         cache.reset()
         patches, tokens = backbone(**_vision_inputs(inputs, backbone.config, "rpu"),
                                   past_key_values=cache, _drive_bev_features=True)
-    vit = torch.stack(head._premerge_grids(patches, grid)[-count:])
+    vit = torch.stack(QwenDrivePerception._premerge_grids(patches, grid)[-count:])
     llm = tokens[-count * 448:].reshape(count, 16, 28, -1)
-    return infer_bev_features(head, vit, llm, metadata)
+    if not torch.isfinite(vit).all() or not torch.isfinite(llm).all():
+        raise ValueError("Qwen-Drive BEV backbone produced nonfinite camera features")
+    return vit, llm
 
 
 @torch.inference_mode()
@@ -208,6 +212,8 @@ def infer_bev_features(head, vit, llm, metadata):
     """Run the CPU BEV head on prepared post-normalization camera features."""
     bev = head.bev_modeling
     outputs = bev(vit.float(), llm.float(), [metadata])
+    if any(not torch.isfinite(value).all() for value in outputs.values() if torch.is_tensor(value)):
+        raise ValueError("Qwen-Drive BEV head produced nonfinite scores")
     detection = bev.head.get_bboxes(outputs, [metadata])[0]
     return {**detection, "occ": bev.head.get_occ(outputs, [metadata])[0].byte().numpy(),
             "map": bev.head.get_map_seg(outputs, [metadata])[0].byte().numpy()}

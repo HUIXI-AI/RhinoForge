@@ -53,7 +53,7 @@ python -m examples.runners.qwen_drive \
   --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task direct --backbone rpu --output trajectory.npz
 ```
 
-`--backbone cpu` 运行主机参考，`--task reasoning` 先生成推理文本再规划。
+`--backbone cpu` 运行 FP32 主机参考，`--task reasoning` 先生成推理文本再规划。
 两个任务头当前以 FP32 在 CPU 执行。RPU 主干沿用受控视觉路径，支持状态取决于板端验证。
 BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占用栅格和地图分割。
 规划默认生成一条轨迹，包含 50 个 `(x, y, heading)` 车体坐标系路点。

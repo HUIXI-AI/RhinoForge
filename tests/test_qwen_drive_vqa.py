@@ -67,6 +67,10 @@ def test_drive_weights_load_strictly_and_tie_the_output_head(tmp_path):
     save_file(weights, checkpoint)
     actual = load_drive_vlm(tmp_path, deepcopy(config), torch.float16, local_files_only=True)
     assert actual.get_input_embeddings().weight is actual.get_output_embeddings().weight
+    cpu_config = deepcopy(config)
+    cpu_config.text_config.dtype = torch.float32
+    cpu = load_drive_vlm(tmp_path, cpu_config, torch.float32, local_files_only=True)
+    assert all(parameter.dtype == torch.float32 for parameter in cpu.parameters())
     with torch.inference_mode():
         inputs = {
             "input_ids": torch.tensor([[1, 4, 2]]),

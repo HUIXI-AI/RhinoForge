@@ -15,14 +15,19 @@ def load_backbone(checkpoint, device, max_seq_len):
 
     if device != "cpu":
         raise ValueError("Qwen-Drive backbone device must be cpu or rpu")
-    return RPUModelForConditionalGeneration.from_pretrained(checkpoint, local_files_only=True)
+    from rpu_backend.adapters.qwen3_5.drive import load_drive_vlm, load_drive_vlm_config
+
+    config = load_drive_vlm_config(checkpoint, local_files_only=True)
+    config.text_config.dtype = torch.float32
+    return load_drive_vlm(checkpoint, config, torch.float32, local_files_only=True)
 
 
 def _vision_inputs(inputs, config, device):
     ids = inputs["input_ids"]
+    patches = inputs["pixel_values"]
     return {
         "input_ids": ids,
-        "pixel_values": inputs["pixel_values"].to(device, dtype=torch.float16),
+        "pixel_values": patches.to("rpu", dtype=torch.float16) if device == "rpu" else patches,
         "image_grid_thw": inputs["image_grid_thw"],
         "mm_token_type_ids": ids.eq(config.image_token_id).long(),
     }

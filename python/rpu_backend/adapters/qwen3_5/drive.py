@@ -49,4 +49,4 @@ def load_drive_vlm(path, config, dtype, **kwargs):
     )
     if any(info.values()) or model.get_input_embeddings().weight is not model.get_output_embeddings().weight:
         raise UnsupportedModelError(f"Qwen-Drive checkpoint does not match the tied Qwen3.5 backbone: {info}")
-    return model.half().eval()
+    return model.to(dtype=dtype).eval()

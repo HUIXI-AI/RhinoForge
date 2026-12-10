@@ -125,6 +125,19 @@ def _use_coarse_bev_grid(model):
         setattr(head.positional_encoding, name, torch.nn.Embedding.from_pretrained(weight.contiguous()))
     head.bev_h = head.bev_w = 50
 
+    transformer = head.transformer
+    adapt = transformer._adapt_volume_for_occ
+    project = transformer.uvtr_occ_proj
+
+    def project_and_adapt(volume, *args, **kwargs):
+        # A pointwise projection commutes with the clamped trilinear resampling.
+        if volume.shape[1] == transformer.embed_dims:
+            volume = project(volume)
+        return adapt(volume, *args, **kwargs)
+
+    transformer._adapt_volume_for_occ = project_and_adapt
+    transformer.uvtr_occ_proj = torch.nn.Identity()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

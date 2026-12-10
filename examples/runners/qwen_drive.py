@@ -21,7 +21,9 @@ class _ResidentRefExecutor:
         self.float32 = RHINO_DTYPE_F32
         self.load_ms = 0.0
 
-    def run(self, ref, arrays, output_shape):
+    def run(self, ref, arrays, output_shapes):
+        import numpy as np
+
         if ref not in self.engines:
             start = perf_counter()
             engine = self.engine_type()
@@ -31,18 +33,22 @@ class _ResidentRefExecutor:
             expected = [(tuple(info.shape), info.dtype, info.mem_size) for info in engine.input_infos]
             if expected != [(array.shape, self.float32, array.nbytes) for array in arrays]:
                 raise ValueError(f"{ref.name} input tensors do not match its compiled profile")
-            if engine.output_num != 1:
-                raise ValueError(f"{ref.name} requires a single float32 output")
-            output = engine.get_output_info(0)
-            size = math.prod(output_shape)
-            if (output.dtype != self.float32 or math.prod(output.shape) != size
-                    or output.mem_size != size * 4):
-                raise ValueError(f"{ref.name} output tensor does not match its compiled profile")
+            if engine.output_num != len(output_shapes):
+                raise ValueError(f"{ref.name} output count does not match its compiled profile")
+            for i, shape in enumerate(output_shapes):
+                info = engine.get_output_info(i)
+                size = math.prod(shape)
+                if (info.dtype != self.float32 or math.prod(info.shape) != size
+                        or info.mem_size != size * 4):
+                    raise ValueError(f"{ref.name} output {i} does not match its compiled profile")
             self.load_ms += (perf_counter() - start) * 1000
         engine = self.engines[ref]
         if engine.process(arrays) != 0:
             raise RuntimeError(f"{ref.name} failed during resident execution")
-        return engine.get_output(0).reshape(output_shape)
+        outputs = [engine.get_output(i).reshape(shape) for i, shape in enumerate(output_shapes)]
+        if any(not np.isfinite(output).all() for output in outputs):
+            raise ValueError(f"{ref.name} produced nonfinite values")
+        return outputs
 
     def close(self):
         for engine in self.engines.values():
@@ -56,11 +62,11 @@ def _run_ref(executor, ref, inputs, output_shape):
 
     arrays = [tensor.detach().cpu().float().contiguous().numpy() for tensor in inputs]
     if isinstance(executor, _ResidentRefExecutor):
-        output = executor.run(ref, arrays, output_shape)
+        output, = executor.run(ref, arrays, (output_shape,))
     else:
         output = _run_ref_cli(executor, ref, arrays, output_shape)
-    if not np.isfinite(output).all():
-        raise ValueError(f"{ref.name} produced nonfinite values")
+        if not np.isfinite(output).all():
+            raise ValueError(f"{ref.name} produced nonfinite values")
     return torch.from_numpy(output)
 
 
@@ -140,13 +146,15 @@ def main():
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-coarse-grid", action="store_true",
                         help="experimental 50x50 internal BEV grid")
+    parser.add_argument("--bev-adaptor-ref", type=Path, help="compiled eight-camera BEV feature pyramid")
+    parser.add_argument("--bev-voxel-encoder-ref", type=Path, help="compiled BEV voxel encoder for the 200x200 grid")
     parser.add_argument("--bev-map-ref", type=Path, help="compiled BEV map decoder for the released profile")
     occupancy = parser.add_mutually_exclusive_group()
     occupancy.add_argument("--bev-occ-ref", type=Path, help="compiled classifier for 640000 occupancy voxels")
     occupancy.add_argument("--bev-occ-decoder-ref", type=Path,
                            help="compiled occupancy volume refinement and classification")
     parser.add_argument("--ref-resident", action="store_true",
-                        help="keep Planner and occupancy refs loaded via py_rrt_engine")
+                        help="keep compiled task modules loaded via py_rrt_engine")
     parser.add_argument("--ref-executor", default="rhino-execute")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--runs", type=int, default=5)
@@ -162,8 +170,12 @@ def main():
     if args.planner_projection_attention == "rpu" and args.task == "bev":
         parser.error("--planner-projection-attention rpu requires direct or reasoning")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
-    if (args.bev_map_ref or occupancy_path) and args.task != "bev":
+    if (args.bev_map_ref or occupancy_path or args.bev_adaptor_ref or args.bev_voxel_encoder_ref) and args.task != "bev":
         parser.error("BEV refs require --task bev")
+    if (args.bev_adaptor_ref or args.bev_voxel_encoder_ref) and not args.ref_resident:
+        parser.error("BEV adaptor and voxel encoder refs require --ref-resident")
+    if args.bev_voxel_encoder_ref and args.bev_coarse_grid:
+        parser.error("--bev-voxel-encoder-ref requires the original 200x200 grid")
     if args.bev_coarse_grid and args.task != "bev":
         parser.error("--bev-coarse-grid requires --task bev")
     if args.planner_steps is not None and (args.task == "bev" or args.planner_steps < 1):
@@ -172,14 +184,17 @@ def main():
             "direct", "planner-sft"):
         parser.error("Planner refs require --task direct and --planner planner-sft")
     ref = args.bev_map_ref or args.planner_layer0_ref
-    for path in (ref, occupancy_path):
+    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref):
         if path and not path.is_file():
             parser.error(f"ref file does not exist: {path}")
     ref = ref.resolve() if ref else None
     occ_ref = occupancy_path.resolve() if occupancy_path else None
-    use_ref = ref or occ_ref or args.planner_ref_dir
-    if args.ref_resident and not (args.planner_layer0_ref or args.planner_ref_dir or occ_ref):
-        parser.error("--ref-resident requires a compiled Planner or occupancy ref")
+    adaptor_ref = args.bev_adaptor_ref.resolve() if args.bev_adaptor_ref else None
+    voxel_ref = args.bev_voxel_encoder_ref.resolve() if args.bev_voxel_encoder_ref else None
+    resident_ref = args.planner_layer0_ref or args.planner_ref_dir or occ_ref or adaptor_ref or voxel_ref
+    use_ref = ref or resident_ref
+    if args.ref_resident and not resident_ref:
+        parser.error("--ref-resident requires a compiled task module other than the BEV map")
     cli_executor = None
     if args.bev_map_ref or (use_ref and not args.ref_resident):
         cli_executor = shutil.which(args.ref_executor)
@@ -257,6 +272,23 @@ def main():
             if args.bev_coarse_grid:
                 _use_coarse_bev_grid(head.bev_modeling)
 
+            if adaptor_ref:
+                def adapt_bev(features):
+                    if tuple(features.shape) != (8, 2560, 16, 28):
+                        raise ValueError("BEV adaptor ref requires eight 16x28 camera grids")
+                    grid = features.permute(0, 2, 3, 1).detach().contiguous().numpy()
+                    shapes = [(8, 256, 64 >> level, 112 >> level) for level in range(4)]
+                    return [torch.from_numpy(array) for array in executor.run(adaptor_ref, [grid], shapes)]
+
+                head.bev_modeling.adaptor.forward = adapt_bev
+            if voxel_ref:
+                def encode_voxels(volume):
+                    shape = (1, 256, 16, 200, 200)
+                    if tuple(volume.shape) != shape:
+                        raise ValueError("BEV voxel encoder ref requires [1, 256, 16, 200, 200] input")
+                    return _run_ref(executor, voxel_ref, (volume,), shape)
+
+                head.bev_modeling.view_trans.feat_encoding = encode_voxels
             if args.bev_map_ref:
                 def decode_map(features):
                     if tuple(features.shape) != (1, 256, 200, 400):
@@ -354,6 +386,10 @@ def main():
             report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
             report["voxel_convolutions"] = args.bev_voxel_convolutions
             report["deformable_sampling"] = args.bev_deformable_sampling
+            if adaptor_ref:
+                report["adaptor"] = "ref"
+            if voxel_ref:
+                report["voxel_encoder"] = "ref"
             if args.bev_map_ref:
                 report["map_decoder"] = "ref"
             if args.bev_occ_decoder_ref:

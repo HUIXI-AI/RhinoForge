@@ -28,7 +28,36 @@ python -m examples.run --config examples/configs/qwen3_5/vl/drive_4b/fp16.toml
 示例使用单个图文请求，图像、提示词以及解码所需的缓存位置合计最多 384 个 token。
 图像较大时可调低 `input.image_size` 或更换图片。输出为文本答案。
 该配置沿用 `QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED=1` 受控评估开关，设备端数值和端到端验证待完成。
-官方轨迹规划和 3D 感知分别使用独立的权重和推理流程。[官方模型卡](https://huggingface.co/Qwen/Qwen-Drive-1.0-4B)
+轨迹规划和 3D 感知使用单独的任务头权重。[官方模型卡](https://huggingface.co/Qwen/Qwen-Drive-1.0-4B)
+
+<a id="qwen-drive-tasks"></a>
+
+#### BEV 感知与轨迹规划
+
+准备同一版本模型中的 `perception/` 和 `planner-sft/`，或为推理式规划准备 `planner-rl/`。
+从 [Qwen-Drive 官方仓库](https://github.com/QwenLM/Qwen-Drive-1.0/tree/28091c1532e869bc7aee91fc0aef6b3e6fd0b2e0)
+取指定版本的 `src/` 和 `data/demo/`，并将 `src/` 加入 `PYTHONPATH`。
+规划演示需要 `pyarrow` 读取官方 Parquet 图像。
+
+```bash
+export QWEN_DRIVE_SOURCE=/absolute/path/to/Qwen-Drive-1.0
+export PYTHONPATH="$QWEN_DRIVE_SOURCE/src${PYTHONPATH:+:$PYTHONPATH}"
+export QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED=1
+
+python -m examples.runners.qwen_drive \
+  --checkpoint "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B" \
+  --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task bev --backbone rpu --output bev.npz
+
+python -m examples.runners.qwen_drive \
+  --checkpoint "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B" \
+  --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task direct --backbone rpu --output trajectory.npz
+```
+
+`--backbone cpu` 运行主机参考，`--task reasoning` 先生成推理文本再规划。
+两个任务头当前以 FP32 在 CPU 执行。RPU 主干沿用受控视觉路径，支持状态取决于板端验证。
+BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占用栅格和地图分割。
+规划默认生成一条轨迹，包含 50 个 `(x, y, heading)` 车体坐标系路点。
+计时从准备好的输入开始，覆盖主干和任务头，排除权重加载和文件写入。
 
 <a id="选择配置"></a>
 

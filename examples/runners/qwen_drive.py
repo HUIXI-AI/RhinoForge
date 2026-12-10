@@ -1,0 +1,103 @@
+"""Run and time one released Qwen-Drive planner scene or BEV frame."""
+import argparse
+import json
+from pathlib import Path
+from time import perf_counter
+
+from examples.common.results import latency_timing
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--demo-root", type=Path, required=True,
+                        help="data/demo from the released Qwen-Drive source")
+    parser.add_argument("--task", choices=("bev", "direct", "reasoning"), required=True)
+    parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
+    parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
+    parser.add_argument("--frame", help="directory name under data/demo/perception")
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.warmup < 0 or args.runs < 1 or args.threads < 1:
+        parser.error("warmup must be nonnegative, runs and threads must be positive")
+    if args.task == "direct" and args.planner == "planner-rl":
+        parser.error("the official RL planner is configured for reasoning")
+
+    import numpy as np
+    import torch
+    from transformers import AutoTokenizer
+    from rpu_backend.api.qwen_drive import infer_bev, load_backbone, load_bev_head, load_planner
+
+    torch.set_num_threads(args.threads)
+    max_seq_len = 8192
+    backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len)
+    try:
+        if args.task == "bev":
+            from qwen_drive_perception.dataset import PerceptionFrame, PerceptionProcessor
+            from rpu_backend.api import Qwen3_5Cache
+
+            root = args.demo_root / "perception"
+            frame_path = root / args.frame if args.frame else next(
+                p for p in sorted(root.iterdir()) if (p / "frame.json").is_file())
+            frame = PerceptionFrame(frame_path)
+            tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
+            inputs, metadata = PerceptionProcessor(tokenizer)(frame)
+            cache = (Qwen3_5Cache.from_model(backbone, max_seq_len)
+                     if args.backbone == "rpu" else None)
+            head = load_bev_head(args.checkpoint)
+
+            def infer():
+                return infer_bev(head, backbone, inputs, metadata, cache=cache)
+
+            sample = frame.token
+        else:
+            from qwen_drive import InferenceMode
+            from qwen_drive.benchmarks import read_scene_file
+            from qwen_drive.images import ImageArchive
+
+            planner = load_planner(args.checkpoint, args.planner, backbone=backbone,
+                                   backbone_device=args.backbone, max_seq_len=max_seq_len)
+            archive = ImageArchive.open(args.demo_root / "frames.parquet")
+            scene = next(read_scene_file(args.demo_root / "planning_scenes.jsonl", image_archive=archive))
+            mode = (InferenceMode.REASONING_PLANNING if args.task == "reasoning"
+                    else InferenceMode.DIRECT_PLANNING)
+            inputs = planner.processor(scene.scene, with_reasoning=args.task == "reasoning")
+
+            def infer():
+                output = planner.plan_from_inputs(inputs, mode=mode)
+                return {"trajectories": output.trajectories, "reasoning": output.reasoning or ""}
+
+            sample = scene.token
+
+        times = []
+        for index in range(args.warmup + args.runs):
+            start = perf_counter()
+            output = infer()
+            elapsed_ms = (perf_counter() - start) * 1000
+            if any(not np.isfinite(value).all() for value in output.values()
+                   if isinstance(value, np.ndarray)):
+                raise ValueError(f"{args.task} output contains NaN or Inf")
+            if index >= args.warmup:
+                times.append(elapsed_ms)
+        report = {
+            "task": args.task, "sample": sample, "backbone": args.backbone, "head": "cpu",
+            "threads": args.threads, "warmup": args.warmup, "input_tokens": inputs["input_ids"].shape[1],
+            "timing": latency_timing(times, "prepared input through CPU task head"),
+            "shapes": {key: list(value.shape) for key, value in output.items()
+                       if isinstance(value, np.ndarray)},
+        }
+        if args.output is not None:
+            np.savez(args.output, **output)
+        print(json.dumps(report, ensure_ascii=False))
+    finally:
+        if args.backbone == "rpu":
+            from examples.common.measurement import _close
+
+            _close(backbone, "qwen3_5_vision")
+
+
+if __name__ == "__main__":
+    main()

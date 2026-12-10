@@ -127,15 +127,16 @@ class RPUModelForConditionalGeneration:
         try:
             config = AutoConfig.from_pretrained(hf_repo_or_path, **cfg_kwargs)
         except (OSError, ValueError) as e:
-            if isinstance(e, ValueError) and "`qwen_drive`" in str(e):
-                from rpu_backend.adapters.qwen3_5.drive import load_drive_vlm_config
-
-                config = load_drive_vlm_config(hf_repo_or_path, **cfg_kwargs)
-            else:
+            if not (isinstance(e, ValueError) and "`qwen_drive`" in str(e)):
                 raise UnsupportedModelError(
                     f"Could not load HF config for {hf_repo_or_path!r}: "
                     f"{type(e).__name__}: {e}."
                 ) from e
+            config = None
+        if config is None or getattr(config, "model_type", None) == "qwen_drive":
+            from rpu_backend.adapters.qwen3_5.drive import load_drive_vlm_config
+
+            config = load_drive_vlm_config(hf_repo_or_path, **cfg_kwargs)
 
         arch = resolve_config_architecture(
             config,

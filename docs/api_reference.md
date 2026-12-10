@@ -261,6 +261,10 @@ vision-language model in FP16 with the same `Qwen3_5Cache` interface.
 The [Qwen-Drive example](../examples/configs/qwen3_5/README.md#qwen-drive-vqa)
 prepares VQA inputs and uses the controlled Qwen3.5 Vision opt-in. The entry
 returns a conditional-generation model for image-text requests.
+The [BEV and planning example](../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
+uses the functions in `rpu_backend.api.qwen_drive` to run the released task heads
+on CPU. Its controlled RPU backbone route gives the planner the eight
+full-attention K/V layers and the BEV head the camera-aligned vision and text features.
 
 ### Qwen3.5 27B
 

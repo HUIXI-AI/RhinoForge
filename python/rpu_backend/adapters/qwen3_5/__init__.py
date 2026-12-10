@@ -994,6 +994,8 @@ class Qwen3_5Adapter:
             if arena_required:
                 validate_cold_weight_dtype(model, fp16=True)
             inner = getattr(model.model, "language_model", model.model)
+            drive_bev_norm = (inner.norm.weight.detach().float().cpu()
+                              if getattr(model.config, "_rpu_qwen_drive_vlm", False) else None)
             _out_emb = model.get_output_embeddings()
             # Legacy direct allocations may retain physical pages after the
             # source tensor dies. Upload only the installer's finalized large
@@ -1011,6 +1013,8 @@ class Qwen3_5Adapter:
                 **graph_options,
             )
             self._handle = handle
+            if drive_bev_norm is not None:
+                inner._rpu_qwen3_5.drive_bev_norm_weight = drive_bev_norm
             from .text import _bind_qwen35_retirement
 
             _bind_qwen35_retirement(inner._rpu_qwen3_5, model, _close_qwen3_5_model, inner)
@@ -1081,7 +1085,8 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
                          video_grid_thw=None, mm_token_type_ids=None,
                          logits_to_keep=0, labels=None, use_cache=None,
                          output_attentions=None, output_hidden_states=None,
-                         return_dict=None, cache_position=None, **kw):
+                         return_dict=None, cache_position=None,
+                         _drive_bev_features=False, **kw):
     """Top forward for Qwen3_5ForConditionalGeneration (fusion-shaped).
 
     embed → optional vision fuse (direct merger DMA + 3D M-RoPE) → text
@@ -1129,6 +1134,10 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         raise NotImplementedError(
             "Qwen3.5 device inference does not support output_hidden_states=True; "
             "the fused output buffer is reused across forwards.")
+    if _drive_bev_features and (
+        not getattr(self.config, "_rpu_qwen_drive_vlm", False) or pixel_values is None
+    ):
+        raise ValueError("BEV feature extraction requires a Qwen-Drive image prefill")
     if pixel_values_videos is not None or video_grid_thw is not None:
         raise NotImplementedError(
             "Qwen3.5 device inference does not support video inputs.")
@@ -1230,12 +1239,13 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
     # 2. vision fusion; text-only skips it entirely.
     #    默认路径由 in-graph merger 直接 DMA 到 final hidden DDR；非连续
     #    image-token layout 才回退 host scatter。M-RoPE 位置计算也在本段。
+    premerge_patches = [] if _drive_bev_features else None
     if pixel_values is not None:
         hidden, position_ids = fuse_visual_embeds(
             self, hidden, input_ids, pixel_values, image_grid_thw,
             attention_mask=attention_mask,
             mm_token_type_ids=mm_token_type_ids,
-            past_key_values=cache)
+            past_key_values=cache, _premerge_patches=premerge_patches)
 
     # 3. text decoder (device): returns [B, real_len, hidden].
     out = run_qwen3_5_text(
@@ -1244,6 +1254,13 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         multimodal_prefill=pixel_values is not None,
         preflight_plan=text_preflight_plan,
         _private_cpu_prefill=private_cpu_prefill)
+    if _drive_bev_features:
+        image_mask = input_ids.to("cpu")[0] == self.config.image_token_id
+        image_tokens = out[0].to("cpu")[image_mask]
+        normalized = inner.norm._norm(image_tokens.float())
+        # The released BEV head normalizes the captured post-norm output again.
+        normalized *= 1 + inner._rpu_qwen3_5.drive_bev_norm_weight
+        return premerge_patches[0], normalized.to(image_tokens.dtype)
 
     # 4. lm_head runs on device with the swizzled weight. Only project the last
     # `logits_to_keep` positions; 0 keeps every prefill position for parity tests.

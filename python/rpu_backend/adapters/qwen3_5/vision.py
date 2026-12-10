@@ -2911,6 +2911,7 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
                        pixel_values_videos=None, mm_token_type_ids=None,
                        past_key_values=None,
                        _text_bridge: Qwen3_5MoeVisionTextBridge | None = None,
+                       _premerge_patches=None,
                        **kw):
     """Run the vision tower + fuse into ``hidden``; return ``(hidden, position_ids)``.
 
@@ -2983,7 +2984,9 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
         _text_bridge=_text_bridge)
 
     run_starts = _visual_run_starts(input_ids_cpu, image_token_id, split_sizes)
-    direct_fusion = getattr(vision_model, "_rpu_vision_has_merger", False) and run_starts is not None
+    direct_fusion = (_premerge_patches is None
+                     and getattr(vision_model, "_rpu_vision_has_merger", False)
+                     and run_starts is not None)
     if direct_fusion:
         hidden = hidden.to(device="rpu", dtype=torch.float16).contiguous()
         with torch.no_grad():
@@ -2995,6 +2998,9 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
         with torch.no_grad():
             image_outputs = fusion.get_image_features(
                 pixel_values, image_grid_thw, return_dict=True)
+            if _premerge_patches is not None:
+                patches = image_outputs.last_hidden_state.to("cpu", dtype=torch.float32)
+                _premerge_patches.append(vision_model.merger.norm(patches))
         image_embeds = torch.cat(list(image_outputs.pooler_output), dim=0)
         hidden_cpu = hidden.to("cpu", dtype=torch.float16)
         visual_mask_expanded = visual_mask.unsqueeze(-1).expand_as(hidden_cpu)

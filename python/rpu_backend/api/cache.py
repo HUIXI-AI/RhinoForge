@@ -564,38 +564,20 @@ class RPUCache(HFCache):
         """
         from transformers.cache_utils import DynamicCache
 
-        seq_len = self.position
-        if seq_len == 0:
-            return DynamicCache()
-
         dynamic_cache = DynamicCache()
-
-        for layer_idx in range(self.num_layers):
-            k_7d = self.k_caches[layer_idx]  # [B, sKeyVx, nKVHeadVx, headDimVx, nKVHeadChunk, sKeyChunk, headDimChunk]
-            v_7d = self.v_caches[layer_idx]  # [B, sValVx, nKVHeadVx, headDimVx, nKVHeadChunk, headDimChunk, sValChunk]
-
-            B = k_7d.shape[0]
-
-            # Move to CPU for reshape
-            k_cpu = k_7d.to(device)
-            v_cpu = v_7d.to(device)
-
-            # K unswizzle: [B, sKeyVx, nKVHeadVx, headDimVx, nKVHeadChunk, sKeyChunk, headDimChunk]
-            #   → [B, nKVHeadChunk, nKVHeadVx, sKeyVx, sKeyChunk, headDimVx, headDimChunk]
-            #   → [B, effective_kv_slots, max_seq, head_dim]
-            effective_kv_slots = self.nKVHeadChunk * self.nKVHeadVx
-            k_out = k_cpu.permute(0, 4, 2, 1, 5, 3, 6).contiguous()
-            k_out = k_out.reshape(B, effective_kv_slots, self.sKeyVx * self.sKeyChunk, self.head_dim)
-            k_out = k_out[:, :self.num_kv_heads, :seq_len, :]  # trim to actual heads and seq_len
-
-            # V unswizzle: [B, sValVx, nKVHeadVx, headDimVx, nKVHeadChunk, headDimChunk, sValChunk]
-            #   → [B, nKVHeadChunk, nKVHeadVx, sValVx, sValChunk, headDimVx, headDimChunk]
-            #   → [B, effective_kv_slots, max_seq, head_dim]
-            v_out = v_cpu.permute(0, 4, 2, 1, 6, 3, 5).contiguous()
-            v_out = v_out.reshape(B, effective_kv_slots, self.sValVx * self.sValChunk, self.head_dim)
-            v_out = v_out[:, :self.num_kv_heads, :seq_len, :]
-
-            # DynamicCache.update expects [batch, num_heads, seq_len, head_dim]
-            dynamic_cache.update(k_out, v_out, layer_idx)
-
+        if self.position:
+            for layer_idx in range(self.num_layers):
+                dynamic_cache.update(*self._read_kv_layer(layer_idx, device), layer_idx)
         return dynamic_cache
+
+    def _read_kv_layer(self, layer_idx, device="cpu"):
+        """Put the live K/V rows in [batch, heads, sequence, head_dim] order."""
+        keys, values = self.get_cache(layer_idx)
+        batch = keys.shape[0]
+        head_slots = self.nKVHeadChunk * self.nKVHeadVx
+        keys = keys.to(device).permute(0, 4, 2, 1, 5, 3, 6).reshape(
+            batch, head_slots, self.sKeyVx * self.sKeyChunk, self.head_dim)
+        values = values.to(device).permute(0, 4, 2, 1, 6, 3, 5).reshape(
+            batch, head_slots, self.sValVx * self.sValChunk, self.head_dim)
+        return (keys[:, :self.num_kv_heads, :self.position],
+                values[:, :self.num_kv_heads, :self.position])

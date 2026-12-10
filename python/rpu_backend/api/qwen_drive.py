@@ -1,0 +1,213 @@
+"""Qwen-Drive task heads using the separately released Qwen inference source."""
+from pathlib import Path
+
+import torch
+
+from .conditional_generation import RPUModelForConditionalGeneration
+from .qwen3_5_cache import Qwen3_5Cache
+
+
+def load_backbone(checkpoint, device, max_seq_len):
+    if device == "rpu":
+        return RPUModelForConditionalGeneration.from_pretrained(
+            checkpoint, device="rpu", max_seq_len=max_seq_len, local_files_only=True,
+        )
+
+    if device != "cpu":
+        raise ValueError("Qwen-Drive backbone device must be cpu or rpu")
+    return RPUModelForConditionalGeneration.from_pretrained(checkpoint, local_files_only=True)
+
+
+def _vision_inputs(inputs, config, device):
+    ids = inputs["input_ids"]
+    return {
+        "input_ids": ids,
+        "pixel_values": inputs["pixel_values"].to(device, dtype=torch.float16),
+        "image_grid_thw": inputs["image_grid_thw"],
+        "mm_token_type_ids": ids.eq(config.image_token_id).long(),
+    }
+
+
+def _planner_cache(cache, layers, num_kv_heads):
+    if cache.num_kv_heads % num_kv_heads:
+        raise ValueError("Qwen-Drive cannot recover the planner's KV head layout")
+    rep = cache.num_kv_heads // num_kv_heads
+    return [tuple(x[:, ::rep].transpose(1, 2).contiguous()
+                  for x in cache._read_kv_layer(index)) for index in layers]
+
+
+def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", max_seq_len=8192):
+    """Load an official planning expert, optionally with a RhinoForge backbone."""
+    from qwen_drive import PlanningExpert, QwenDriveConfig, QwenDriveForPlanning
+    from transformers import PreTrainedModel
+
+    if variant not in {"planner-sft", "planner-rl"}:
+        raise ValueError("Qwen-Drive requires planner-sft or planner-rl")
+    checkpoint = Path(checkpoint)
+    config = QwenDriveConfig.from_pretrained(checkpoint, local_files_only=True)
+
+    class Planner(QwenDriveForPlanning):
+        def __init__(self):
+            PreTrainedModel.__init__(self, config)
+            self.vlm = backbone
+            self.planning_expert = PlanningExpert(
+                config.expert_config, config.num_future_points,
+                config.num_history_points, config.trajectory_point_dim,
+            )
+            self._rpu_cache = None
+            self.name_or_path = str(checkpoint)
+
+        @property
+        def device(self):
+            return self.planning_expert.out_proj.weight.device
+
+        def _rpu_prefill(self, inputs):
+            if self._rpu_cache is None:
+                self._rpu_cache = Qwen3_5Cache.from_model(self.vlm, max_seq_len)
+            self._rpu_cache.reset()
+            output = self.vlm(**_vision_inputs(inputs, self.vlm.config, "rpu"),
+                              past_key_values=self._rpu_cache, logits_to_keep=1)
+            anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
+            return output, anchor
+
+        def _scene_cache(self, past_key_values):
+            if isinstance(past_key_values, Qwen3_5Cache):
+                return _planner_cache(past_key_values, config.full_attention_layers,
+                                      config.expert_config.num_key_value_heads)
+            return super()._scene_cache(past_key_values)
+
+        def _prefill(self, inputs):
+            if backbone_device == "rpu":
+                _, anchor = self._rpu_prefill(inputs)
+                return self._scene_cache(self._rpu_cache), anchor
+            output = self.vlm.model(**_vision_inputs(inputs, self.vlm.config, "cpu"), use_cache=True)
+            anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
+            return self._scene_cache(output.past_key_values), anchor
+
+        def _prefill_with_reasoning(self, inputs, max_new_tokens):
+            if backbone_device != "rpu":
+                return super()._prefill_with_reasoning(inputs, max_new_tokens)
+            processor = self.processor
+            endings = [processor.im_end_id, config.vlm_config.text_config.eos_token_id]
+            closing = [processor.im_end_id, *processor.newline_ids]
+            length = inputs["input_ids"].shape[1] + max_new_tokens + len(closing)
+            if length > max_seq_len:
+                raise ValueError(f"Qwen-Drive reasoning requires {length} cache rows; limit is {max_seq_len}")
+
+            def append(token):
+                return self.vlm(input_ids=torch.tensor([[token]]),
+                                past_key_values=self._rpu_cache, logits_to_keep=1)
+
+            output, anchor = self._rpu_prefill(inputs)
+            content = []
+            for index in range(max_new_tokens):
+                logits = output.logits[0, -1]
+                if index < config.min_reasoning_tokens:
+                    logits[endings] = -torch.inf
+                token = int(logits.argmax())
+                if token in endings:
+                    break
+                content.append(token)
+                output = append(token)
+            for token in closing:
+                append(token)
+            reasoning = processor.tokenizer.decode(content, skip_special_tokens=True)
+            return (self._scene_cache(self._rpu_cache), anchor + len(content) + len(closing),
+                    reasoning.rsplit("</think>", 1)[-1].strip())
+
+    planner = Planner().eval()
+    planner.load_planner(checkpoint / variant)
+    return planner
+
+
+def _voxel_pool_cpu(img_feats, img_depth, coords, mask, shape):
+    """Accumulate depth-weighted camera features in the official voxel order."""
+    batch, _, channels, height, width = img_feats.shape
+    _, _, cameras, depth, _, _ = mask.shape
+    x, y, z = shape
+    pixels = height * width
+    features = img_feats.permute(0, 1, 3, 4, 2).reshape(-1, channels)
+    depths = img_depth.reshape(-1)
+    valid = mask.flatten().nonzero().flatten()
+    coords = coords.reshape(-1, 4)
+    out = img_feats.new_zeros((batch * cameras * x * y * z, channels), dtype=torch.float32)
+    for points in valid.split(32768):
+        b, ix, iy, iz = coords[points].long().unbind(1)
+        images = points // (depth * pixels)
+        destination = (((b * cameras + images % cameras) * x + ix) * y + iy) * z + iz
+        source = images * pixels + points % pixels
+        contribution = features[source].float() * depths[points].float().unsqueeze(1)
+        out.index_add_(0, destination, contribution)
+    return out.reshape(batch, cameras, x, y, z, channels).to(
+        torch.promote_types(img_feats.dtype, img_depth.dtype))
+
+
+def load_bev_head(checkpoint):
+    """Load the official BEV head on CPU, including depth-aware voxel pooling."""
+    from qwen_drive_perception import QwenDrivePerception
+
+    model, info = QwenDrivePerception.from_pretrained(
+        Path(checkpoint) / "perception", dtype=torch.float32,
+        local_files_only=True, use_safetensors=True, output_loading_info=True,
+    )
+    if any(info.values()):
+        raise ValueError(f"Qwen-Drive BEV weights do not match the released head: {info}")
+    model.eval()
+    view = model.bev_modeling.view_trans
+
+    class CPUViewTransform(type(view)):
+        @property
+        def frustum(self):
+            if self._frustum is None:
+                axes = [torch.arange(self.frustum_range[i], self.frustum_range[i + 3],
+                                     self.frustum_size[i], dtype=torch.float32)
+                        for i in range(3)]
+                self._frustum = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+            return self._frustum
+
+        def feat_sampling(self, mlvl_feats, img_depth, voxel_coords, mask):
+            return _voxel_pool_cpu(mlvl_feats[0], img_depth[0], voxel_coords, mask,
+                                   self.voxel_shape).permute(0, 1, 5, 4, 3, 2)
+
+    view.__class__ = CPUViewTransform
+    return model
+
+
+@torch.inference_mode()
+def infer_bev(head, backbone, inputs, metadata, *, cache=None):
+    """Use the camera-aligned Qwen3.5 features to predict boxes, occupancy and map."""
+    ids, grid = inputs["input_ids"], inputs["image_grid_thw"]
+    count = len(metadata["cam_order"])
+    if count not in (6, 8) or grid.shape[0] < count or (grid[-count:].tolist() != [[1, 32, 56]] * count):
+        raise ValueError("Qwen-Drive BEV requires its six- or eight-camera 896x512 profile")
+    if cache is None:
+        features = []
+
+        def collect(_module, _args, output):
+            features.append(output)
+
+        handle = backbone.model.visual.merger.norm.register_forward_hook(collect)
+        try:
+            output = backbone.model(**_vision_inputs(inputs, backbone.config, "cpu"), use_cache=False)
+        finally:
+            handle.remove()
+        patches = features[0]
+        image_mask = ids[0].eq(backbone.config.image_token_id)
+        tokens = backbone.model.language_model.norm(output.last_hidden_state[0][image_mask])
+    else:
+        cache.reset()
+        patches, tokens = backbone(**_vision_inputs(inputs, backbone.config, "rpu"),
+                                  past_key_values=cache, _drive_bev_features=True)
+    vit = torch.stack(head._premerge_grids(patches, grid)[-count:])
+    llm = tokens[-count * 448:].reshape(count, 16, 28, -1)
+    return infer_bev_features(head, vit, llm, metadata)
+
+
+@torch.inference_mode()
+def infer_bev_features(head, vit, llm, metadata):
+    """Run the CPU BEV head on prepared post-normalization camera features."""
+    bev = head.bev_modeling
+    outputs = bev(vit.float(), llm.float(), [metadata])
+    detection = bev.head.get_bboxes(outputs, [metadata])[0]
+    return {**detection, "occ": bev.head.get_occ(outputs, [metadata])[0].byte().numpy(),
+            "map": bev.head.get_map_seg(outputs, [metadata])[0].byte().numpy()}

@@ -51,6 +51,7 @@ to change allocator mode. [Runtime configuration](../../docs/runtime_config.md#m
 ### Qwen3.5
 
 - Qwen-Drive-1.0-4B VQA loads the native `vlm_config` and `vlm.`-prefixed weights into the Dense adapter. Its runner prepares the official question format and image grid, then reuses controlled Qwen3.5 Vision and `Qwen3_5Cache`. [Configuration](../../examples/configs/qwen3_5/README.md#qwen-drive-vqa)
+- Qwen-Drive planning reads the eight post-rotary full-attention cache layers, removes replicated KV heads, and hands independent logical rows to the CPU expert. BEV uses the vision merger's pre-projection normalized patches and applies the released head's additional RMSNorm to the final text image rows. [Task runner](../../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
 - Text uses `Qwen3_5Adapter` and `Qwen3_5Cache`. Image inputs require `QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED=1`; quantized inputs also require `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1`. Video is unsupported.
 - Dense 0.8B/2B/4B text retains one prefill entry. Exact TP8 9B pure text also retains prefill for FP16 and uniform W8/W4 group32. Other 9B and both legacy/official 27B use bounded one-shot prefill; decode retains a separate Graph.
 - Official 27B uses caching allocation, four cold Graph arenas and finalized uploads from CPU weights. W8 supports root4/6/8, W4 group32 root8. Root6 assigns MLP6 with attention/GDN/head/Vision4. [Configuration guide](../../examples/configs/qwen3_5/README.md).

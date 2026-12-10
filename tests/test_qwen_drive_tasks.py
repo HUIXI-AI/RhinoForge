@@ -4,9 +4,12 @@ import pytest
 import torch
 
 from rpu_backend.api.cache import RPUCache
+from rpu_backend.api import qwen_drive_bev
 from rpu_backend.api.qwen_drive import (
     _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
 )
+from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
+from rpu_backend.api.qwen_drive_planner import _prepare_attention_cache
 
 
 def test_planner_cache_preserves_live_positions_and_original_heads():
@@ -59,3 +62,61 @@ def test_bev_convolution_retains_depth_neighbors_across_slices():
     volume = torch.randn(1, 2, 11, 4, 3)
     with torch.inference_mode():
         torch.testing.assert_close(_encode_voxels_cpu(volume, layers), layers(volume))
+
+
+def test_bev_bilinear_neighbors_preserve_zero_padding_and_axis_order():
+    image = torch.arange(15, dtype=torch.float32).reshape(1, 1, 3, 5)
+    grid = torch.tensor([[[[-1.0, -1.0], [0.25, -0.4]], [[1.1, 0.9], [3.0, -2.0]]]])
+    indices, weights = _bilinear_neighbors(grid, 3, 5)
+    sampled = (image.flatten()[indices.long()] * weights).sum(-1).unsqueeze(1)
+    expected = torch.nn.functional.grid_sample(image, grid, align_corners=False)
+    torch.testing.assert_close(sampled, expected)
+
+
+def test_bev_sampling_dispatch_works_in_inference_mode(monkeypatch):
+    features = torch.ones(8, 32, 3, 5)
+    grid = torch.zeros(8, 2, 3, 2)
+    expected = torch.zeros(8, 32, 2, 3)
+    monkeypatch.setattr(qwen_drive_bev, "_sample_grid", lambda _features, _grid: expected)
+    with torch.inference_mode(), qwen_drive_bev.BEVSamplingOnRPU():
+        assert torch.nn.functional.grid_sample(features, grid, align_corners=False) is expected
+
+
+def test_rpu_bev_convolution_preserves_strided_tile_edges(monkeypatch):
+    tensor_to = torch.Tensor.to
+
+    def host_transfer(tensor, *args, **kwargs):
+        if args and args[0] == "rpu":
+            args = ("cpu", *args[1:])
+        if kwargs.get("device") == "rpu":
+            kwargs["device"] = "cpu"
+        return tensor_to(tensor, *args, **kwargs)
+
+    def host_conv(values, weights, bias, stride, padding, dilation, cores):
+        assert cores == 8
+        return torch.nn.functional.conv2d(
+            values.float().permute(0, 3, 1, 2), weights.float().permute(0, 3, 1, 2),
+            bias, stride, padding, dilation,
+        ).permute(0, 2, 3, 1)
+
+    monkeypatch.setattr(torch.Tensor, "to", host_transfer)
+    monkeypatch.setattr(torch.ops.rpu, "conv2d_mc_nhwc", host_conv, raising=False)
+    monkeypatch.setattr(torch.ops.rpu, "release_conv2d_spm_cache", lambda: None, raising=False)
+    conv = torch.nn.Conv3d(16, 32, 3, stride=(1, 2, 2), padding=1, bias=False).eval()
+    volume = torch.randn(1, 16, 16, 35, 67)
+    with torch.inference_mode():
+        actual = BEVConv3dOnRPU(conv)(volume)
+        torch.testing.assert_close(actual, conv(volume), atol=0.002, rtol=0.002)
+
+
+def test_planner_attention_packs_rotated_keys_and_transposes_values():
+    key = torch.arange(18 * 4 * 256, dtype=torch.float32).view(1, 18, 4, 256) / 256
+    value = key * 4096
+    packed_k, packed_v, scale = _prepare_attention_cache(key, value)
+    unpacked_k = packed_k.permute(0, 1, 5, 4, 3, 6, 2).reshape(1, 32, 8, 256)
+    unpacked_v = packed_v.permute(0, 1, 6, 4, 3, 5, 2).reshape(1, 32, 8, 256)
+    torch.testing.assert_close(unpacked_k[:, :18], key.half().repeat_interleave(2, dim=2))
+    torch.testing.assert_close(unpacked_v[:, :18].float() * scale,
+                               value.repeat_interleave(2, dim=2), atol=1, rtol=5e-4)
+    assert not unpacked_k[:, 18:].any()
+    assert not unpacked_v[:, 18:].any()

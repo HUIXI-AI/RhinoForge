@@ -195,6 +195,8 @@ TORCH_LIBRARY(rpu, m) {
         TORCH_FN(rpu_linear_with_core_count));
   m.def("linear_with_accumulation(Tensor input, Tensor weight, Tensor? bias, int partition, int num_cores, bool linear_acc32, Tensor? scale=None) -> Tensor",
         TORCH_FN(rpu_linear_with_accumulation));
+  m.def("qwen_drive_planner_attention(Tensor query, Tensor key, Tensor value, int key_rows) -> Tensor",
+        TORCH_FN(rpu_qwen_drive_planner_attention));
   m.def("tts_codec_conv1d(Tensor input, Tensor weight, Tensor? bias, int kernel, int dilation, int out_channels) -> Tensor",
         TORCH_FN(rpu_tts_codec_conv1d));
   m.def("tts_codec_conv_pair(Tensor input, Tensor first_weight, Tensor affine, Tensor second_weight, Tensor second_bias, int dilation, int channels) -> Tensor",

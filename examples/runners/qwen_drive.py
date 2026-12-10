@@ -16,7 +16,10 @@ def main():
     parser.add_argument("--task", choices=("bev", "direct", "reasoning"), required=True)
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
+    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--frame", help="directory name under data/demo/perception")
+    parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
+    parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--threads", type=int, default=4)
@@ -26,6 +29,10 @@ def main():
         parser.error("warmup must be nonnegative, runs and threads must be positive")
     if args.task == "direct" and args.planner == "planner-rl":
         parser.error("the official RL planner is configured for reasoning")
+    if "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling) and args.task != "bev":
+        parser.error("RPU BEV head operators require --task bev")
+    if args.planner_projection_attention == "rpu" and args.task == "bev":
+        parser.error("--planner-projection-attention rpu requires direct or reasoning")
 
     import numpy as np
     import torch
@@ -66,7 +73,8 @@ def main():
             gc.collect()
             if args.backbone == "rpu":
                 torch.rpu.empty_cache()
-            head = load_bev_head(args.checkpoint)
+            head = load_bev_head(args.checkpoint, voxel_convolutions=args.bev_voxel_convolutions,
+                                 deformable_sampling=args.bev_deformable_sampling)
 
             def infer():
                 return infer_bev_features(head, vit, llm, metadata)
@@ -78,7 +86,8 @@ def main():
             from qwen_drive.images import ImageArchive
 
             planner = load_planner(args.checkpoint, args.planner, backbone=backbone,
-                                   backbone_device=args.backbone, max_seq_len=max_seq_len)
+                                   backbone_device=args.backbone, max_seq_len=max_seq_len,
+                                   projection_attention_device=args.planner_projection_attention)
             image_source = (
                 {"image_root": args.demo_root}
                 if (args.demo_root / "frames").is_dir()
@@ -105,17 +114,25 @@ def main():
                 raise ValueError(f"{args.task} output contains NaN or Inf")
             if index >= args.warmup:
                 times.append(elapsed_ms)
-        stage_timings += (latency_timing(times, "normalized camera features through CPU BEV head",
+        stage_timings += (latency_timing(times, "normalized camera features through BEV head",
                                          metric="head_latency")
                           if args.task == "bev"
-                          else latency_timing(times, "prepared input through CPU task head"))
+                          else latency_timing(times, "prepared input through Planner task head"))
         report = {
-            "task": args.task, "sample": sample, "backbone": args.backbone, "head": "cpu",
+            "task": args.task, "sample": sample, "backbone": args.backbone,
+            "head": ("cpu+rpu" if "rpu" in (args.bev_voxel_convolutions,
+                                           args.bev_deformable_sampling,
+                                           args.planner_projection_attention) else "cpu"),
             "threads": args.threads, "warmup": args.warmup, "input_tokens": inputs["input_ids"].shape[1],
             "timing": stage_timings,
             "shapes": {key: list(value.shape) for key, value in output.items()
                        if isinstance(value, np.ndarray)},
         }
+        if args.task == "bev":
+            report["voxel_convolutions"] = args.bev_voxel_convolutions
+            report["deformable_sampling"] = args.bev_deformable_sampling
+        else:
+            report["projection_attention"] = args.planner_projection_attention
         if args.output is not None:
             np.savez(args.output, **output)
         print(json.dumps(report, ensure_ascii=False))

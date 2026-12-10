@@ -41,15 +41,30 @@ def _planner_cache(cache, layers, num_kv_heads):
                   for x in cache._read_kv_layer(index)) for index in layers]
 
 
-def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", max_seq_len=8192):
+def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", max_seq_len=8192,
+                 projection_attention_device="cpu"):
     """Load an official planning expert, optionally with a RhinoForge backbone."""
     from qwen_drive import PlanningExpert, QwenDriveConfig, QwenDriveForPlanning
     from transformers import PreTrainedModel
 
     if variant not in {"planner-sft", "planner-rl"}:
         raise ValueError("Qwen-Drive requires planner-sft or planner-rl")
+    if projection_attention_device not in {"cpu", "rpu"}:
+        raise ValueError("Qwen-Drive Planner projections and attention require cpu or rpu")
+    if projection_attention_device == "rpu" and not hasattr(
+        torch.ops.rpu, "qwen_drive_planner_attention",
+    ):
+        raise RuntimeError("The RhinoForge build lacks native Qwen-Drive Planner attention")
+    if projection_attention_device == "rpu":
+        torch.rpu.set_caching_allocator(True)
     checkpoint = Path(checkpoint)
     config = QwenDriveConfig.from_pretrained(checkpoint, local_files_only=True)
+    if projection_attention_device == "rpu":
+        expert = config.expert_config
+        geometry = (config.num_future_points, expert.num_attention_heads,
+                    expert.num_key_value_heads, expert.head_dim)
+        if geometry != (50, 16, 4, 256):
+            raise ValueError("RPU Planner requires the released 50-waypoint expert geometry")
 
     class Planner(QwenDriveForPlanning):
         def __init__(self):
@@ -122,6 +137,10 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
 
     planner = Planner().eval()
     planner.load_planner(checkpoint / variant)
+    if projection_attention_device == "rpu":
+        from .qwen_drive_planner import prepare_planner
+
+        prepare_planner(planner.planning_expert)
     return planner
 
 
@@ -162,8 +181,19 @@ def _encode_voxels_cpu(volume, layers):
     return volume
 
 
-def load_bev_head(checkpoint):
+def load_bev_head(checkpoint, *, voxel_convolutions="cpu", deformable_sampling="cpu"):
     """Load the official BEV head on CPU, including depth-aware voxel pooling."""
+    if voxel_convolutions not in {"cpu", "rpu"}:
+        raise ValueError("Qwen-Drive BEV voxel convolutions require cpu or rpu")
+    if voxel_convolutions == "rpu" and not hasattr(torch.ops.rpu, "conv2d_mc_nhwc"):
+        raise RuntimeError("RPU BEV voxel convolutions require the native conv2d_mc_nhwc operator")
+    if deformable_sampling not in {"cpu", "rpu"}:
+        raise ValueError("Qwen-Drive BEV deformable sampling requires cpu or rpu")
+    if deformable_sampling == "rpu" and not hasattr(torch.ops.rpu, "qwen_drive_bilinear_sample"):
+        raise RuntimeError("The RhinoForge build lacks native Qwen-Drive BEV sampling")
+    if "rpu" in (voxel_convolutions, deformable_sampling):
+        torch.rpu.set_caching_allocator(True)
+
     from qwen_drive_perception import QwenDrivePerception
 
     model, info = QwenDrivePerception.from_pretrained(
@@ -173,6 +203,7 @@ def load_bev_head(checkpoint):
     if any(info.values()):
         raise ValueError(f"Qwen-Drive BEV weights do not match the released head: {info}")
     model.eval()
+    model._drive_deformable_sampling = deformable_sampling
     view = model.bev_modeling.view_trans
 
     class CPUViewTransform(type(view)):
@@ -191,9 +222,17 @@ def load_bev_head(checkpoint):
             return pooled.sum(dim=1).permute(0, 4, 3, 2, 1)
 
         def feat_encoding(self, voxel_space):
-            return _encode_voxels_cpu(voxel_space, self.conv_layer)
+            if voxel_convolutions == "cpu":
+                return _encode_voxels_cpu(voxel_space, self.conv_layer)
+            for layer in self.conv_layer:
+                voxel_space = layer(voxel_space)
+            return voxel_space
 
     view.__class__ = CPUViewTransform
+    if voxel_convolutions == "rpu":
+        from .qwen_drive_bev import prepare_bev_convolutions
+
+        prepare_bev_convolutions(model.bev_modeling)
     return model
 
 
@@ -235,7 +274,13 @@ def extract_bev_features(backbone, inputs, metadata, *, cache=None):
 def infer_bev_features(head, vit, llm, metadata):
     """Run the CPU BEV head on prepared post-normalization camera features."""
     bev = head.bev_modeling
-    outputs = bev(vit.float(), llm.float(), [metadata])
+    if getattr(head, "_drive_deformable_sampling", "cpu") == "rpu":
+        from .qwen_drive_bev import BEVSamplingOnRPU
+
+        with BEVSamplingOnRPU():
+            outputs = bev(vit.float(), llm.float(), [metadata])
+    else:
+        outputs = bev(vit.float(), llm.float(), [metadata])
     if any(not torch.isfinite(value).all() for value in outputs.values() if torch.is_tensor(value)):
         raise ValueError("Qwen-Drive BEV head produced nonfinite scores")
     detection = bev.head.get_bboxes(outputs, [metadata])[0]

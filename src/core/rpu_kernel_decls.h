@@ -1550,6 +1550,11 @@ void rpu_launch_sdpa_spm_dispatch(
 // SDPA SPM Unified Kernel V2
 // =============================================================================
 
+at::Tensor rpu_qwen_drive_planner_attention(const at::Tensor& query,
+                                           const at::Tensor& key,
+                                           const at::Tensor& value,
+                                           int64_t key_rows);
+
 void rpu_launch_sdpa_spm_unified_kernel_v2(
     const at::Tensor &key,
     const at::Tensor &value,

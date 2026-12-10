@@ -54,10 +54,17 @@ python -m examples.runners.qwen_drive \
 ```
 
 `--backbone cpu` 运行 FP32 主机参考，`--task reasoning` 先生成推理文本再规划。
-两个任务头当前以 FP32 在 CPU 执行。RPU 主干沿用受控视觉路径，支持状态取决于板端验证。
+两个任务头默认以 FP32 在 CPU 执行。RPU 主干沿用受控视觉路径。
 BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占用栅格和地图分割。
 规划默认生成一条轨迹，包含 50 个 `(x, y, heading)` 车体坐标系路点。
-规划计时从准备好的输入开始，覆盖主干和任务头。BEV 分别计时，主干生成特征并释放模型后再加载 CPU 感知头，以降低内存峰值。计时排除权重加载和文件写入。
+规划计时从准备好的输入开始，覆盖主干和任务头。BEV 分别计时，主干生成特征并释放模型后再加载感知头，以降低内存峰值。计时排除权重加载和文件写入。
+
+支持相应算子的 RhinoForge 构建可通过以下开关评估任务头的 RPU 路径。
+
+- BEV 使用 `--bev-voxel-convolutions rpu --bev-deformable-sampling rpu`，在 RPU 执行体素与占用分支的 3D 卷积以及可变形注意力的双线性采样。体素汇聚、采样坐标计算、其余网络层和输出解析使用 CPU。
+- Planner 使用 `--planner-projection-attention rpu`，在 RPU 执行规划专家的主要线性层和联合注意力。CPU 保留 FP32 归一化、调制、轨迹积分及少量投影。
+
+启用这些开关后，报告中的任务头为 `cpu+rpu`。
 
 <a id="选择配置"></a>
 

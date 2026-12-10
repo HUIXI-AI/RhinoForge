@@ -3,6 +3,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
+#include <torch/library.h>
 
 #include <cstdint>
 #include <cstring>
@@ -173,6 +174,73 @@ void rpu_launch_gather_fp16_spm_kernel(
     }
     queue->enqueu_kernel(
         *kernel, {params.grid_x, params.grid_y, params.grid_z}, cores);
+}
+
+void rpu_launch_batched_reduce_sum_rows_spm_kernel(
+    uint32_t input, uint32_t output, int64_t rows, int64_t cols,
+    int32_t batches, int num_cores);
+
+namespace {
+
+// One attention head per core. Neighbor indices are computed from the grid on the host.
+at::Tensor qwen_drive_bilinear_sample(const at::Tensor& values,
+                                     const at::Tensor& indices,
+                                     const at::Tensor& coefficients) {
+    constexpr int64_t cores = 8, channels = 32, neighbors = 4;
+    TORCH_CHECK(!RpuKernelGraph::has_active(),
+                "Qwen-Drive sampling requires its own execution scope");
+    TORCH_CHECK(values.device().type() == at::kPrivateUse1 && values.scalar_type() == at::kHalf &&
+                    values.is_contiguous() && values.dim() == 3 && values.size(0) == cores &&
+                    values.size(2) == channels && values.size(1) > 0 && values.size(1) <= 65536,
+                "Qwen-Drive sampling requires contiguous FP16 RPU [8, spatial, 32] values");
+    TORCH_CHECK(indices.device().is_cpu() && indices.scalar_type() == at::kInt &&
+                    indices.is_contiguous() && indices.dim() == 2 && indices.size(0) == cores &&
+                    indices.size(1) > 0 && indices.size(1) % 16 == 0 && indices.size(1) <= 8192 &&
+                    indices.min().item<int>() >= 0 && indices.max().item<int>() < values.size(1),
+                "Qwen-Drive sampling requires in-range aligned int32 indices");
+    TORCH_CHECK(coefficients.device() == values.device() && coefficients.scalar_type() == at::kHalf &&
+                    coefficients.is_contiguous() && coefficients.sizes() == indices.sizes(),
+                "Qwen-Drive sampling coefficients must match the indices on RPU");
+
+    auto packed_indices = indices.view(at::kHalf).to(values.device());
+    const int64_t rows = indices.size(1), samples = rows / neighbors, spatial = values.size(1);
+    auto output = at::empty({cores, samples, channels}, values.options());
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    RpuKernelGraph graph;
+    graph.begin();
+    try {
+        SpmAllocator::ScopedTemporary scratch;
+        const auto upload = [&](const at::Tensor& tensor, int64_t elements) {
+            const auto address = SPM_ALLOC.addr(0, alloc_spm_bytes(elements * 2));
+            rpu_launch_ddr_scatter_spm_dma(tensor, 0, elements, elements * 2, address, cores);
+            return address;
+        };
+        const auto values_addr = upload(values, spatial * channels);
+        const auto indices_addr = upload(packed_indices, rows * 2);
+        const auto weights_addr = upload(coefficients, rows);
+        const auto gathered = SPM_ALLOC.addr(0, alloc_spm_bytes(rows * channels * 2));
+        const auto reduced = SPM_ALLOC.addr(0, alloc_spm_bytes(samples * channels * 2));
+        rpu_launch_gather_fp16_spm_kernel(values_addr, indices_addr, gathered,
+                                         spatial, channels, 0, rows, cores);
+        rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(weights_addr, gathered, gathered,
+            rows, channels, c10::Half(1.0), ValuOpType::MUL, false, cores);
+        rpu_launch_batched_reduce_sum_rows_spm_kernel(
+            gathered, reduced, neighbors, channels, samples, cores);
+        rpu_launch_spm_scatter_ddr_dma(
+            reduced, output, 0, samples * channels, samples * channels * 2, cores);
+        graph.end();
+    } catch (...) {
+        graph.abort();
+        throw;
+    }
+    return output;
+}
+
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+    m.def("qwen_drive_bilinear_sample(Tensor values, Tensor indices, Tensor coefficients) -> Tensor",
+          TORCH_FN(qwen_drive_bilinear_sample));
 }
 
 // Conformance-only CPU staging for contiguous 2D FP16 Gather.

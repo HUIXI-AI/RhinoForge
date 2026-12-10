@@ -189,16 +189,17 @@ at::Tensor rpu_mean_dim(const at::Tensor &self, at::OptionalIntArrayRef dim,
 // Addresses are absolute 32-bit SPM (regs 0/1 = in, 2/3 = out), like l2norm.
 // Replaces the 7-step tree-reduce halving with a single kernel.
 // =============================================================================
-void rpu_launch_reduce_sum_rows_spm_kernel(uint32_t in_spm_addr,
-                                           uint32_t out_spm_addr,
-                                           int64_t rows, int64_t cols,
-                                           int num_cores) {
+void rpu_launch_batched_reduce_sum_rows_spm_kernel(uint32_t in_spm_addr,
+                                                   uint32_t out_spm_addr,
+                                                   int64_t rows, int64_t cols,
+                                                   int32_t batches, int num_cores) {
     TORCH_CHECK(cols > 0 && cols < 256,
                 "reduce_sum_rows: cols must be in (0,256) (out_seg variant)");
     TORCH_CHECK(rows > 0, "reduce_sum_rows: rows must be positive");
 
     const uint32_t axis_size = (uint32_t)rows;   // reduced dim (axis 0)
-    const uint32_t outer_num = 1;
+    TORCH_CHECK(batches > 0, "reduce_sum_rows: batches must be positive");
+    const uint32_t outer_num = (uint32_t)batches;
     const uint32_t inner_num = (uint32_t)cols;   // kept dim (last, < 256)
     const uint32_t dw = 2;                        // fp16
 
@@ -252,4 +253,12 @@ void rpu_launch_reduce_sum_rows_spm_kernel(uint32_t in_spm_addr,
     for (int i = 0; i < num_cores; ++i) cores.push_back((uint8_t)i);
     wq->enqueu_kernel(*kernel, {(uint16_t)grid_x, (uint16_t)grid_y, (uint16_t)1},
                       cores);
+}
+
+void rpu_launch_reduce_sum_rows_spm_kernel(uint32_t in_spm_addr,
+                                           uint32_t out_spm_addr,
+                                           int64_t rows, int64_t cols,
+                                           int num_cores) {
+    rpu_launch_batched_reduce_sum_rows_spm_kernel(
+        in_spm_addr, out_spm_addr, rows, cols, 1, num_cores);
 }

@@ -8,7 +8,7 @@ from rpu_backend.runtime.weights import get_linear_partition, transform_linear_w
 
 
 class _PlannerLinear(torch.nn.Module):
-    def __init__(self, linear):
+    def __init__(self, linear, *, retain_host_weight=False):
         super().__init__()
         self.input_padding = -linear.in_features % 16
         self.output_size = linear.out_features
@@ -18,6 +18,8 @@ class _PlannerLinear(torch.nn.Module):
         self.input_limit = 32768 / max(1.0, weight.float().abs().sum(dim=1).max().item())
         self.register_buffer("packed", transform_linear_weight(weight, self.partition).to("rpu"))
         self.register_buffer("bias", None if linear.bias is None else linear.bias.detach().clone())
+        if retain_host_weight:
+            self.register_buffer("weight", linear.weight.detach())
 
     def forward(self, inputs):
         rows = inputs.reshape(-1, inputs.shape[-1]).float()
@@ -69,10 +71,12 @@ class _PlannerAttention:
 
 def prepare_planner(expert):
     for name, module in list(expert.named_modules()):
-        # The released source reads these weights to select the host dtype and device.
-        if isinstance(module, torch.nn.Linear) and name not in {"out_proj", "fourier_encoder.net.0"}:
+        if isinstance(module, torch.nn.Linear):
             path, _, child = name.rpartition(".")
-            setattr(expert.get_submodule(path), child, _PlannerLinear(module))
+            # The released source reads these two weights for host dtype and device.
+            retain_host_weight = name in {"out_proj", "fourier_encoder.net.0"}
+            setattr(expert.get_submodule(path), child,
+                    _PlannerLinear(module, retain_host_weight=retain_host_weight))
     attention = _PlannerAttention()
     for layer in expert.layers:
         layer._attend = attention

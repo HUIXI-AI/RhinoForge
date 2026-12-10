@@ -4,7 +4,9 @@ import pytest
 import torch
 
 from rpu_backend.api.cache import RPUCache
-from rpu_backend.api.qwen_drive import _planner_cache, _voxel_pool_cpu, infer_bev_features
+from rpu_backend.api.qwen_drive import (
+    _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
+)
 
 
 def test_planner_cache_preserves_live_positions_and_original_heads():
@@ -46,3 +48,14 @@ def test_bev_rejects_nonfinite_scores_before_decoding():
     head = SimpleNamespace(bev_modeling=forward)
     with pytest.raises(ValueError, match="nonfinite scores"):
         infer_bev_features(head, features, features, {})
+
+
+def test_bev_convolution_retains_depth_neighbors_across_slices():
+    layers = torch.nn.Sequential(*[
+        torch.nn.Sequential(torch.nn.Conv3d(2, 2, 3, padding=1),
+                            torch.nn.BatchNorm3d(2), torch.nn.ReLU())
+        for _ in range(2)
+    ]).eval()
+    volume = torch.randn(1, 2, 11, 4, 3)
+    with torch.inference_mode():
+        torch.testing.assert_close(_encode_voxels_cpu(volume, layers), layers(volume))

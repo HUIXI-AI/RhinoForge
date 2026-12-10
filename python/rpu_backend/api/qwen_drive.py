@@ -147,6 +147,21 @@ def _voxel_pool_cpu(img_feats, img_depth, coords, mask, shape):
         torch.promote_types(img_feats.dtype, img_depth.dtype))
 
 
+def _encode_voxels_cpu(volume, layers):
+    """Keep each Conv3d workspace bounded by retaining its depth halo."""
+    depth = volume.shape[2]
+    for layer in layers:
+        halo = layer[0].padding[0]
+        chunks = []
+        for start in range(0, depth, 4):
+            end = min(start + 4, depth)
+            begin = max(0, start - halo)
+            convolved = layer(volume[:, :, begin:min(depth, end + halo)])
+            chunks.append(convolved[:, :, start - begin:end - begin])
+        volume = torch.cat(chunks, dim=2)
+    return volume
+
+
 def load_bev_head(checkpoint):
     """Load the official BEV head on CPU, including depth-aware voxel pooling."""
     from qwen_drive_perception import QwenDrivePerception
@@ -171,8 +186,12 @@ def load_bev_head(checkpoint):
             return self._frustum
 
         def feat_sampling(self, mlvl_feats, img_depth, voxel_coords, mask):
-            return _voxel_pool_cpu(mlvl_feats[0], img_depth[0], voxel_coords, mask,
-                                   self.voxel_shape).permute(0, 1, 5, 4, 3, 2)
+            pooled = _voxel_pool_cpu(mlvl_feats[0], img_depth[0], voxel_coords, mask,
+                                     self.voxel_shape)
+            return pooled.sum(dim=1).permute(0, 4, 3, 2, 1)
+
+        def feat_encoding(self, voxel_space):
+            return _encode_voxels_cpu(voxel_space, self.conv_layer)
 
     view.__class__ = CPUViewTransform
     return model

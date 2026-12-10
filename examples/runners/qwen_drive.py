@@ -2,10 +2,52 @@
 import argparse
 import gc
 import json
+import math
+import shutil
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from examples.common.results import latency_timing
+
+
+def _run_ref(executor, ref, inputs, output_shape):
+    import numpy as np
+    import torch
+
+    with TemporaryDirectory(prefix="qwen-drive-ref-") as work:
+        directory = Path(work)
+        files = []
+        for index, tensor in enumerate(inputs):
+            path = directory / f"{index}.bin"
+            tensor.detach().cpu().float().contiguous().numpy().tofile(path)
+            files.append(path.name)
+        result = subprocess.run(
+            [executor, "-f", str(ref), "-i", ",".join(files), "-o", work],
+            cwd=work, capture_output=True, text=True, timeout=120, check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(f"{ref.name} failed: {result.stdout}\n{result.stderr}")
+        output = np.fromfile(directory / "output.bin", dtype=np.float32).reshape(output_shape)
+    if not np.isfinite(output).all():
+        raise ValueError(f"{ref.name} produced nonfinite values")
+    return torch.from_numpy(output)
+
+
+def _planner_ref_layer(executor, ref, input_scale, output_scale, add_residual):
+    shapes = ((1, 50, 1024), (1, 3385, 4, 256), (1, 3385, 4, 256),
+              (1, 50, 1, 64), (1, 50, 1, 64), (1, 1024))
+
+    def forward(hidden, scene_key, scene_value, cos, sin, condition):
+        inputs = (hidden, scene_key, scene_value, cos, sin, condition)
+        if tuple(tuple(t.shape) for t in inputs) != shapes:
+            raise ValueError("Planner ref requires one 3385-token scene and 50 waypoints")
+        inputs = (hidden / input_scale, *inputs[1:])
+        output = _run_ref(executor, ref, inputs, shapes[0]) * output_scale
+        return hidden + output if add_residual else output
+
+    return forward
 
 
 def main():
@@ -17,9 +59,16 @@ def main():
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
     parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"), default="cpu")
+    planner_refs = parser.add_mutually_exclusive_group()
+    planner_refs.add_argument("--planner-layer0-ref", type=Path,
+                              help="compiled first Planner-SFT block for the 3385-token direct demo")
+    planner_refs.add_argument("--planner-ref-dir", type=Path,
+                              help="32 compiled Planner-SFT blocks and their activation scales")
     parser.add_argument("--frame", help="directory name under data/demo/perception")
     parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
+    parser.add_argument("--bev-map-ref", type=Path, help="compiled BEV map decoder for the released profile")
+    parser.add_argument("--ref-executor", default="rhino-execute")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--threads", type=int, default=4)
@@ -33,6 +82,40 @@ def main():
         parser.error("RPU BEV head operators require --task bev")
     if args.planner_projection_attention == "rpu" and args.task == "bev":
         parser.error("--planner-projection-attention rpu requires direct or reasoning")
+    if args.bev_map_ref and args.task != "bev":
+        parser.error("--bev-map-ref requires --task bev")
+    if (args.planner_layer0_ref or args.planner_ref_dir) and (args.task, args.planner) != (
+            "direct", "planner-sft"):
+        parser.error("Planner refs require --task direct and --planner planner-sft")
+    ref = args.bev_map_ref or args.planner_layer0_ref
+    if ref and not ref.is_file():
+        parser.error(f"ref file does not exist: {ref}")
+    ref = ref.resolve() if ref else None
+    if ref or args.planner_ref_dir:
+        executor = shutil.which(args.ref_executor)
+        if executor is None:
+            parser.error("--ref-executor must name an executable")
+        executor = str(Path(executor).resolve())
+    layers = []
+    if args.planner_layer0_ref:
+        layers.append((ref, 1.0, 1.0, False))
+    if args.planner_ref_dir:
+        for i in range(32):
+            base = args.planner_ref_dir.resolve() / f"layer{i:02}"
+            try:
+                layer_ref = base.with_suffix(".ref")
+                if not layer_ref.is_file():
+                    raise FileNotFoundError(layer_ref)
+                metadata = json.loads(base.with_suffix(".json").read_text())
+                scales = tuple(float(metadata[key]) for key in ("input_scale", "output_scale"))
+                if any(not math.isfinite(scale) or scale < 1 for scale in scales):
+                    raise ValueError("scales must be finite and at least one")
+                add_residual = metadata.get("add_residual", False)
+                if not isinstance(add_residual, bool):
+                    raise ValueError("add_residual must be a boolean")
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                parser.error(f"invalid Planner ref layer {i}: {error}")
+            layers.append((layer_ref, *scales, add_residual))
 
     import numpy as np
     import torch
@@ -76,6 +159,14 @@ def main():
             head = load_bev_head(args.checkpoint, voxel_convolutions=args.bev_voxel_convolutions,
                                  deformable_sampling=args.bev_deformable_sampling)
 
+            if args.bev_map_ref:
+                def decode_map(features):
+                    if tuple(features.shape) != (1, 256, 200, 400):
+                        raise ValueError("BEV map ref requires [1, 256, 200, 400] features")
+                    return _run_ref(executor, ref, (features,), (1, 6, 200, 400))
+
+                head.bev_modeling.head.seg_decoder.forward = decode_map
+
             def infer():
                 return infer_bev_features(head, vit, llm, metadata)
 
@@ -88,6 +179,8 @@ def main():
             planner = load_planner(args.checkpoint, args.planner, backbone=backbone,
                                    backbone_device=args.backbone, max_seq_len=max_seq_len,
                                    projection_attention_device=args.planner_projection_attention)
+            for layer, ref_config in zip(planner.planning_expert.layers, layers):
+                layer.forward = _planner_ref_layer(executor, *ref_config)
             image_source = (
                 {"image_root": args.demo_root}
                 if (args.demo_root / "frames").is_dir()
@@ -120,7 +213,7 @@ def main():
                           else latency_timing(times, "prepared input through Planner task head"))
         report = {
             "task": args.task, "sample": sample, "backbone": args.backbone,
-            "head": ("cpu+rpu" if "rpu" in (args.bev_voxel_convolutions,
+            "head": ("cpu+rpu" if ref or layers or "rpu" in (args.bev_voxel_convolutions,
                                            args.bev_deformable_sampling,
                                            args.planner_projection_attention) else "cpu"),
             "threads": args.threads, "warmup": args.warmup, "input_tokens": inputs["input_ids"].shape[1],
@@ -131,8 +224,14 @@ def main():
         if args.task == "bev":
             report["voxel_convolutions"] = args.bev_voxel_convolutions
             report["deformable_sampling"] = args.bev_deformable_sampling
+            if args.bev_map_ref:
+                report["map_decoder"] = "ref"
         else:
             report["projection_attention"] = args.planner_projection_attention
+            if args.planner_layer0_ref:
+                report["expert_layer0"] = "ref"
+            if args.planner_ref_dir:
+                report["expert_ref_layers"] = len(layers)
         if args.output is not None:
             np.savez(args.output, **output)
         print(json.dumps(report, ensure_ascii=False))

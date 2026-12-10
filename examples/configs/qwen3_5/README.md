@@ -66,6 +66,14 @@ BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占�
 
 启用这些开关后，报告中的任务头为 `cpu+rpu`。
 
+编译器 `.ref` 的实验路径使用 `--ref-executor /absolute/path/to/rhino-execute`。
+在上述 BEV 命令追加 `--bev-map-ref /absolute/path/to/bev-map-reductions.ref`，由 R1 执行地图解码，报告增加 `map_decoder: ref`。
+在上述 direct 命令追加 `--planner-ref-dir /absolute/path/to/planner-sft-3385`，由 R1 执行全部 32 个 Planner-SFT Transformer 层。目录包含 `layer00.ref` 至 `layer31.ref` 及每层同名的缩放参数 JSON。
+也可用 `--planner-layer0-ref /absolute/path/to/planner-layer0-blocks.ref` 单独测试首层。
+Planner 产物按官方 3385-token 演示场景的单条 50 点轨迹校准。外围投影沿用 CPU 或原生 RPU 路径，轨迹积分和后六层的 FP32 残差累加使用 CPU。
+实验入口用独立进程加载每次调用的 `.ref`，计时包含进程启动和张量文件传输。
+
+
 <a id="选择配置"></a>
 
 <a id="weight-recipes"></a>

@@ -71,7 +71,12 @@ BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占�
 在上述 direct 命令追加 `--planner-ref-dir /absolute/path/to/planner-sft-3385`，由 R1 执行全部 32 个 Planner-SFT Transformer 层。目录包含 `layer00.ref` 至 `layer31.ref` 及每层同名的缩放参数 JSON。
 也可用 `--planner-layer0-ref /absolute/path/to/planner-layer0-blocks.ref` 单独测试首层。
 Planner 产物按官方 3385-token 演示场景的单条 50 点轨迹校准。外围投影沿用 CPU 或原生 RPU 路径，轨迹积分和后六层的 FP32 残差累加使用 CPU。
-实验入口用独立进程加载每次调用的 `.ref`，计时包含进程启动和张量文件传输。
+在已安装同版本 `py_rrt_engine` 的环境中，Planner 和占用分支可加 `--ref-resident`，在同一进程保留各层 `.ref` 和输入输出缓冲区。报告区分 `ref_load_ms`、从主干到路点的总耗时，以及从场景缓存到路点的 `head_latency`。
+Planner 继续使用模型配置的步数，可用 `--planner-steps 1` 单独测一次流匹配更新的延迟。地图分支通过 `rhino-execute` 加载。
+
+BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，在 RPU 连续执行占用体素细化和分类。该产物固定接收 `[1, 16, 16, 200, 200]` 的融合体素。
+若只替换占用分类，可用 `--bev-occ-ref /absolute/path/to/bev-occ-640000.ref`。
+`--bev-coarse-grid` 将内部网格由 200×200 降为 50×50，保留官方输出尺寸，用于低分辨率延迟实验。该选项会改变 BEV 输出。
 
 
 <a id="选择配置"></a>

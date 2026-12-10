@@ -546,11 +546,20 @@ void rpu_launch_conv2d_multicore_ddr_kernel(
     size_t flt_core_bytes  = (size_t)cpc * kh * kw * cin_v16 * DW16;
     size_t out_core_bytes  = (size_t)bpc * outhw * num_flt_v16 * DW16;
 
+    // BEV stages one depth plane per core. Keep those transfers off the CPU.
+    const bool use_dma = batch == UNIFIED_NUM_CORES && core_num == UNIFIED_NUM_CORES
+        && !RpuKernelGraph::has_active();
+    if (use_dma) {
+        rpu_launch_ddr_scatter_spm_dma_immediate(
+            const_cast<c10::Half*>(input_nhwc), in_batch_bytes / sizeof(c10::Half),
+            in_batch_bytes, SPM_ALLOC.addr(0, in_off), core_num);
+    }
     for (int c = 0; c < core_num; c++) {
-        // DMA input batch slice (every call — input changes)
-        ddr_to_spm(SPM_ALLOC.cpu_ptr(c, in_off),
-                   reinterpret_cast<const char*>(input_nhwc) + c * bpc * in_batch_bytes,
-                   spm_in_v16_size * DW16);
+        if (!use_dma) {
+            ddr_to_spm(SPM_ALLOC.cpu_ptr(c, in_off),
+                       reinterpret_cast<const char*>(input_nhwc) + c * bpc * in_batch_bytes,
+                       spm_in_v16_size * DW16);
+        }
 
         // DMA weight (first call only — weight is constant)
         if (!g_mc_conv_spm_cache.weight_loaded) {
@@ -656,11 +665,16 @@ void rpu_launch_conv2d_multicore_ddr_kernel(
     for (int i = 0; i < core_num; i++) core_ids[i] = (uint8_t)i;
     wq->enqueu_kernel(*kernel, {grid_dim_x, grid_dim_y, grid_dim_z}, core_ids);
 
-    // DMA output: each core has full-width output for its batch slice
-    for (int c = 0; c < core_num; c++) {
-        spm_to_ddr(reinterpret_cast<char*>(output_nhwc) + c * out_core_bytes,
-                   SPM_ALLOC.cpu_ptr(c, out_off),
-                   spm_out_v16_size * DW16);
+    if (use_dma) {
+        rpu_launch_spm_scatter_ddr_dma_immediate(
+            SPM_ALLOC.addr(0, out_off), output_nhwc, out_core_bytes / sizeof(c10::Half),
+            out_core_bytes, core_num);
+    } else {
+        for (int c = 0; c < core_num; c++) {
+            spm_to_ddr(reinterpret_cast<char*>(output_nhwc) + c * out_core_bytes,
+                       SPM_ALLOC.cpu_ptr(c, out_off),
+                       spm_out_v16_size * DW16);
+        }
     }
 
     // SPM buffers kept in g_mc_conv_spm_cache — no release per call

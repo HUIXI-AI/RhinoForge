@@ -12,16 +12,67 @@ from time import perf_counter
 from examples.common.results import latency_timing
 
 
+class _ResidentRefExecutor:
+    def __init__(self):
+        from py_rrt_engine import RHINO_DTYPE_F32, RhinoInferenceEngine
+
+        self.engines = {}
+        self.engine_type = RhinoInferenceEngine
+        self.float32 = RHINO_DTYPE_F32
+        self.load_ms = 0.0
+
+    def run(self, ref, arrays, output_shape):
+        if ref not in self.engines:
+            start = perf_counter()
+            engine = self.engine_type()
+            self.engines[ref] = engine
+            if not engine.init(str(ref)):
+                raise RuntimeError(f"failed to load {ref}")
+            expected = [(tuple(info.shape), info.dtype, info.mem_size) for info in engine.input_infos]
+            if expected != [(array.shape, self.float32, array.nbytes) for array in arrays]:
+                raise ValueError(f"{ref.name} input tensors do not match its compiled profile")
+            if engine.output_num != 1:
+                raise ValueError(f"{ref.name} requires a single float32 output")
+            output = engine.get_output_info(0)
+            size = math.prod(output_shape)
+            if (output.dtype != self.float32 or math.prod(output.shape) != size
+                    or output.mem_size != size * 4):
+                raise ValueError(f"{ref.name} output tensor does not match its compiled profile")
+            self.load_ms += (perf_counter() - start) * 1000
+        engine = self.engines[ref]
+        if engine.process(arrays) != 0:
+            raise RuntimeError(f"{ref.name} failed during resident execution")
+        return engine.get_output(0).reshape(output_shape)
+
+    def close(self):
+        for engine in self.engines.values():
+            engine.cleanup()
+        self.engines.clear()
+
+
 def _run_ref(executor, ref, inputs, output_shape):
     import numpy as np
     import torch
 
+    arrays = [tensor.detach().cpu().float().contiguous().numpy() for tensor in inputs]
+    if isinstance(executor, _ResidentRefExecutor):
+        output = executor.run(ref, arrays, output_shape)
+    else:
+        output = _run_ref_cli(executor, ref, arrays, output_shape)
+    if not np.isfinite(output).all():
+        raise ValueError(f"{ref.name} produced nonfinite values")
+    return torch.from_numpy(output)
+
+
+def _run_ref_cli(executor, ref, arrays, output_shape):
+    import numpy as np
+
     with TemporaryDirectory(prefix="qwen-drive-ref-") as work:
         directory = Path(work)
         files = []
-        for index, tensor in enumerate(inputs):
+        for index, array in enumerate(arrays):
             path = directory / f"{index}.bin"
-            tensor.detach().cpu().float().contiguous().numpy().tofile(path)
+            array.tofile(path)
             files.append(path.name)
         result = subprocess.run(
             [executor, "-f", str(ref), "-i", ",".join(files), "-o", work],
@@ -29,10 +80,7 @@ def _run_ref(executor, ref, inputs, output_shape):
         )
         if result.returncode:
             raise RuntimeError(f"{ref.name} failed: {result.stdout}\n{result.stderr}")
-        output = np.fromfile(directory / "output.bin", dtype=np.float32).reshape(output_shape)
-    if not np.isfinite(output).all():
-        raise ValueError(f"{ref.name} produced nonfinite values")
-    return torch.from_numpy(output)
+        return np.fromfile(directory / "output.bin", dtype=np.float32).reshape(output_shape)
 
 
 def _planner_ref_layer(executor, ref, input_scale, output_scale, add_residual):
@@ -50,6 +98,28 @@ def _planner_ref_layer(executor, ref, input_scale, output_scale, add_residual):
     return forward
 
 
+def _use_coarse_bev_grid(model):
+    import torch
+
+    view, head = model.view_trans, model.head
+    if tuple(view.voxel_shape) != (200, 200, 16) or (head.bev_h, head.bev_w) != (200, 200):
+        raise ValueError("The coarse BEV experiment requires the released 200x200 grid")
+
+    stride = 4
+    center = slice(stride // 2, None, stride)
+    view.voxel_shape = (50, 50, 16)
+    dx, dy, dz = view.voxel_size
+    view.voxel_size = (dx * stride, dy * stride, dz)
+    encode = view.feat_encoding
+    view.feat_encoding = lambda volume: encode(volume / stride**2)
+    weight = head.bev_embedding.weight.detach().reshape(200, 200, -1)[center, center]
+    head.bev_embedding = torch.nn.Embedding.from_pretrained(weight.flatten(0, 1).contiguous())
+    for name in ("row_embed", "col_embed"):
+        weight = getattr(head.positional_encoding, name).weight.detach()[center]
+        setattr(head.positional_encoding, name, torch.nn.Embedding.from_pretrained(weight.contiguous()))
+    head.bev_h = head.bev_w = 50
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -58,6 +128,7 @@ def main():
     parser.add_argument("--task", choices=("bev", "direct", "reasoning"), required=True)
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
+    parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
     parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"), default="cpu")
     planner_refs = parser.add_mutually_exclusive_group()
     planner_refs.add_argument("--planner-layer0-ref", type=Path,
@@ -67,7 +138,15 @@ def main():
     parser.add_argument("--frame", help="directory name under data/demo/perception")
     parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
+    parser.add_argument("--bev-coarse-grid", action="store_true",
+                        help="experimental 50x50 internal BEV grid")
     parser.add_argument("--bev-map-ref", type=Path, help="compiled BEV map decoder for the released profile")
+    occupancy = parser.add_mutually_exclusive_group()
+    occupancy.add_argument("--bev-occ-ref", type=Path, help="compiled classifier for 640000 occupancy voxels")
+    occupancy.add_argument("--bev-occ-decoder-ref", type=Path,
+                           help="compiled occupancy volume refinement and classification")
+    parser.add_argument("--ref-resident", action="store_true",
+                        help="keep Planner and occupancy refs loaded via py_rrt_engine")
     parser.add_argument("--ref-executor", default="rhino-execute")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--runs", type=int, default=5)
@@ -82,20 +161,37 @@ def main():
         parser.error("RPU BEV head operators require --task bev")
     if args.planner_projection_attention == "rpu" and args.task == "bev":
         parser.error("--planner-projection-attention rpu requires direct or reasoning")
-    if args.bev_map_ref and args.task != "bev":
-        parser.error("--bev-map-ref requires --task bev")
+    occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
+    if (args.bev_map_ref or occupancy_path) and args.task != "bev":
+        parser.error("BEV refs require --task bev")
+    if args.bev_coarse_grid and args.task != "bev":
+        parser.error("--bev-coarse-grid requires --task bev")
+    if args.planner_steps is not None and (args.task == "bev" or args.planner_steps < 1):
+        parser.error("--planner-steps requires a Planner task and a positive count")
     if (args.planner_layer0_ref or args.planner_ref_dir) and (args.task, args.planner) != (
             "direct", "planner-sft"):
         parser.error("Planner refs require --task direct and --planner planner-sft")
     ref = args.bev_map_ref or args.planner_layer0_ref
-    if ref and not ref.is_file():
-        parser.error(f"ref file does not exist: {ref}")
+    for path in (ref, occupancy_path):
+        if path and not path.is_file():
+            parser.error(f"ref file does not exist: {path}")
     ref = ref.resolve() if ref else None
-    if ref or args.planner_ref_dir:
-        executor = shutil.which(args.ref_executor)
-        if executor is None:
+    occ_ref = occupancy_path.resolve() if occupancy_path else None
+    use_ref = ref or occ_ref or args.planner_ref_dir
+    if args.ref_resident and not (args.planner_layer0_ref or args.planner_ref_dir or occ_ref):
+        parser.error("--ref-resident requires a compiled Planner or occupancy ref")
+    cli_executor = None
+    if args.bev_map_ref or (use_ref and not args.ref_resident):
+        cli_executor = shutil.which(args.ref_executor)
+        if cli_executor is None:
             parser.error("--ref-executor must name an executable")
-        executor = str(Path(executor).resolve())
+        cli_executor = str(Path(cli_executor).resolve())
+    executor = cli_executor
+    if args.ref_resident:
+        try:
+            executor = _ResidentRefExecutor()
+        except ImportError as error:
+            parser.error(f"--ref-resident requires a compatible py_rrt_engine: {error}")
     layers = []
     if args.planner_layer0_ref:
         layers.append((ref, 1.0, 1.0, False))
@@ -158,14 +254,34 @@ def main():
                 torch.rpu.empty_cache()
             head = load_bev_head(args.checkpoint, voxel_convolutions=args.bev_voxel_convolutions,
                                  deformable_sampling=args.bev_deformable_sampling)
+            if args.bev_coarse_grid:
+                _use_coarse_bev_grid(head.bev_modeling)
 
             if args.bev_map_ref:
                 def decode_map(features):
                     if tuple(features.shape) != (1, 256, 200, 400):
                         raise ValueError("BEV map ref requires [1, 256, 200, 400] features")
-                    return _run_ref(executor, ref, (features,), (1, 6, 200, 400))
+                    return _run_ref(cli_executor, ref, (features,), (1, 6, 200, 400))
 
                 head.bev_modeling.head.seg_decoder.forward = decode_map
+            if args.bev_occ_decoder_ref:
+                def decode_occupancy(volume):
+                    if tuple(volume.shape) != (1, 16, 16, 200, 200):
+                        raise ValueError("BEV occupancy decoder ref requires [1, 16, 16, 200, 200]")
+                    logits = _run_ref(executor, occ_ref, (volume,), (1, 200, 200, 16, 10))
+                    return logits.permute(0, 4, 3, 2, 1)
+
+                transformer = head.bev_modeling.head.transformer
+                transformer.occ_decoder.forward = decode_occupancy
+                transformer.occ_pred_head = torch.nn.Identity()
+            elif occ_ref:
+                def classify_occupancy(features):
+                    if tuple(features.shape) != (1, 200, 200, 16, 32):
+                        raise ValueError("BEV occupancy ref requires [1, 200, 200, 16, 32] features")
+                    shape = (1, 200, 200, 16, 10)
+                    return _run_ref(executor, occ_ref, (features.reshape(1, -1, 32),), shape)
+
+                head.bev_modeling.head.transformer.occ_pred_head.forward = classify_occupancy
 
             def infer():
                 return infer_bev_features(head, vit, llm, metadata)
@@ -191,8 +307,21 @@ def main():
                     else InferenceMode.DIRECT_PLANNING)
             inputs = planner.processor(scene.scene, with_reasoning=args.task == "reasoning")
 
+            planner_head_times = []
+            plan_from_cache = planner._plan_from_cache
+
+            def timed_plan_from_cache(scene_cache, *plan_args, **plan_kwargs):
+                start = perf_counter()
+                if args.ref_resident and args.planner_ref_dir:
+                    scene_cache = [tuple(x.float() for x in pair) for pair in scene_cache]
+                trajectory = plan_from_cache(scene_cache, *plan_args, **plan_kwargs)
+                planner_head_times.append((perf_counter() - start) * 1000)
+                return trajectory
+
+            planner._plan_from_cache = timed_plan_from_cache
+
             def infer():
-                output = planner.plan_from_inputs(inputs, mode=mode)
+                output = planner.plan_from_inputs(inputs, mode=mode, num_steps=args.planner_steps)
                 return {"trajectories": output.trajectories, "reasoning": output.reasoning or ""}
 
             sample = scene.token
@@ -213,7 +342,7 @@ def main():
                           else latency_timing(times, "prepared input through Planner task head"))
         report = {
             "task": args.task, "sample": sample, "backbone": args.backbone,
-            "head": ("cpu+rpu" if ref or layers or "rpu" in (args.bev_voxel_convolutions,
+            "head": ("cpu+rpu" if use_ref or "rpu" in (args.bev_voxel_convolutions,
                                            args.bev_deformable_sampling,
                                            args.planner_projection_attention) else "cpu"),
             "threads": args.threads, "warmup": args.warmup, "input_tokens": inputs["input_ids"].shape[1],
@@ -222,20 +351,33 @@ def main():
                        if isinstance(value, np.ndarray)},
         }
         if args.task == "bev":
+            report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
             report["voxel_convolutions"] = args.bev_voxel_convolutions
             report["deformable_sampling"] = args.bev_deformable_sampling
             if args.bev_map_ref:
                 report["map_decoder"] = "ref"
+            if args.bev_occ_decoder_ref:
+                report["occ_decoder"] = "ref"
+            elif occ_ref:
+                report["occ_classifier"] = "ref"
         else:
             report["projection_attention"] = args.planner_projection_attention
+            report["planner_steps"] = args.planner_steps or planner.config.num_inference_steps
+            stage_timings.extend(latency_timing(planner_head_times[args.warmup:],
+                                                "prepared scene cache through Planner",
+                                                metric="head_latency"))
             if args.planner_layer0_ref:
                 report["expert_layer0"] = "ref"
             if args.planner_ref_dir:
                 report["expert_ref_layers"] = len(layers)
+        if args.ref_resident:
+            report["ref_load_ms"] = executor.load_ms
         if args.output is not None:
             np.savez(args.output, **output)
         print(json.dumps(report, ensure_ascii=False))
     finally:
+        if isinstance(executor, _ResidentRefExecutor):
+            executor.close()
         if args.backbone == "rpu" and backbone is not None:
             _close(backbone, "qwen3_5_vision")
 

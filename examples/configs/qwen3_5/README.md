@@ -80,6 +80,10 @@ BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，�
 `--bev-voxel-encoder-ref /absolute/path/to/bev-uvtr.ref` 在 RPU 编码 200×200 网格的体素，两项均需加 `--ref-resident`。
 `--bev-coarse-grid` 将内部网格由 200×200 降为 50×50，保留官方输出尺寸，用于低分辨率延迟实验。该选项会改变 BEV 输出。
 
+完整 BEV 头的实验入口使用 `--bev-full-ref /absolute/path/to/bev-whole-norm-o0-linked.ref --ref-resident --frame 4d0d1ccbb1035a90`。
+该产物嵌入官方八相机演示帧的投影几何和可见性表。RPU 从两组主干特征计算检测、占用及地图分数，CPU 将分数解码成任务输出。
+固定几何产物已在 R1 完成加载，真机完整输出和延迟仍待验证。
+
 
 <a id="选择配置"></a>
 

@@ -197,7 +197,8 @@ struct Model{
  int64_t layout_hash()const{int64_t hash=0;if(use_g05_gdn_local_slice(256))__LAYOUT__ return hash;}
  std::vector<int64_t>cost_identity()const{std::vector<int64_t>identity{1};if(use_g05_gdn_local_slice(256))__COST__ return identity;}
  void slice(ChunkInfo chunk,bool glast=false){int64_t L=chunk.len;int nc=cores;__CALLER__
-   slice_pc(SPM_ALLOC.addr(0,0x10000),SPM_ALLOC.addr(0,0x20000),glast?std::vector<int64_t>{2,64}:std::vector<int64_t>{L,16},glast?std::vector<int64_t>{2,1}:std::vector<int64_t>{L,2},glast?std::vector<int64_t>{0,63}:std::vector<int64_t>{0,0});
+   const int64_t heads=gdn_nvh_/gdn_tp();
+   slice_pc(SPM_ALLOC.addr(0,0x10000),SPM_ALLOC.addr(0,0x20000),glast?std::vector<int64_t>{heads,64}:std::vector<int64_t>{L,16},glast?std::vector<int64_t>{heads,1}:std::vector<int64_t>{L,heads},glast?std::vector<int64_t>{0,63}:std::vector<int64_t>{0,0});
  }
 };
 template<class F>void reject(F f){auto n=calls.size();try{f();assert(false);}catch(const std::runtime_error&){}assert(calls.size()==n);}
@@ -235,6 +236,20 @@ int main(){
    for(int core=0;core<x.cores;++core)assert(!calls[core].local&&calls[core].cores==1&&calls[core].src==SPM_ALLOC.addr(core,0x10000)&&calls[core].dst==SPM_ALLOC.addr(core,0x20000));
  }
  for(int rows:{1,32,63,65,255,257,320})assert(!m.use_g05_gdn_local_slice(rows));
+ Model drive;
+ drive.layers=32;drive.h=2560;drive.inter=9216;drive.nq=16;
+ drive.gdn_nvh_=32;drive.gdn_conv_dim_=8192;drive.fast_replay_enabled_=false;
+ drive.layer_is_full_.resize(32);
+ for(int i=0;i<32;++i)drive.layer_is_full_[i]=((i+1)%4==0);
+ assert(drive.layout_hash()!=hash&&drive.cost_identity()!=identity);
+ ChunkInfo chunk{384,3};
+ drive.plan(chunk);
+ assert(drive.routes.size()==1);
+ assert(drive.routes[0].args==std::vector<int64_t>({1,384,64,4,16,8,14,1,2,0x40000000,0x1000000}));
+ calls.clear();drive.slice(chunk,true);
+ assert(calls.size()==1&&calls[0].local&&calls[0].cores==8);
+ assert(calls[0].os==std::vector<int64_t>({4,1}));
+ assert(!drive.use_g05_gdn_local_slice(448));
 }
 '''
     replacements = {"__METHODS__": methods, "__MANIFEST__": manifest, "__CALLER__": caller,

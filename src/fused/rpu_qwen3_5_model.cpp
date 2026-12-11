@@ -528,18 +528,19 @@ int64_t Qwen3_5Model::text_ring_route(int64_t rows, int64_t cols) const {
 }
 
 bool Qwen3_5Model::use_g05_gdn_local_slice(int64_t rows) const {
-    // Same BASE copy arithmetic, admitted only for the retained G05 Text
-    // profile. Each physical chunk remains within the measured C64..C256
-    // domain, including tails of longer logical prefixes.
     if (action_mode_ || z2_bound_ || get_debug_export() ||
-        !fast_replay_enabled_ || !retained_prefill_graph_ || !has_gdn_ ||
-        num_cores() != 8 || gdn_tp() != 8 || num_layers() != 24 ||
-        hidden_size() != 2048 || intermediate_size() != 6144 ||
-        num_q_heads() != 8 || num_kv_heads() != 8 || head_dim() != 256 ||
-        gdn_nvh_ != 16 || gdn_dk_ != 128 || gdn_dv_ != 128 ||
-        gdn_conv_dim_ != 6144 || gdn_kc_ != 4 ||
-        layer_is_full_.size() != 24 || rows < 64 || rows > 256 || rows % 64)
+        !retained_prefill_graph_ || !has_gdn_ ||
+        num_cores() != 8 || gdn_tp() != 8 || num_kv_heads() != 8 ||
+        head_dim() != 256 || gdn_dk_ != 128 || gdn_dv_ != 128 ||
+        gdn_kc_ != 4 || rows < 64 || rows % 64)
         return false;
+    const bool g05 = fast_replay_enabled_ &&
+        num_layers() == 24 && hidden_size() == 2048 && intermediate_size() == 6144 &&
+        num_q_heads() == 8 && gdn_nvh_ == 16 && gdn_conv_dim_ == 6144 && rows <= 256;
+    const bool drive = num_layers() == 32 && hidden_size() == 2560 &&
+        intermediate_size() == 9216 && num_q_heads() == 16 &&
+        gdn_nvh_ == 32 && gdn_conv_dim_ == 8192 && rows <= 384;
+    if ((!g05 && !drive) || layer_is_full_.size() != static_cast<size_t>(num_layers())) return false;
     for (size_t layer = 0; layer < layer_is_full_.size(); ++layer)
         if (bool(layer_is_full_[layer]) != ((layer + 1) % 4 == 0)) return false;
     return true;
@@ -548,7 +549,7 @@ bool Qwen3_5Model::use_g05_gdn_local_slice(int64_t rows) const {
 std::vector<int64_t> Qwen3_5Model::g05_gdn_local_slice_arguments(int64_t rows) const {
     // Version, chunk rows, GDN64, per-core heads/padded columns, TP,
     // calls/layer, launches/call, copy width, hardware-local address ABI.
-    return {1, rows, 64, 2, 16, 8, 2 + 2 * (rows / 64), 1, 2,
+    return {1, rows, 64, gdn_nvh_ / gdn_tp(), 16, 8, 2 + 2 * (rows / 64), 1, 2,
             0x40000000, 0x1000000};
 }
 
@@ -5033,8 +5034,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode,
     const uint32_t k_rep_buf = D("gdn_c_k_rep");
     const uint32_t q_h_buf = D("gdn_c_q_h");
     const uint32_t decay_buf = D("gdn_c_decay");
-    // G05 uses the BASE payload's validated local-address mode: one launch
-    // applies this same slice independently to each core. Other profiles keep
+    // The BASE payload's validated local-address mode applies the same slice
+    // independently on each core in one launch. Other profiles keep
     // the original eight global-address launches with their original rebasing.
     const bool g05_local_slice = use_g05_gdn_local_slice(L);
     if (g05_local_slice) {

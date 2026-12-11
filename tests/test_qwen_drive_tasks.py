@@ -12,7 +12,7 @@ from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
 from rpu_backend.api.qwen_drive_planner import _pack_attention_cache, _prepare_attention_cache
 
 
-def test_planner_cache_preserves_live_positions_and_original_heads():
+def test_planner_cache_preserves_live_positions_and_original_heads(monkeypatch):
     cache = RPUCache(2, 1, 32, 8, 64, attn_tp=8, device="cpu")
     cache.position = 5
     keys, values = cache.get_cache(1)
@@ -24,7 +24,17 @@ def test_planner_cache_preserves_live_positions_and_original_heads():
     values.copy_(logical_values.reshape(1, values.shape[4], values.shape[2], values.shape[1],
                                         values.shape[6], values.shape[3], values.shape[5])
                  .permute(0, 3, 2, 5, 1, 6, 4))
+    tensor_to = torch.Tensor.to
+    copied_blocks = []
+
+    def record_transfer(tensor, *args, **kwargs):
+        if tensor.ndim == 7:
+            copied_blocks.append(tensor.shape[1])
+        return tensor_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", record_transfer)
     (read_keys, read_values), = _planner_cache(cache, [1], 4)
+    assert copied_blocks == [1, 1]
     keys.zero_()
     values.zero_()
     torch.testing.assert_close(read_keys, logical_keys[:, ::2, :5].transpose(1, 2))

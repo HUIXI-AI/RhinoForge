@@ -172,24 +172,45 @@ class _PlannerExecution:
                 ego = expert.ego_mlp(ego_status.to(expert.dtype))
                 condition = (time + nav.unsqueeze(0) + ego.unsqueeze(0)).expand(-1, noise.size(0), -1)
                 self.modulations = [layer.adaln_modulation(condition) for layer in expert.layers]
+                self.time_condition = time.expand(-1, noise.size(0), -1)
+                positions = expert._waypoint_positions(position_anchor, noise.size(1))
+                self.rotary = expert.rotary_emb(positions, expert.dtype)
                 self.step = 0
                 return self.sample_reference(scene_cache, position_anchor, history, history_velocity,
                                              history_acceleration, nav_command, ego_status, noise,
                                              num_steps, min_one_minus_t)
             finally:
                 self.modulations = None
+                self.time_condition = self.rotary = None
                 if self.active_attention is not None:
                     self.active_attention.release_queue()
                     self.active_attention = None
                 for attention in self.attention:
                     attention.scene_key = attention.scene_value = None
 
-    def predict_endpoint(self, *args, **kwargs):
+    def predict_endpoint(self, waypoints, flow_time, history_queries, scene_cache,
+                         position_anchor, nav_command, ego_status):
         with self.lock:
-            result = self.predict_reference(*args, **kwargs)
-            if self.modulations is not None:
-                self.step += 1
-            return result
+            if self.modulations is None:
+                return self.predict_reference(waypoints, flow_time, history_queries, scene_cache,
+                                              position_anchor, nav_command, ego_status)
+            expert = self.expert
+            batch, length, _ = waypoints.shape
+            waypoints = waypoints.to(expert.dtype)
+            pose, velocity, acceleration = history_queries
+            fixed = (
+                self.time_condition[self.step].unsqueeze(1).expand(-1, length, -1),
+                pose.unsqueeze(1).expand(-1, length, -1),
+                expert.waypoint_embed.weight.unsqueeze(0).expand(batch, -1, -1).to(expert.dtype),
+                velocity.unsqueeze(1).expand(-1, length, -1),
+                acceleration.unsqueeze(1).expand(-1, length, -1),
+            )
+            hidden = expert.query_fusion(torch.cat(
+                (expert.trajectory_proj(waypoints), expert.fourier_encoder(waypoints), *fixed), dim=-1))
+            for layer in expert.layers:
+                hidden = layer(hidden, None, None, *self.rotary, None)
+            self.step += 1
+            return expert.out_proj(expert.final_layernorm(hidden)).float()
 
     def forward_layer(self, index, layer, hidden_states, scene_key, scene_value, cos, sin, condition):
         if self.modulations is None:

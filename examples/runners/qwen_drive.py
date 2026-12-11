@@ -5,6 +5,7 @@ import json
 import math
 import shutil
 import subprocess
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -148,6 +149,27 @@ def _use_coarse_bev_grid(model, stride=4):
     transformer.uvtr_occ_proj = torch.nn.Identity()
 
 
+def _limit_planner_image_pixels(scene, processor, budget):
+    from qwen_drive.scene import smart_resize
+
+    if budget < processor.min_pixels:
+        raise ValueError(f"Planner image budget requires at least {processor.min_pixels} pixels")
+    views = {}
+    for name, frames in scene.views.items():
+        resized = []
+        for frame in frames:
+            if frame.target_size is None:
+                image = frame.load()
+                frame = replace(frame, image=image, target_size=image.size)
+            width, height = frame.target_size
+            height, width = smart_resize(height, width, processor.factor, processor.min_pixels, budget)
+            if not processor.min_pixels <= height * width <= budget:
+                raise ValueError(f"Planner image budget is too small for camera {name}")
+            resized.append(replace(frame, target_size=(width, height)))
+        views[name] = resized
+    return replace(scene, views=views)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -157,6 +179,8 @@ def main():
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
     parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
+    parser.add_argument("--planner-image-pixels", type=int,
+                        help="experimental per-image pixel budget for Direct Planner")
     parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"),
                         help="Planner backend, defaults to the backbone backend for planning tasks")
     parser.add_argument("--frame", help="directory name under data/demo/perception")
@@ -217,6 +241,8 @@ def main():
         parser.error("--bev-coarse-grid requires --task bev")
     if args.planner_steps is not None and (args.task == "bev" or args.planner_steps < 1):
         parser.error("--planner-steps requires a Planner task and a positive count")
+    if args.planner_image_pixels is not None and (args.task != "direct" or args.planner_image_pixels < 1):
+        parser.error("--planner-image-pixels requires Direct Planner and a positive budget")
     ref = args.bev_map_ref
     for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref,
                  args.bev_full_ref, args.bev_full_occ_ref):
@@ -354,7 +380,11 @@ def main():
             scene = next(read_scene_file(args.demo_root / "planning_scenes.jsonl", **image_source))
             mode = (InferenceMode.REASONING_PLANNING if args.task == "reasoning"
                     else InferenceMode.DIRECT_PLANNING)
-            inputs = planner.processor(scene.scene, with_reasoning=args.task == "reasoning")
+            driving_scene = scene.scene
+            if args.planner_image_pixels is not None:
+                driving_scene = _limit_planner_image_pixels(
+                    driving_scene, planner.processor, args.planner_image_pixels)
+            inputs = planner.processor(driving_scene, with_reasoning=args.task == "reasoning")
 
             planner_head_times = []
             plan_from_cache = planner._plan_from_cache
@@ -376,7 +406,8 @@ def main():
         times = []
         for index in range(args.warmup + args.runs):
             start = perf_counter()
-            output = infer()
+            with torch.inference_mode():
+                output = infer()
             elapsed_ms = (perf_counter() - start) * 1000
             if any(not np.isfinite(value).all() for value in output.values()
                    if isinstance(value, np.ndarray)):
@@ -419,6 +450,8 @@ def main():
         else:
             report["projection_attention"] = args.planner_projection_attention
             report["planner_steps"] = args.planner_steps or planner.config.num_inference_steps
+            if args.planner_image_pixels is not None:
+                report["planner_image_pixels"] = args.planner_image_pixels
             stage_timings.extend(latency_timing(planner_head_times[args.warmup:],
                                                 "prepared scene cache through Planner",
                                                 metric="head_latency"))

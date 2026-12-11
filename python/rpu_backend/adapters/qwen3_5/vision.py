@@ -2251,12 +2251,13 @@ def _install_qwen3_5_vision_for_rpu_impl(
         num_layers, max_seq_len, num_heads, padded_head_dim,
         **({"num_cores": num_cores} if num_cores != 8 else {})
     )
-    # The ordinary dense 2B pilot may repeat two image shapes in one request.
-    # Retain that bounded working set; specialized/large profiles keep one slot.
+    # Qwen-Drive alternates between history and current camera resolutions.
+    # Keep the two graph recordings even when only one has prepared queues.
+    drive_vlm = getattr(getattr(model, "config", None), "_rpu_qwen_drive_vlm", False)
     graph_entries = 2 if (
         not _allow_certified_g05_k1 and _prepared_profile is None
         and (cfg.depth, hidden_size, intermediate_size, num_heads,
-             getattr(cfg, "out_hidden_size", None)) == (24, 1024, 4096, 16, 2048)
+             getattr(cfg, "out_hidden_size", None)) == (24, 1024, 4096, 16, 2560 if drive_vlm else 2048)
     ) else 1
     vision_model._rpu_vision_graph_disable = (
         os.environ.get("QWEN3_5_VISION_GRAPH_DISABLE", "0") != "0"
@@ -2650,6 +2651,14 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
         else:
             key, active_sig = graph_requests[i]
             graph_cache = self._rpu_vision_graph_cache
+            previous = self._rpu_vision_graph_sig
+            if (graph_cache.max_entries() > 1 and self.config.out_hidden_size == 2560
+                    and previous is not None and self._rpu_vision_graph_key != key):
+                previous_graph = graph_cache.lookup(previous)
+                if previous_graph is not None:
+                    previous_graph.release_prepared_queues()
+                # Eviction below requires that the cache own the last reference.
+                del previous_graph
             if (graph_cache.lookup(active_sig) is None
                     and graph_cache.size() >= graph_cache.max_entries()):
                 # Capacity is bounded. A new working set is a warmup transition,

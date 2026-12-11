@@ -72,6 +72,8 @@ BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占�
 Planner 使用模型配置的推理步数，可用 `--planner-steps 1` 单独测一次流匹配更新。`head_latency` 从场景缓存就绪计时到路点生成。
 R1 `10.10.66.69` 用 8 个 CPU 线程和官方 Direct 演示的 3385-token 场景缓存实测 10 步，预热 2 次后的 5 次 Planner 耗时为 3.793–3.834 秒。结果与同输入的 CPU FP32 轨迹平均相差约 1.50 毫米，计时包含场景缓存打包与上传。
 
+Direct Planner 的低延迟实验可在上述轨迹命令中追加 `--planner-image-pixels 24576 --planner-steps 1`。该配置保留全部相机帧，控制每帧像素数，并将流匹配减为一步。官方首个演示场景在 R1 `10.10.66.69` 预热 2 次后，5 次端到端耗时为 870–882 毫秒，计时从预处理后的输入开始。四个官方场景的热态复测为 869–893 毫秒，和各自原画质 10 步轨迹相比，最大路点位置偏差为 4.36 米。原画质和模型配置的步数仍为默认值。
+
 BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，在 RPU 连续执行占用体素细化和分类。该产物固定接收 `[1, 16, 16, 200, 200]` 的融合体素。
 若只替换占用分类，可用 `--bev-occ-ref /absolute/path/to/bev-occ-640000.ref`。
 `--bev-adaptor-ref /absolute/path/to/bev-adaptor.ref` 在 RPU 生成八路相机的四层特征金字塔。

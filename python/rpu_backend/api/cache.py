@@ -575,9 +575,11 @@ class RPUCache(HFCache):
         keys, values = self.get_cache(layer_idx)
         batch = keys.shape[0]
         head_slots = self.nKVHeadChunk * self.nKVHeadVx
-        keys = keys.to(device).permute(0, 4, 2, 1, 5, 3, 6).reshape(
-            batch, head_slots, self.sKeyVx * self.sKeyChunk, self.head_dim)
-        values = values.to(device).permute(0, 4, 2, 1, 6, 3, 5).reshape(
-            batch, head_slots, self.sValVx * self.sValChunk, self.head_dim)
+        key_blocks = _ceil_div(self.position, self.sKeyChunk)
+        value_blocks = _ceil_div(self.position, self.sValChunk)
+        keys = keys[:, :key_blocks].to(device).permute(0, 4, 2, 1, 5, 3, 6).reshape(
+            batch, head_slots, key_blocks * self.sKeyChunk, self.head_dim)
+        values = values[:, :value_blocks].to(device).permute(0, 4, 2, 1, 6, 3, 5).reshape(
+            batch, head_slots, value_blocks * self.sValChunk, self.head_dim)
         return (keys[:, :self.num_kv_heads, :self.position],
                 values[:, :self.num_kv_heads, :self.position])

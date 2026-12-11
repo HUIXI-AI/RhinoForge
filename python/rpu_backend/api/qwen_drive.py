@@ -82,12 +82,19 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         def device(self):
             return self.planning_expert.out_proj.weight.device
 
-        def _rpu_prefill(self, inputs):
-            if self._rpu_cache is None:
-                self._rpu_cache = Qwen3_5Cache.from_model(self.vlm, max_seq_len)
-            self._rpu_cache.reset()
+        def _rpu_prefill(self, inputs, *, cache_only=False):
+            capacity = max_seq_len
+            if cache_only:
+                # Direct prefill does not append tokens. Grow in buckets to limit reset traffic.
+                rows = max(1, inputs["input_ids"].shape[-1])
+                capacity = min(max_seq_len, ((rows + 511) // 512) * 512)
+            if self._rpu_cache is None or self._rpu_cache.max_seq_len < capacity:
+                self._rpu_cache = Qwen3_5Cache.from_model(self.vlm, capacity)
+            else:
+                self._rpu_cache.reset()
             output = self.vlm(**_vision_inputs(inputs, self.vlm.config, "rpu"),
-                              past_key_values=self._rpu_cache, logits_to_keep=1)
+                              past_key_values=self._rpu_cache, logits_to_keep=1,
+                              _drive_planner_cache_only=cache_only)
             anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
             return output, anchor
 
@@ -99,7 +106,7 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
 
         def _prefill(self, inputs):
             if backbone_device == "rpu":
-                _, anchor = self._rpu_prefill(inputs)
+                _, anchor = self._rpu_prefill(inputs, cache_only=True)
                 return self._scene_cache(self._rpu_cache), anchor
             output = self.vlm.model(**_vision_inputs(inputs, self.vlm.config, "cpu"), use_cache=True)
             anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]

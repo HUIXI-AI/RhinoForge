@@ -105,16 +105,39 @@ def _planner_ref_layer(executor, ref, input_scale, output_scale, add_residual):
     return forward
 
 
-def _use_coarse_bev_grid(model):
+def _bev_ref_head(executor, ref, occ_ref):
+    import torch
+
+    names = ("all_cls_scores", "all_bbox_preds", "occ_pred", "seg_preds")
+    shapes = ((6, 1, 900, 7), (6, 1, 900, 10), (1, 200, 200, 16, 10), (1, 6, 200, 400))
+    front_shapes = (*shapes[:2], (1, 16, 16, 100, 100), shapes[3]) if occ_ref else shapes
+
+    def forward(vit, llm, _metadata):
+        arrays = [tensor.detach().contiguous().numpy() for tensor in (vit, llm)]
+        outputs = executor.run(ref, arrays, front_shapes)
+        if not any(output.any() for output in outputs):
+            raise RuntimeError(f"{ref.name} returned all-zero BEV outputs")
+        if occ_ref:
+            if not outputs[2].any():
+                raise RuntimeError(f"{ref.name} returned all-zero occupancy features")
+            outputs[2], = executor.run(occ_ref, [outputs[2]], (shapes[2],))
+            if not outputs[2].any():
+                raise RuntimeError(f"{occ_ref.name} returned all-zero occupancy scores")
+        return dict(zip(names, map(torch.from_numpy, outputs)))
+
+    return forward
+
+
+def _use_coarse_bev_grid(model, stride=4):
     import torch
 
     view, head = model.view_trans, model.head
     if tuple(view.voxel_shape) != (200, 200, 16) or (head.bev_h, head.bev_w) != (200, 200):
         raise ValueError("The coarse BEV experiment requires the released 200x200 grid")
 
-    stride = 4
+    size = 200 // stride
     center = slice(stride // 2, None, stride)
-    view.voxel_shape = (50, 50, 16)
+    view.voxel_shape = (size, size, 16)
     dx, dy, dz = view.voxel_size
     view.voxel_size = (dx * stride, dy * stride, dz)
     encode = view.feat_encoding
@@ -124,7 +147,7 @@ def _use_coarse_bev_grid(model):
     for name in ("row_embed", "col_embed"):
         weight = getattr(head.positional_encoding, name).weight.detach()[center]
         setattr(head.positional_encoding, name, torch.nn.Embedding.from_pretrained(weight.contiguous()))
-    head.bev_h = head.bev_w = 50
+    head.bev_h = head.bev_w = size
 
     transformer = head.transformer
     adapt = transformer._adapt_volume_for_occ
@@ -161,6 +184,8 @@ def main():
     parser.add_argument("--bev-coarse-grid", action="store_true",
                         help="experimental 50x50 internal BEV grid")
     parser.add_argument("--bev-full-ref", type=Path, help="compiled BEV head for the fixed eight-camera demo")
+    parser.add_argument("--bev-full-occ-ref", type=Path,
+                        help="occupancy decoder paired with the fixed-frame 100x100 BEV ref")
     parser.add_argument("--bev-adaptor-ref", type=Path, help="compiled eight-camera BEV feature pyramid")
     parser.add_argument("--bev-voxel-encoder-ref", type=Path, help="compiled BEV voxel encoder for the 200x200 grid")
     parser.add_argument("--bev-map-ref", type=Path, help="compiled BEV map decoder for the released profile")
@@ -186,6 +211,8 @@ def main():
         parser.error("--planner-projection-attention rpu requires direct or reasoning")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
     bev_components = (args.bev_map_ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref)
+    if args.bev_full_occ_ref and not args.bev_full_ref:
+        parser.error("--bev-full-occ-ref requires --bev-full-ref")
     if (args.bev_full_ref or any(bev_components)) and args.task != "bev":
         parser.error("BEV refs require --task bev")
     if (args.bev_full_ref or args.bev_adaptor_ref or args.bev_voxel_encoder_ref) and not args.ref_resident:
@@ -193,7 +220,7 @@ def main():
     if args.bev_full_ref:
         if (any(bev_components) or args.bev_coarse_grid
                 or "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling)):
-            parser.error("--bev-full-ref requires the original 200x200 grid and its own BEV modules")
+            parser.error("--bev-full-ref requires its own compiled BEV modules")
         # The exporter embeds the demo's camera projection and visibility tables.
         if args.frame != "4d0d1ccbb1035a90":
             parser.error("--bev-full-ref requires --frame 4d0d1ccbb1035a90")
@@ -211,7 +238,8 @@ def main():
             "direct", "planner-sft"):
         parser.error("Planner refs require --task direct and --planner planner-sft")
     ref = args.bev_map_ref or args.planner_layer0_ref
-    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref, args.bev_full_ref):
+    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref,
+                 args.bev_full_ref, args.bev_full_occ_ref):
         if path and not path.is_file():
             parser.error(f"ref file does not exist: {path}")
     ref = ref.resolve() if ref else None
@@ -219,6 +247,7 @@ def main():
     adaptor_ref = args.bev_adaptor_ref.resolve() if args.bev_adaptor_ref else None
     voxel_ref = args.bev_voxel_encoder_ref.resolve() if args.bev_voxel_encoder_ref else None
     full_ref = args.bev_full_ref.resolve() if args.bev_full_ref else None
+    full_occ_ref = args.bev_full_occ_ref.resolve() if args.bev_full_occ_ref else None
     resident_ref = args.planner_layer0_ref or args.planner_ref_dir or occ_ref or adaptor_ref or voxel_ref or full_ref
     use_ref = ref or resident_ref
     if args.ref_resident and not resident_ref:
@@ -301,14 +330,7 @@ def main():
                 _use_coarse_bev_grid(head.bev_modeling)
 
             if full_ref:
-                def compute_bev(vit_features, llm_features, _metadata):
-                    names = ("all_cls_scores", "all_bbox_preds", "occ_pred", "seg_preds")
-                    shapes = ((6, 1, 900, 7), (6, 1, 900, 10), (1, 200, 200, 16, 10), (1, 6, 200, 400))
-                    arrays = [v.detach().contiguous().numpy() for v in (vit_features, llm_features)]
-                    outputs = executor.run(full_ref, arrays, shapes)
-                    return dict(zip(names, map(torch.from_numpy, outputs)))
-
-                head.bev_modeling.forward = compute_bev
+                head.bev_modeling.forward = _bev_ref_head(executor, full_ref, full_occ_ref)
             if adaptor_ref:
                 def adapt_bev(features):
                     if tuple(features.shape) != (8, 2560, 16, 28):
@@ -420,10 +442,12 @@ def main():
                        if isinstance(value, np.ndarray)},
         }
         if args.task == "bev":
-            report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
             if full_ref:
                 report["bev_full_ref"] = True
+                if full_occ_ref:
+                    report["bev_grid"] = [100, 100]
             else:
+                report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
                 report["voxel_convolutions"] = args.bev_voxel_convolutions
                 report["deformable_sampling"] = args.bev_deformable_sampling
             if adaptor_ref:
@@ -432,7 +456,7 @@ def main():
                 report["voxel_encoder"] = "ref"
             if args.bev_map_ref:
                 report["map_decoder"] = "ref"
-            if args.bev_occ_decoder_ref:
+            if args.bev_occ_decoder_ref or full_occ_ref:
                 report["occ_decoder"] = "ref"
             elif occ_ref:
                 report["occ_classifier"] = "ref"

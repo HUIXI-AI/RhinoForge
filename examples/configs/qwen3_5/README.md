@@ -80,9 +80,11 @@ BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，�
 `--bev-voxel-encoder-ref /absolute/path/to/bev-uvtr.ref` 在 RPU 编码 200×200 网格的体素，两项均需加 `--ref-resident`。
 `--bev-coarse-grid` 将内部网格由 200×200 降为 50×50，保留官方输出尺寸，用于低分辨率延迟实验。该选项会改变 BEV 输出。
 
-完整 BEV 头的实验入口使用 `--bev-full-ref /absolute/path/to/bev-whole-norm-o0-linked.ref --ref-resident --frame 4d0d1ccbb1035a90`。
-该产物嵌入官方八相机演示帧的投影几何和可见性表。RPU 从两组主干特征计算检测、占用及地图分数，CPU 将分数解码成任务输出。
-固定几何产物已在 R1 完成加载，真机完整输出和延迟仍待验证。
+固定八相机 BEV 头使用 `--bev-full-ref`、`--ref-resident` 和 `--frame 4d0d1ccbb1035a90`。REF 内嵌演示帧的投影几何和可见性表。RPU 从两组主干特征计算检测、占用及地图分数，CPU 将分数解码成任务输出。
+
+100×100 内部栅格的快速实验同时指定 `--bev-full-ref /absolute/path/to/bev-fast-100-100-front-o2.ref` 和 `--bev-full-occ-ref /absolute/path/to/bev-occ-100-decoder-o0.ref`。前一个 REF 生成检测、地图分数和占用特征，后一个 REF 将占用特征解码为 200×200×16 栅格的分类分数。内部栅格变化会改变模型输出，实验沿用公开的输出尺寸。
+
+该组合在 R1 `10.10.66.124` 的两次预热后的五次实测为 656.2–657.0 毫秒，包含两个 REF 的执行及占用特征交接。测试从已准备好的主干特征开始，驱动时限为默认的 1000 毫秒。
 
 
 <a id="选择配置"></a>

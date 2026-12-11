@@ -9,7 +9,7 @@ from rpu_backend.api.qwen_drive import (
     _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
 )
 from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
-from rpu_backend.api.qwen_drive_planner import _prepare_attention_cache
+from rpu_backend.api.qwen_drive_planner import _pack_attention_cache, _prepare_attention_cache
 
 
 def test_planner_cache_preserves_live_positions_and_original_heads():
@@ -120,3 +120,16 @@ def test_planner_attention_packs_rotated_keys_and_transposes_values():
                                value.repeat_interleave(2, dim=2), atol=1, rtol=5e-4)
     assert not unpacked_k[:, 18:].any()
     assert not unpacked_v[:, 18:].any()
+
+
+@pytest.mark.parametrize("prefix_rows", [32, 41])
+def test_planner_packed_suffix_matches_full_attention_cache(prefix_rows):
+    generator = torch.Generator().manual_seed(42)
+    key = torch.randn((1, prefix_rows + 50, 4, 256), generator=generator)
+    value = torch.randn(key.shape, generator=generator) * 45000
+    expected_k, expected_v, scale = _prepare_attention_cache(key, value)
+    boundary = prefix_rows // 16 * 16
+    prefix = _pack_attention_cache(key[:, :boundary], value[:, :boundary], scale)
+    suffix = _pack_attention_cache(key[:, boundary:], value[:, boundary:], scale)
+    torch.testing.assert_close(torch.cat((prefix[0], suffix[0]), dim=1), expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(torch.cat((prefix[1], suffix[1]), dim=1), expected_v, rtol=0, atol=0)

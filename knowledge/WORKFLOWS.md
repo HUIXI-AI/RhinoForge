@@ -146,6 +146,16 @@ update the weight index and bilingual quantization, asset and API guides,
 and check the loader's `quant_scope.py` contract. Preserve the recorded identity
 of historical assets and measurements.
 
+## Qwen-Drive Planner
+
+Use the official expert checkpoint with the native RPU task runner. Treat
+scene K/V as request-owned input. Refresh the packed prefix before each
+sample, and update the waypoint suffix at its block boundary before attention
+replay. Keep stable Graph buffers across same-length requests. Release the
+prepared queue when switching scene-cache groups or returning to the backbone.
+Verify changing input contents, replay counters, the graph-cache invariant,
+and fixed-seed trajectory parity with CPU FP32. [Qwen-Drive task runner](../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
+
 ## Speech changes
 
 Start with the [Qwen3 speech guide](../docs/qwen3_audio.md) and retain these contracts:

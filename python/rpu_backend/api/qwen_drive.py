@@ -52,7 +52,7 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
     if projection_attention_device not in {"cpu", "rpu"}:
         raise ValueError("Qwen-Drive Planner projections and attention require cpu or rpu")
     if projection_attention_device == "rpu" and not hasattr(
-        torch.ops.rpu, "qwen_drive_planner_attention",
+        torch.ops.rpu, "qwen_drive_planner_attention_out",
     ):
         raise RuntimeError("The RhinoForge build lacks native Qwen-Drive Planner attention")
     if projection_attention_device == "rpu":
@@ -62,8 +62,9 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
     if projection_attention_device == "rpu":
         expert = config.expert_config
         geometry = (config.num_future_points, expert.num_attention_heads,
-                    expert.num_key_value_heads, expert.head_dim)
-        if geometry != (50, 16, 4, 256):
+                    expert.num_key_value_heads, expert.head_dim, expert.num_hidden_layers,
+                    expert.layers_per_kv, expert.hidden_size, expert.intermediate_size)
+        if geometry != (50, 16, 4, 256, 32, 4, 1024, 3584):
             raise ValueError("RPU Planner requires the released 50-waypoint expert geometry")
 
     class Planner(QwenDriveForPlanning):

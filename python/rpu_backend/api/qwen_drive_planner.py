@@ -1,9 +1,11 @@
 """RPU projections and joint attention for the released Qwen-Drive Planner."""
-from threading import Lock
+from functools import partial
+from threading import RLock
 
 import torch
 from torch.nn import functional as F
 
+from rpu_backend.graph import GraphCache, GraphSignature
 from rpu_backend.runtime.weights import get_linear_partition, transform_linear_weight
 
 
@@ -24,19 +26,26 @@ class _PlannerLinear(torch.nn.Module):
     def forward(self, inputs):
         rows = inputs.reshape(-1, inputs.shape[-1]).float()
         # Preserve the wide intermediate range of the FP32 SwiGLU projection.
-        scale = (rows.abs().amax(dim=-1, keepdim=True) / self.input_limit).clamp_min(1)
-        padded = F.pad((rows / scale).half(), (0, self.input_padding, 0, -len(rows) % 16))
+        peaks = rows.abs().amax(dim=-1, keepdim=True)
+        scale = None
+        if peaks.max() > self.input_limit:
+            scale = (peaks / self.input_limit).clamp_min_(1)
+            rows = rows / scale
+        activation = rows.half()
+        if self.input_padding:
+            activation = F.pad(activation, (0, self.input_padding))
         output = torch.ops.rpu.linear_with_accumulation(
-            padded.to("rpu"), self.packed, None, self.partition, 8, True,
-        ).cpu().float()[:len(rows), :self.output_size] * scale
+            activation.to("rpu"), self.packed, None, self.partition, 8, True,
+        ).cpu()[:, :self.output_size].float()
+        if scale is not None:
+            output.mul_(scale)
         if self.bias is not None:
-            output = output + self.bias
+            output.add_(self.bias)
         return output.reshape(*inputs.shape[:-1], self.output_size)
 
 
-def _prepare_attention_cache(key, value):
+def _pack_attention_cache(key, value, value_scale):
     tail = -key.shape[1] % 16
-    value_scale = (value.abs().amax(dim=(1, 2, 3), keepdim=True) / 32768).clamp_min(1)
     # Each logical KV head feeds four queries spread across two physical cores.
     key = F.pad(key.half().repeat_interleave(2, dim=2), (0, 0, 0, 0, 0, tail))
     value = F.pad((value / value_scale).half().repeat_interleave(2, dim=2),
@@ -44,32 +53,177 @@ def _prepare_attention_cache(key, value):
     shape = (1, -1, 16, 8, 16, 16)
     key = key.view(shape).permute(0, 1, 4, 3, 2, 5).unsqueeze(2).contiguous()
     value = value.view(shape).permute(0, 1, 4, 3, 5, 2).unsqueeze(2).contiguous()
-    return key, value, value_scale
+    return key, value
+
+
+def _prepare_attention_cache(key, value):
+    scale = (value.abs().amax(dim=(1, 2, 3), keepdim=True) / 32768).clamp_min(1)
+    return (*_pack_attention_cache(key, value, scale), scale)
+
+
+def _attention_once(query, key, value):
+    shards = query.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
+    key_rows = key.size(1)
+    key, value, scale = _prepare_attention_cache(key, value)
+    out = torch.ops.rpu.qwen_drive_planner_attention(
+        shards.to("rpu"), key.to("rpu"), value.to("rpu"), key_rows,
+    )
+    return out.cpu().float().transpose(0, 1).reshape(1, 50, 16, 256) * scale
+
+
+def _attend_without_scene(query, key, value):
+    return torch.cat([_attention_once(q, k, v)
+                      for q, k, v in zip(query.split(1), key.split(1), value.split(1))])
 
 
 class _PlannerAttention:
     def __init__(self):
-        self.buffers = ()
-        self.lock = Lock()
+        self.graph = GraphCache(max_entries=1)
+        self.key_rows = None
+
+    def load_scene(self, key, value):
+        rows = key.size(1)
+        if key.shape != (1, rows, 4, 256) or value.shape != key.shape or rows + 50 > 8192:
+            raise ValueError("RPU Planner requires one scene with at most 8142 cache rows")
+        key_rows = rows + 50
+        if key_rows != self.key_rows:
+            self.close()
+            self.query = torch.empty((8, 50, 2, 256), device="rpu", dtype=torch.float16)
+            self.output = torch.empty_like(self.query)
+            shape = (1, (key_rows + 15) // 16, 1, 16, 8, 16, 16)
+            self.key = torch.empty(shape, device="rpu", dtype=torch.float16)
+            self.value = torch.empty_like(self.key)
+            self.signature = GraphSignature(op_id="qwen_drive_planner_attention", shapes=self.query.shape,
+                                            dyn_dims=(key_rows,), dtypes=(torch.float16,))
+            self.key_rows = key_rows
+        self.scene_key, self.scene_value = key, value
+        self.prefix_blocks = rows // 16
+        prefix_rows = self.prefix_blocks * 16
+        self.scale = (value.float().abs().amax() / 32768).clamp_min(1) if rows else torch.ones(())
+        if prefix_rows:
+            packed = _pack_attention_cache(key[:, :prefix_rows], value[:, :prefix_rows], self.scale)
+            self.key[:, :self.prefix_blocks].copy_(packed[0])
+            self.value[:, :self.prefix_blocks].copy_(packed[1])
 
     def __call__(self, query, key, value):
-        if tuple(query.shape[1:]) != (50, 16, 256) or not 50 <= key.shape[1] <= 8192:
-            raise ValueError("RPU Planner attention requires 50 waypoints and at most 8192 key rows")
+        prefix_rows = self.prefix_blocks * 16
         outputs = []
+        for q, k, v in zip(query.split(1), key.split(1), value.split(1)):
+            if v.abs().amax() > self.scale * 32768:
+                outputs.append(_attention_once(q, torch.cat((self.scene_key, k), dim=1),
+                                              torch.cat((self.scene_value, v), dim=1)))
+                continue
+            shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
+            tail_key = torch.cat((self.scene_key[:, prefix_rows:], k), dim=1)
+            tail_value = torch.cat((self.scene_value[:, prefix_rows:], v), dim=1)
+            packed = _pack_attention_cache(tail_key, tail_value, self.scale)
+            self.query.copy_(shards)
+            self.key[:, self.prefix_blocks:].copy_(packed[0])
+            self.value[:, self.prefix_blocks:].copy_(packed[1])
+            with self.graph.capture(self.signature):
+                torch.ops.rpu.qwen_drive_planner_attention_out(
+                    self.query, self.key, self.value, self.key_rows, self.output,
+                )
+            outputs.append(self.output.cpu().float().transpose(0, 1).reshape(1, 50, 16, 256) * self.scale)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def close(self):
+        self.graph.clear()
+        self.key_rows = None
+        self.query = self.output = self.key = self.value = None
+        self.scene_key = self.scene_value = None
+
+    def release_queue(self):
+        if self.key_rows is not None:
+            graph = self.graph.lookup(self.signature)
+            if graph is not None:
+                graph.release_prepared_queues()
+
+
+class _PlannerExecution:
+    def __init__(self, expert):
+        self.expert = expert
+        self.sample_reference = expert.sample
+        self.predict_reference = expert.predict_endpoint
+        self.layer_references = [layer.forward for layer in expert.layers]
+        self.attention = [_PlannerAttention() for _ in range(expert.config.num_kv_sources)]
+        self.active_attention = None
+        self.modulations = None
+        self.lock = RLock()
+
+    @torch.no_grad()
+    def sample(self, scene_cache, position_anchor, history, history_velocity, history_acceleration,
+               nav_command, ego_status, noise, num_steps, min_one_minus_t):
+        from qwen_drive.planning_expert import _one_hot
+
+        if len(scene_cache) != len(self.attention) or noise.shape[1:] != (50, 3) or num_steps < 1:
+            raise ValueError("RPU Planner requires the released scene cache and 50-waypoint profile")
+        expert = self.expert
         with self.lock:
-            for q, k, v in zip(query.split(1), key.split(1), value.split(1)):
-                shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
-                k, v, scale = _prepare_attention_cache(k, v)
-                if not self.buffers or self.buffers[1].shape != k.shape:
-                    self.buffers = tuple(torch.empty_like(tensor, device="rpu") for tensor in (shards, k, v))
-                for destination, input_buffer in zip(self.buffers, (shards, k, v)):
-                    destination.copy_(input_buffer)
-                out = torch.ops.rpu.qwen_drive_planner_attention(*self.buffers, key.shape[1])
-                outputs.append(out.cpu().float().transpose(0, 1).reshape(1, 50, 16, 256) * scale)
-        return torch.cat(outputs)
+            try:
+                for attention, (key, value) in zip(self.attention, scene_cache):
+                    attention.load_scene(key, value)
+                # Like the Pi0.5 action expert, batch each layer's conditioning projection
+                # across the denoising steps before entering the sequential sampler.
+                step = 1.0 / num_steps
+                times = torch.tensor([index * step for index in range(num_steps)], dtype=torch.float32)
+                time = expert.time_mlp(expert.time_embed(times).to(expert.dtype)).unsqueeze(1)
+                nav = expert.nav_mlp(_one_hot(nav_command, expert.config.nav_command_classes, expert.dtype))
+                ego = expert.ego_mlp(ego_status.to(expert.dtype))
+                condition = (time + nav.unsqueeze(0) + ego.unsqueeze(0)).expand(-1, noise.size(0), -1)
+                self.modulations = [layer.adaln_modulation(condition) for layer in expert.layers]
+                self.step = 0
+                return self.sample_reference(scene_cache, position_anchor, history, history_velocity,
+                                             history_acceleration, nav_command, ego_status, noise,
+                                             num_steps, min_one_minus_t)
+            finally:
+                self.modulations = None
+                if self.active_attention is not None:
+                    self.active_attention.release_queue()
+                    self.active_attention = None
+                for attention in self.attention:
+                    attention.scene_key = attention.scene_value = None
+
+    def predict_endpoint(self, *args, **kwargs):
+        with self.lock:
+            result = self.predict_reference(*args, **kwargs)
+            if self.modulations is not None:
+                self.step += 1
+            return result
+
+    def forward_layer(self, index, layer, hidden_states, scene_key, scene_value, cos, sin, condition):
+        if self.modulations is None:
+            return self.layer_references[index](hidden_states, scene_key, scene_value, cos, sin, condition)
+        from qwen_drive.planning_expert import _apply_rotary
+
+        shift_attn, scale_attn, gate_attn, shift_ffn, scale_ffn, gate_ffn = (
+            item.unsqueeze(1) for item in self.modulations[index][self.step].chunk(6, dim=-1)
+        )
+        hidden = layer.input_layernorm(hidden_states) * (1 + scale_attn) + shift_attn
+        query, gate, key, value = layer._split_qkv(layer.qkv_proj(hidden))
+        query = _apply_rotary(layer.q_norm(query), cos, sin)
+        key = _apply_rotary(layer.k_norm(key), cos, sin)
+        attention = self.attention[index // self.expert.config.layers_per_kv]
+        if self.active_attention is not attention:
+            # Keep the recorded graphs and lend the command arena only to the active group.
+            if self.active_attention is not None:
+                self.active_attention.release_queue()
+            self.active_attention = attention
+        attended = attention(query, key, value).flatten(2) * torch.sigmoid(gate.flatten(2))
+        hidden_states = hidden_states + (1 + gate_attn) * layer.o_proj(attended)
+        hidden = layer.post_attention_layernorm(hidden_states) * (1 + scale_ffn) + shift_ffn
+        gate, up = layer.gate_up_proj(hidden).chunk(2, dim=-1)
+        return hidden_states + (1 + gate_ffn) * layer.down_proj(F.silu(gate) * up)
+
+    def close(self):
+        with self.lock:
+            for attention in self.attention:
+                attention.close()
 
 
 def prepare_planner(expert):
+    if getattr(expert, "_rpu_planner_execution", None) is not None:
+        raise RuntimeError("Qwen-Drive Planner is already prepared for RPU execution")
     for name, module in list(expert.named_modules()):
         if isinstance(module, torch.nn.Linear):
             path, _, child = name.rpartition(".")
@@ -77,6 +231,10 @@ def prepare_planner(expert):
             retain_host_weight = name in {"out_proj", "fourier_encoder.net.0"}
             setattr(expert.get_submodule(path), child,
                     _PlannerLinear(module, retain_host_weight=retain_host_weight))
-    attention = _PlannerAttention()
-    for layer in expert.layers:
-        layer._attend = attention
+    execution = _PlannerExecution(expert)
+    expert.sample = execution.sample
+    expert.predict_endpoint = execution.predict_endpoint
+    expert._rpu_planner_execution = execution
+    for index, layer in enumerate(expert.layers):
+        layer._attend = _attend_without_scene
+        layer.forward = partial(execution.forward_layer, index, layer)

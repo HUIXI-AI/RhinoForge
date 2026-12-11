@@ -20,6 +20,7 @@
 #include "rpu_hyvla_sdpa_tiling.h"
 #include "rpu_spm_allocator.h"
 #include <c10/util/Half.h>
+#include <torch/library.h>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -47,14 +48,13 @@ enum AttnMaskType {
   MASK_1D = 5,    // [seq_k]
 };
 
-at::Tensor rpu_qwen_drive_planner_attention(const at::Tensor& query,
-                                           const at::Tensor& key,
-                                           const at::Tensor& value,
-                                           int64_t key_rows) {
+static void launch_qwen_drive_planner_attention(const at::Tensor& query,
+                                                const at::Tensor& key,
+                                                const at::Tensor& value,
+                                                int64_t key_rows,
+                                                const at::Tensor& output) {
   constexpr int64_t cores = 8, query_rows = 50, heads = 16, head_dim = 256;
-  TORCH_CHECK(!RpuKernelGraph::has_active(),
-              "Qwen-Drive planner attention requires its own execution scope");
-  for (const auto& tensor : {query, key, value}) {
+  for (const auto& tensor : {query, key, value, output}) {
     TORCH_CHECK(tensor.device().type() == at::kPrivateUse1 &&
                     tensor.device() == query.device() && tensor.scalar_type() == at::kHalf &&
                     tensor.is_contiguous(),
@@ -64,6 +64,8 @@ at::Tensor rpu_qwen_drive_planner_attention(const at::Tensor& query,
               "Qwen-Drive planner attention requires 50 to 8192 key rows");
   TORCH_CHECK(query.sizes() == at::IntArrayRef({cores, query_rows, 2, head_dim}),
               "Qwen-Drive planner requires sharded [8,50,2,256] queries");
+  TORCH_CHECK(output.sizes() == query.sizes(),
+              "Qwen-Drive planner attention output must match the query layout");
   const auto cache_blocks = CeilDiv(key_rows, int64_t{16});
   TORCH_CHECK(key.sizes() == at::IntArrayRef({1, cache_blocks, 1, 16, cores, 16, 16}) &&
                   key.sizes() == value.sizes(),
@@ -76,27 +78,53 @@ at::Tensor rpu_qwen_drive_planner_attention(const at::Tensor& query,
   if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
   const auto elements = query.numel() / cores;
   const auto bytes = elements * sizeof(c10::Half);
+  SpmAllocator::ScopedTemporary scratch;
+  const auto q = SPM_ALLOC.alloc_temporary(bytes);
+  const auto out = SPM_ALLOC.alloc_temporary(bytes);
+  const auto tmp = SPM_ALLOC.alloc_temporary(sdpa_compute_tmp_v16_size(cfg, query_rows) * 32);
+  auto& graph = RpuKernelGraph::active();
+  graph.keep_alive(query);
+  graph.keep_alive(key);
+  graph.keep_alive(value);
+  graph.keep_alive(output);
+  rpu_launch_ddr_scatter_spm_dma(query, 0, elements, bytes, SPM_ALLOC.addr(0, q), cores);
+  rpu_launch_sdpa_spm_unified_kernel_v2(key, value, MASK_NONE, std::nullopt,
+      q, out, tmp, 0, query_rows, heads, cores, head_dim, key_rows, cores, cores);
+  rpu_launch_spm_scatter_ddr_dma(SPM_ALLOC.addr(0, out), output, 0, elements, bytes, cores);
+}
+
+at::Tensor rpu_qwen_drive_planner_attention(const at::Tensor& query,
+                                           const at::Tensor& key,
+                                           const at::Tensor& value,
+                                           int64_t key_rows) {
+  TORCH_CHECK(!RpuKernelGraph::has_active(),
+              "Qwen-Drive planner attention requires its own execution scope");
   auto output = at::empty_like(query);
-  // shortcut: fresh operands use a single-use graph until the planner owns replay buffers.
   RpuKernelGraph graph;
   graph.begin();
   try {
-    SpmAllocator::ScopedTemporary scratch;
-    const auto q = SPM_ALLOC.alloc_temporary(bytes);
-    const auto out = SPM_ALLOC.alloc_temporary(bytes);
-    const auto tmp = SPM_ALLOC.alloc_temporary(sdpa_compute_tmp_v16_size(cfg, query_rows) * 32);
-    graph.keep_alive(key);
-    graph.keep_alive(value);
-    rpu_launch_ddr_scatter_spm_dma(query, 0, elements, bytes, SPM_ALLOC.addr(0, q), cores);
-    rpu_launch_sdpa_spm_unified_kernel_v2(key, value, MASK_NONE, std::nullopt,
-        q, out, tmp, 0, query_rows, heads, cores, head_dim, key_rows, cores, cores);
-    rpu_launch_spm_scatter_ddr_dma(SPM_ALLOC.addr(0, out), output, 0, elements, bytes, cores);
+    launch_qwen_drive_planner_attention(query, key, value, key_rows, output);
     graph.end();
   } catch (...) {
     graph.abort();
     throw;
   }
   return output;
+}
+
+static void qwen_drive_planner_attention_out(const at::Tensor& query,
+                                             const at::Tensor& key,
+                                             const at::Tensor& value,
+                                             int64_t key_rows,
+                                             at::Tensor& output) {
+  TORCH_CHECK(RpuKernelGraph::has_active(),
+              "Qwen-Drive planner attention out requires an active graph");
+  launch_qwen_drive_planner_attention(query, key, value, key_rows, output);
+}
+
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+  m.def("qwen_drive_planner_attention_out(Tensor query, Tensor key, Tensor value, int key_rows, Tensor(a!) output) -> ()",
+        TORCH_FN(qwen_drive_planner_attention_out));
 }
 
 at::Tensor rpu_temporal_sdpa_composite_test(

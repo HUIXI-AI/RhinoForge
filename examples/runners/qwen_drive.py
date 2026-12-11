@@ -90,21 +90,6 @@ def _run_ref_cli(executor, ref, arrays, output_shape):
         return np.fromfile(directory / "output.bin", dtype=np.float32).reshape(output_shape)
 
 
-def _planner_ref_layer(executor, ref, input_scale, output_scale, add_residual):
-    shapes = ((1, 50, 1024), (1, 3385, 4, 256), (1, 3385, 4, 256),
-              (1, 50, 1, 64), (1, 50, 1, 64), (1, 1024))
-
-    def forward(hidden, scene_key, scene_value, cos, sin, condition):
-        inputs = (hidden, scene_key, scene_value, cos, sin, condition)
-        if tuple(tuple(t.shape) for t in inputs) != shapes:
-            raise ValueError("Planner ref requires one 3385-token scene and 50 waypoints")
-        inputs = (hidden / input_scale, *inputs[1:])
-        output = _run_ref(executor, ref, inputs, shapes[0]) * output_scale
-        return hidden + output if add_residual else output
-
-    return forward
-
-
 def _bev_ref_head(executor, ref, occ_ref):
     import torch
 
@@ -172,12 +157,8 @@ def main():
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
     parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
-    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"), default="cpu")
-    planner_refs = parser.add_mutually_exclusive_group()
-    planner_refs.add_argument("--planner-layer0-ref", type=Path,
-                              help="compiled first Planner-SFT block for the 3385-token direct demo")
-    planner_refs.add_argument("--planner-ref-dir", type=Path,
-                              help="32 compiled Planner-SFT blocks and their activation scales")
+    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"),
+                        help="Planner backend, defaults to the backbone backend for planning tasks")
     parser.add_argument("--frame", help="directory name under data/demo/perception")
     parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
@@ -201,6 +182,8 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.planner_projection_attention is None:
+        args.planner_projection_attention = "cpu" if args.task == "bev" else args.backbone
     if args.warmup < 0 or args.runs < 1 or args.threads < 1:
         parser.error("warmup must be nonnegative, runs and threads must be positive")
     if args.task == "direct" and args.planner == "planner-rl":
@@ -234,10 +217,7 @@ def main():
         parser.error("--bev-coarse-grid requires --task bev")
     if args.planner_steps is not None and (args.task == "bev" or args.planner_steps < 1):
         parser.error("--planner-steps requires a Planner task and a positive count")
-    if (args.planner_layer0_ref or args.planner_ref_dir) and (args.task, args.planner) != (
-            "direct", "planner-sft"):
-        parser.error("Planner refs require --task direct and --planner planner-sft")
-    ref = args.bev_map_ref or args.planner_layer0_ref
+    ref = args.bev_map_ref
     for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref,
                  args.bev_full_ref, args.bev_full_occ_ref):
         if path and not path.is_file():
@@ -248,7 +228,7 @@ def main():
     voxel_ref = args.bev_voxel_encoder_ref.resolve() if args.bev_voxel_encoder_ref else None
     full_ref = args.bev_full_ref.resolve() if args.bev_full_ref else None
     full_occ_ref = args.bev_full_occ_ref.resolve() if args.bev_full_occ_ref else None
-    resident_ref = args.planner_layer0_ref or args.planner_ref_dir or occ_ref or adaptor_ref or voxel_ref or full_ref
+    resident_ref = occ_ref or adaptor_ref or voxel_ref or full_ref
     use_ref = ref or resident_ref
     if args.ref_resident and not resident_ref:
         parser.error("--ref-resident requires a compiled task module other than the BEV map")
@@ -264,27 +244,6 @@ def main():
             executor = _ResidentRefExecutor()
         except ImportError as error:
             parser.error(f"--ref-resident requires a compatible py_rrt_engine: {error}")
-    layers = []
-    if args.planner_layer0_ref:
-        layers.append((ref, 1.0, 1.0, False))
-    if args.planner_ref_dir:
-        for i in range(32):
-            base = args.planner_ref_dir.resolve() / f"layer{i:02}"
-            try:
-                layer_ref = base.with_suffix(".ref")
-                if not layer_ref.is_file():
-                    raise FileNotFoundError(layer_ref)
-                metadata = json.loads(base.with_suffix(".json").read_text())
-                scales = tuple(float(metadata[key]) for key in ("input_scale", "output_scale"))
-                if any(not math.isfinite(scale) or scale < 1 for scale in scales):
-                    raise ValueError("scales must be finite and at least one")
-                add_residual = metadata.get("add_residual", False)
-                if not isinstance(add_residual, bool):
-                    raise ValueError("add_residual must be a boolean")
-            except (OSError, KeyError, TypeError, ValueError) as error:
-                parser.error(f"invalid Planner ref layer {i}: {error}")
-            layers.append((layer_ref, *scales, add_residual))
-
     import numpy as np
     import torch
     from examples.common.measurement import _close
@@ -296,6 +255,7 @@ def main():
     torch.set_num_threads(args.threads)
     max_seq_len = 8192
     backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len)
+    planner = None
     stage_timings = []
     try:
         if args.task == "bev":
@@ -386,8 +346,6 @@ def main():
             planner = load_planner(args.checkpoint, args.planner, backbone=backbone,
                                    backbone_device=args.backbone, max_seq_len=max_seq_len,
                                    projection_attention_device=args.planner_projection_attention)
-            for layer, ref_config in zip(planner.planning_expert.layers, layers):
-                layer.forward = _planner_ref_layer(executor, *ref_config)
             image_source = (
                 {"image_root": args.demo_root}
                 if (args.demo_root / "frames").is_dir()
@@ -403,8 +361,6 @@ def main():
 
             def timed_plan_from_cache(scene_cache, *plan_args, **plan_kwargs):
                 start = perf_counter()
-                if args.ref_resident and args.planner_ref_dir:
-                    scene_cache = [tuple(x.float() for x in pair) for pair in scene_cache]
                 trajectory = plan_from_cache(scene_cache, *plan_args, **plan_kwargs)
                 planner_head_times.append((perf_counter() - start) * 1000)
                 return trajectory
@@ -466,16 +422,14 @@ def main():
             stage_timings.extend(latency_timing(planner_head_times[args.warmup:],
                                                 "prepared scene cache through Planner",
                                                 metric="head_latency"))
-            if args.planner_layer0_ref:
-                report["expert_layer0"] = "ref"
-            if args.planner_ref_dir:
-                report["expert_ref_layers"] = len(layers)
         if args.ref_resident:
             report["ref_load_ms"] = executor.load_ms
         if args.output is not None:
             np.savez(args.output, **output)
         print(json.dumps(report, ensure_ascii=False))
     finally:
+        if planner is not None and args.planner_projection_attention == "rpu":
+            planner.planning_expert._rpu_planner_execution.close()
         if isinstance(executor, _ResidentRefExecutor):
             executor.close()
         if args.backbone == "rpu" and backbone is not None:

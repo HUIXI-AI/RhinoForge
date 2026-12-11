@@ -248,6 +248,12 @@ void add_bindings(py::module_& m) {
              "Abort scope on exception, drop captured nodes")
         .def("invalidate", &RpuKernelGraph::invalidate,
              "Discard BUILT graph + prepared queues")
+        .def("release_prepared_queues", [](RpuKernelGraph& graph) {
+            TORCH_CHECK(graph.state() != RpuKernelGraph::State::RECORDING &&
+                            graph.state() != RpuKernelGraph::State::REPLAYING,
+                        "Cannot release prepared queues inside a Graph scope");
+            graph.release_prepared_queues();
+        }, "Release command arenas while retaining the recorded Graph")
         .def("state", [](const RpuKernelGraph& g) -> int {
             return static_cast<int>(g.state());
         }, "0=PASSTHROUGH,1=RECORDING,2=BUILT,3=REPLAYING")

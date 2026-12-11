@@ -50,11 +50,11 @@ python -m examples.runners.qwen_drive \
 
 python -m examples.runners.qwen_drive \
   --checkpoint "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B" \
-  --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task direct --backbone rpu --output trajectory.npz
+  --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task direct --backbone rpu --threads 8 --output trajectory.npz
 ```
 
 `--backbone cpu` 运行 FP32 主机参考，`--task reasoning` 先生成推理文本再规划。
-两个任务头默认以 FP32 在 CPU 执行。RPU 主干沿用受控视觉路径。
+BEV 任务头默认以 FP32 在 CPU 执行。规划任务默认沿用主干设备，可用 `--planner-projection-attention cpu` 单独切换任务头做 FP32 对照。RPU 主干沿用受控视觉路径。
 BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占用栅格和地图分割。
 规划默认生成一条轨迹，包含 50 个 `(x, y, heading)` 车体坐标系路点。
 规划计时从准备好的输入开始，覆盖主干和任务头。BEV 分别计时，主干生成特征并释放模型后再加载感知头，以降低内存峰值。计时排除权重加载和文件写入。
@@ -62,17 +62,15 @@ BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占�
 支持相应算子的 RhinoForge 构建可通过以下开关评估任务头的 RPU 路径。
 
 - BEV 使用 `--bev-voxel-convolutions rpu --bev-deformable-sampling rpu`，在 RPU 执行体素与占用分支的 3D 卷积以及可变形注意力的双线性采样。体素汇聚、采样坐标计算、其余网络层和输出解析使用 CPU。
-- Planner 使用 `--planner-projection-attention rpu`，在 RPU 执行规划专家的线性层和联合注意力。CPU 保留 FP32 归一化、调制和轨迹积分。
+- Planner 使用 `--planner-projection-attention rpu`，在 RPU 执行规划专家的线性层和联合注意力。每次规划上传一次场景 K/V，随后仅更新路点 K/V 和查询。注意力使用 Graph 重放，各步的调制投影提前批量计算。CPU 执行 FP32 归一化、调制应用和轨迹积分。
 
 启用这些开关后，报告中的任务头为 `cpu+rpu`。
 
 编译器 `.ref` 的实验路径使用 `--ref-executor /absolute/path/to/rhino-execute`。
 在上述 BEV 命令追加 `--bev-map-ref /absolute/path/to/bev-map-reductions.ref`，由 R1 执行地图解码，报告增加 `map_decoder: ref`。
-在上述 direct 命令追加 `--planner-ref-dir /absolute/path/to/planner-sft-3385`，由 R1 执行全部 32 个 Planner-SFT Transformer 层。目录包含 `layer00.ref` 至 `layer31.ref` 及每层同名的缩放参数 JSON。
-也可用 `--planner-layer0-ref /absolute/path/to/planner-layer0-blocks.ref` 单独测试首层。
-Planner 产物按官方 3385-token 演示场景的单条 50 点轨迹校准。外围投影沿用 CPU 或原生 RPU 路径，轨迹积分和后六层的 FP32 残差累加使用 CPU。
-在已安装同版本 `py_rrt_engine` 的环境中，Planner、BEV 特征金字塔、体素编码和占用分支可加 `--ref-resident`，在同一进程保留各层 `.ref` 和输入输出缓冲区。报告区分 `ref_load_ms`、从主干到路点的总耗时，以及从场景缓存到路点的 `head_latency`。
-Planner 继续使用模型配置的步数，可用 `--planner-steps 1` 单独测一次流匹配更新的延迟。地图分支通过 `rhino-execute` 加载。
+在已安装同版本 `py_rrt_engine` 的环境中，BEV 特征金字塔、体素编码和占用分支可加 `--ref-resident`，在同一进程保留 `.ref` 和输入输出缓冲区。报告单独记录 `ref_load_ms`。
+Planner 使用模型配置的推理步数，可用 `--planner-steps 1` 单独测一次流匹配更新。`head_latency` 从场景缓存就绪计时到路点生成。
+R1 `10.10.66.69` 用 8 个 CPU 线程和官方 Direct 演示的 3385-token 场景缓存实测 10 步，预热 2 次后的 5 次 Planner 耗时为 3.793–3.834 秒。结果与同输入的 CPU FP32 轨迹平均相差约 1.50 毫米，计时包含场景缓存打包与上传。
 
 BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，在 RPU 连续执行占用体素细化和分类。该产物固定接收 `[1, 16, 16, 200, 200]` 的融合体素。
 若只替换占用分类，可用 `--bev-occ-ref /absolute/path/to/bev-occ-640000.ref`。

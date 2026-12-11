@@ -30,9 +30,17 @@ class _PlannerLinear(torch.nn.Module):
     def forward(self, inputs):
         rows = inputs.reshape(-1, inputs.shape[-1]).float()
         # Preserve the wide intermediate range of the FP32 SwiGLU projection.
-        peaks = rows.abs().amax(dim=-1, keepdim=True)
+        peaks = None
+        if rows.device.type == "cpu":
+            low, high = torch.aminmax(rows)
+            peak = torch.maximum(-low, high)
+        else:
+            peaks = rows.abs().amax(dim=-1, keepdim=True)
+            peak = peaks.max()
         scale = None
-        if peaks.max() > self.input_limit:
+        if peak > self.input_limit:
+            if peaks is None:
+                peaks = rows.abs().amax(dim=-1, keepdim=True)
             scale = (peaks / self.input_limit).clamp_min_(1)
             rows = rows / scale
         if self.project_host is not None and rows.device.type == "cpu" and rows.size(0) == 50:
@@ -49,6 +57,16 @@ class _PlannerLinear(torch.nn.Module):
         if self.bias is not None:
             output.add_(self.bias)
         return output.reshape(*inputs.shape[:-1], self.output_size)
+
+
+def _apply_rotary_inplace(normalized, cos, sin):
+    from qwen_drive.planning_expert import _rotate_half
+
+    # Normalization returns fresh storage. Leave the unrotated channels in place.
+    rotated = normalized[..., :cos.shape[-1]]
+    other = _rotate_half(rotated).mul_(sin.to(normalized.dtype))
+    rotated.mul_(cos.to(normalized.dtype)).add_(other)
+    return normalized
 
 
 def _pack_attention_cache(key, value, value_scale):
@@ -331,26 +349,24 @@ class _PlannerExecution:
     def forward_layer(self, index, layer, hidden_states, scene_key, scene_value, cos, sin, condition):
         if self.modulations is None:
             return self.layer_references[index](hidden_states, scene_key, scene_value, cos, sin, condition)
-        from qwen_drive.planning_expert import _apply_rotary
-
         shift_attn, scale_attn, gate_attn, shift_ffn, scale_ffn, gate_ffn = (
             item.unsqueeze(1) for item in self.modulations[index][self.step].chunk(6, dim=-1)
         )
-        hidden = layer.input_layernorm(hidden_states) * (1 + scale_attn) + shift_attn
+        hidden = layer.input_layernorm(hidden_states).mul_(1 + scale_attn).add_(shift_attn)
         query, gate, key, value = layer._split_qkv(layer.qkv_proj(hidden))
-        query = _apply_rotary(layer.q_norm(query), cos, sin)
-        key = _apply_rotary(layer.k_norm(key), cos, sin)
+        query = _apply_rotary_inplace(layer.q_norm(query), cos, sin)
+        key = _apply_rotary_inplace(layer.k_norm(key), cos, sin)
         attention = self.attention[index // self.expert.config.layers_per_kv]
         if self.active_attention is not attention:
             # Keep the recorded graphs and lend the command arena only to the active group.
             if self.active_attention is not None:
                 self.active_attention.release_queue()
             self.active_attention = attention
-        attended = attention(query, key, value).flatten(2) * torch.sigmoid(gate.flatten(2))
-        hidden_states = hidden_states + (1 + gate_attn) * layer.o_proj(attended)
-        hidden = layer.post_attention_layernorm(hidden_states) * (1 + scale_ffn) + shift_ffn
+        attended = attention(query, key, value).flatten(2).mul_(torch.sigmoid(gate.flatten(2)))
+        hidden_states = hidden_states + layer.o_proj(attended).mul_(1 + gate_attn)
+        hidden = layer.post_attention_layernorm(hidden_states).mul_(1 + scale_ffn).add_(shift_ffn)
         gate, up = layer.gate_up_proj(hidden).chunk(2, dim=-1)
-        return hidden_states + (1 + gate_ffn) * layer.down_proj(F.silu(gate) * up)
+        return hidden_states + layer.down_proj(F.silu(gate).mul_(up)).mul_(1 + gate_ffn)
 
     def close(self):
         with self.lock:

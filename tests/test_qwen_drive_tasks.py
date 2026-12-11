@@ -10,7 +10,8 @@ from rpu_backend.api.qwen_drive import (
 )
 from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
 from rpu_backend.api.qwen_drive_planner import (
-    _pack_attention_cache, _prepare_attention_cache, _unpack_cache_block, _write_cache_blocks,
+    _PlannerLinear, _pack_attention_cache, _prepare_attention_cache, _unpack_cache_block,
+    _write_cache_blocks,
 )
 from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
 from rpu_backend.runtime.weights import transform_linear_weight
@@ -35,6 +36,19 @@ def test_planner_projection_preserves_column_order_on_buffer_reuse(k, n):
         second = project(-rows, weights, activation, output)
         torch.testing.assert_close(first, expected, rtol=0, atol=0)
         torch.testing.assert_close(second, -expected, rtol=0, atol=0)
+
+
+def test_planner_projection_rescales_only_rows_over_limit():
+    projection = _PlannerLinear.__new__(_PlannerLinear)
+    torch.nn.Module.__init__(projection)
+    projection.input_limit = 10
+    projection.output_size = 2
+    projection.project_host = lambda rows, _: rows.half().float()
+    projection.packed = projection.bias = None
+    rows = torch.tensor([[-80.0, 3.11], [5.01, 2.0]]).repeat(25, 1)
+    reference_scale = (rows.abs().amax(dim=-1, keepdim=True) / 10).clamp_min(1)
+    expected = (rows / reference_scale).half().float() * reference_scale
+    torch.testing.assert_close(projection(rows), expected, rtol=0, atol=0)
 
 
 def test_planner_shared_cache_reads_only_live_tail_rows():

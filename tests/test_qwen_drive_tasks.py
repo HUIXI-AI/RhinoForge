@@ -11,6 +11,28 @@ from rpu_backend.api.qwen_drive import (
 from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
 from rpu_backend.api.qwen_drive_planner import _pack_attention_cache, _prepare_attention_cache
 from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
+from rpu_backend.runtime.weights import transform_linear_weight
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_linear_host"),
+                    reason="requires the native Planner projection operator")
+@pytest.mark.parametrize(("k", "n"), [(1024, 10240), (3584, 1024)])
+def test_planner_projection_preserves_column_order_on_buffer_reuse(k, n):
+    generator = torch.Generator().manual_seed(42)
+    weights = torch.randn(n, k, dtype=torch.float16, generator=generator) / k**0.5
+    weights = transform_linear_weight(weights, 1).to("rpu")
+    rows = torch.randn(k, 50, generator=generator).t()
+    activation = torch.empty((50, k), device="rpu", dtype=torch.float16)
+    output = torch.empty((50, n), device="rpu", dtype=torch.float16)
+    project = torch.ops.rpu.qwen_drive_planner_linear_host
+    with torch.inference_mode():
+        expected = torch.ops.rpu.linear_with_accumulation(
+            rows.half().to("rpu"), weights, None, 1, 8, True,
+        ).cpu().float()
+        first = project(rows, weights, activation, output)
+        second = project(-rows, weights, activation, output)
+        torch.testing.assert_close(first, expected, rtol=0, atol=0)
+        torch.testing.assert_close(second, -expected, rtol=0, atol=0)
 
 
 def test_parallel_planner_images_keep_camera_and_timestamp_order():

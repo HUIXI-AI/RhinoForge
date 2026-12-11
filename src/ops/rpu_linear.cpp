@@ -9,6 +9,7 @@
 #include "execution_coordinator.h"
 #include <ATen/MemoryOverlap.h>
 #include <c10/util/Half.h>
+#include <torch/library.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -3325,7 +3326,7 @@ static void check_linear_w4a16_operands(
   }
 }
 
-void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &weight,
+static void launch_linear_ddr(const at::Tensor &input, const at::Tensor &weight,
                                   at::Tensor &output, const at::Tensor &bias,
                                   bool has_bias, int partition,
                                   const uint64_t *live_dst_base,
@@ -3333,7 +3334,8 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
                                   const uint64_t *live_bias_base,
                                   int num_cores,
                                   const at::Tensor& weight_scale,
-                                  c10::optional<bool> linear_acc32) {
+                                  c10::optional<bool> linear_acc32,
+                                  bool core_major_output) {
   TORCH_CHECK(input.dim() == 2 && weight.dim() == 2 && output.dim() == 2,
               "rpu_linear DDR launcher requires rank-2 input/weight/output");
   const bool w4a16 = weight.scalar_type() == at::kByte;
@@ -3376,6 +3378,8 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
 
   const bool use_acc32 = linear_acc32.value_or(!w8a16 && !w4a16);
   const bool in_graph = graph_dma::active();
+  TORCH_CHECK(!core_major_output || (partition == 1 && !in_graph && !live_dst_base),
+              "rpu_linear: core-major output requires eager column partition");
   TORCH_CHECK(partition != 0 || !in_graph,
               "rpu_linear: row partition is eager-only — its per-core input "
               "slice is strided (DMA moves contiguous blocks only) and its "
@@ -3475,12 +3479,12 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
   // does not fit. For a SINGLE row the per-core
   // blocks are exactly that row's contiguous column slices, so the core-major
   // scatter lands them precisely where the gathered copy would have — hence
-  // m_chunk is pinned to 1 on this path. Keep the existing captured-Graph and
-  // multi-row selection unless the landing zone cannot fit; their general
-  // core-major blocks need the gather to restore row-major output.
+  // m_chunk is pinned to 1 on this path. Multi-row callers that require
+  // row-major output still gather the general case. The host Planner opts
+  // into consuming the core-major blocks directly.
   bool col_scatter = false;
-  if (partition != 0 &&
-      ((!in_graph && m == 1) || free_bytes <= slack + row_bytes)) {
+  if (core_major_output || (partition != 0 &&
+      ((!in_graph && m == 1) || free_bytes <= slack + row_bytes))) {
     col_scatter = true;
     row_bytes = (local_k + local_n) * a_dwidth;
   }
@@ -3488,7 +3492,7 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
               "rpu_linear: free SPM (", free_bytes, " B) cannot hold one row of "
               "M=", m, " K=", k, " N=", n, " (needs ", slack + row_bytes, " B",
               col_scatter ? ", already without the all-gather landing zone)" : ")");
-  size_t m_chunk = col_scatter ? 1 : (free_bytes - slack) / row_bytes;
+  size_t m_chunk = col_scatter && !core_major_output ? 1 : (free_bytes - slack) / row_bytes;
   if (m_chunk > m) m_chunk = m;
   if (m_chunk > 65535) m_chunk = 65535;  // reg8 (local_m) / all_gather reg1 are uint16
 
@@ -3627,6 +3631,12 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
     }
 
     if (partition != 0) {
+      if (core_major_output) {
+        rpu_launch_spm_scatter_ddr_dma(y_addr, output, row0 * local_n,
+                                     cur_m * local_n, m * local_n * a_dwidth,
+                                     num_cores);
+        continue;
+      }
       // Write-back destination. With live_dst_base the DDR address is bound per
       // replay (mutable DMA) instead of baked at BUILD; the wrapper then does no
       // flush of its own, so mirror the fixed variant's rpu_ddr_flush here to
@@ -3686,6 +3696,61 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
     }
     rpu_ddr_flush_force(out);  // host wrote it; publish before the next chunk
   }
+}
+
+void rpu_launch_linear_ddr_kernel(const at::Tensor& input, const at::Tensor& weight,
+                                  at::Tensor& output, const at::Tensor& bias,
+                                  bool has_bias, int partition, const uint64_t* live_dst_base,
+                                  int64_t dst_offset_bytes, const uint64_t* live_bias_base,
+                                  int num_cores, const at::Tensor& weight_scale,
+                                  c10::optional<bool> linear_acc32) {
+  launch_linear_ddr(input, weight, output, bias, has_bias, partition, live_dst_base,
+                    dst_offset_bytes, live_bias_base, num_cores, weight_scale,
+                    linear_acc32, /*core_major_output=*/false);
+}
+
+static at::Tensor qwen_drive_planner_linear_host(const at::Tensor& rows,
+                                                 const at::Tensor& weight,
+                                                 at::Tensor& input,
+                                                 at::Tensor& output) {
+  RECORD_FUNCTION("rpu::qwen_drive_planner_linear_host", {});
+  TORCH_CHECK(!RpuKernelGraph::has_active(),
+              "Qwen-Drive Planner host projections require eager execution");
+  TORCH_CHECK(rows.device().is_cpu() && rows.layout() == at::kStrided &&
+                  rows.scalar_type() == at::kFloat && rows.dim() == 2 &&
+                  rows.size(0) == 50,
+              "Qwen-Drive Planner host projections require FP32 CPU [50,K] input");
+  for (const auto& tensor : {weight, input, output}) {
+    TORCH_CHECK(tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.device() == weight.device() && tensor.scalar_type() == at::kHalf &&
+                    tensor.dim() == 2 && tensor.is_contiguous() && tensor.storage_offset() == 0,
+                "Qwen-Drive Planner host projections require contiguous FP16 RPU buffers");
+  }
+  const auto n = weight.size(0);
+  TORCH_CHECK(weight.size(1) == rows.size(1) && input.sizes() == rows.sizes() &&
+                  output.sizes() == at::IntArrayRef({50, n}),
+              "Qwen-Drive Planner host projection buffer shape mismatch");
+  validate_parallel_linear_geometry(50, n, weight.size(1), 1, NUM_CORES);
+  TORCH_CHECK(!input.is_alias_of(output) && !input.is_alias_of(weight) &&
+                  !output.is_alias_of(weight),
+              "Qwen-Drive Planner projection buffers must have separate storage");
+  // Convert directly into mapped DDR without a CPU FP16 staging tensor.
+  rpu_to_cpu_zerocopy_no_graph_sync(input, false).copy_(rows);
+  rpu_ddr_flush_force_sized(input.data_ptr(), input.nbytes());
+  launch_linear_ddr(input, weight, output, {}, false, 1, nullptr, 0, nullptr,
+                    NUM_CORES, {}, true, /*core_major_output=*/true);
+
+  // Each core writes its own columns straight to DDR. Restore row-major
+  // order while widening to FP32 into independent, caller-owned CPU storage.
+  auto columns = rpu_to_cpu_zerocopy(output).view({NUM_CORES, 50, n / NUM_CORES});
+  auto result = at::empty({50, n}, rows.options());
+  result.view({50, NUM_CORES, n / NUM_CORES}).copy_(columns.transpose(0, 1));
+  return result;
+}
+
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+  m.def("qwen_drive_planner_linear_host(Tensor rows, Tensor weight, Tensor(a!) input, Tensor(b!) output) -> Tensor",
+        TORCH_FN(qwen_drive_planner_linear_host));
 }
 
 

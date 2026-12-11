@@ -10,7 +10,7 @@ from rpu_backend.runtime.weights import get_linear_partition, transform_linear_w
 
 
 class _PlannerLinear(torch.nn.Module):
-    def __init__(self, linear, *, retain_host_weight=False):
+    def __init__(self, linear, *, retain_host_weight=False, project_host=None):
         super().__init__()
         self.input_padding = -linear.in_features % 16
         self.output_size = linear.out_features
@@ -18,6 +18,9 @@ class _PlannerLinear(torch.nn.Module):
                        (0, self.input_padding, 0, -self.output_size % 128))
         self.partition = get_linear_partition(weight.shape[1], weight.shape[0])
         self.input_limit = 32768 / max(1.0, weight.float().abs().sum(dim=1).max().item())
+        self.project_host = project_host if (
+            self.partition == 1 and self.input_padding == 0 and self.output_size >= 1024
+        ) else None
         self.register_buffer("packed", transform_linear_weight(weight, self.partition).to("rpu"))
         self.register_buffer("bias", None if linear.bias is None else linear.bias.detach().clone())
         if retain_host_weight:
@@ -31,12 +34,15 @@ class _PlannerLinear(torch.nn.Module):
         if peaks.max() > self.input_limit:
             scale = (peaks / self.input_limit).clamp_min_(1)
             rows = rows / scale
-        activation = rows.half()
-        if self.input_padding:
-            activation = F.pad(activation, (0, self.input_padding))
-        output = torch.ops.rpu.linear_with_accumulation(
-            activation.to("rpu"), self.packed, None, self.partition, 8, True,
-        ).cpu()[:, :self.output_size].float()
+        if self.project_host is not None and rows.device.type == "cpu" and rows.size(0) == 50:
+            output = self.project_host(rows, self.packed)[:, :self.output_size]
+        else:
+            activation = rows.half()
+            if self.input_padding:
+                activation = F.pad(activation, (0, self.input_padding))
+            output = torch.ops.rpu.linear_with_accumulation(
+                activation.to("rpu"), self.packed, None, self.partition, 8, True,
+            ).cpu()[:, :self.output_size].float()
         if scale is not None:
             output.mul_(scale)
         if self.bias is not None:
@@ -150,6 +156,17 @@ class _PlannerExecution:
         self.active_attention = None
         self.modulations = None
         self.lock = RLock()
+        self.projection_buffers = {}
+
+    def project_host(self, rows, weight):
+        with self.lock:
+            buffers = self.projection_buffers.get(weight.shape)
+            if buffers is None:
+                options = {"device": weight.device, "dtype": weight.dtype}
+                buffers = (torch.empty(rows.shape, **options),
+                           torch.empty((rows.size(0), weight.size(0)), **options))
+                self.projection_buffers[weight.shape] = buffers
+            return torch.ops.rpu.qwen_drive_planner_linear_host(rows, weight, *buffers)
 
     @torch.no_grad()
     def sample(self, scene_cache, position_anchor, history, history_velocity, history_acceleration,
@@ -240,19 +257,23 @@ class _PlannerExecution:
         with self.lock:
             for attention in self.attention:
                 attention.close()
+            self.projection_buffers.clear()
 
 
 def prepare_planner(expert):
     if getattr(expert, "_rpu_planner_execution", None) is not None:
         raise RuntimeError("Qwen-Drive Planner is already prepared for RPU execution")
+    execution = _PlannerExecution(expert)
+    project_host = (execution.project_host
+                    if hasattr(torch.ops.rpu, "qwen_drive_planner_linear_host") else None)
     for name, module in list(expert.named_modules()):
         if isinstance(module, torch.nn.Linear):
             path, _, child = name.rpartition(".")
             # The released source reads these two weights for host dtype and device.
             retain_host_weight = name in {"out_proj", "fourier_encoder.net.0"}
             setattr(expert.get_submodule(path), child,
-                    _PlannerLinear(module, retain_host_weight=retain_host_weight))
-    execution = _PlannerExecution(expert)
+                    _PlannerLinear(module, retain_host_weight=retain_host_weight,
+                                   project_host=project_host))
     expert.sample = execution.sample
     expert.predict_endpoint = execution.predict_endpoint
     expert._rpu_planner_execution = execution

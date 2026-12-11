@@ -6,10 +6,41 @@ import torch
 from rpu_backend.api.cache import RPUCache
 from rpu_backend.api import qwen_drive_bev
 from rpu_backend.api.qwen_drive import (
-    _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
+    _encode_planner_images, _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
 )
 from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
 from rpu_backend.api.qwen_drive_planner import _pack_attention_cache, _prepare_attention_cache
+from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
+
+
+def test_parallel_planner_images_keep_camera_and_timestamp_order():
+    frames = [10, 20, 30, 40]
+    scene = SimpleNamespace(num_camera_frames=2, frames_in_order=lambda: frames)
+    processor = SimpleNamespace(
+        config=SimpleNamespace(history_image_pixels=1, current_image_pixels=2), merge_size=2,
+        _patchify=lambda frame, budget: (torch.tensor([[frame, budget]]), (2, 2 * budget)),
+    )
+    pixels, grids, tokens = _encode_planner_images(processor, scene)
+    assert pixels.tolist() == [[10, 1], [20, 2], [30, 1], [40, 2]]
+    assert grids.tolist() == [[1, 2, 2], [1, 2, 4], [1, 2, 2], [1, 2, 4]]
+    assert tokens == [1, 2, 1, 2]
+
+
+def test_planner_refill_preserves_kv_storage_and_resets_gdn():
+    cache = Qwen3_5Cache(2, 1, 32, 1, 16, ["full_attention", "linear_attention"],
+                        1, 16, 16, 8, 1, device="cpu")
+    cache.update_position(8)
+    keys, values = cache.get_cache(0)
+    keys.fill_(2)
+    values.fill_(3)
+    cache.recurrent_states[1].fill_(4)
+    cache.conv_states[1].fill_(5)
+
+    cache._reset_for_full_prefill()
+
+    assert cache.position == cache.seen_tokens == 0
+    assert (keys == 2).all() and (values == 3).all()
+    assert not cache.recurrent_states[1].any() and not cache.conv_states[1].any()
 
 
 def test_planner_cache_preserves_live_positions_and_original_heads(monkeypatch):

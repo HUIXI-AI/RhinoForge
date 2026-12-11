@@ -1,4 +1,6 @@
 """Qwen-Drive task heads using the separately released Qwen inference source."""
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -39,6 +41,18 @@ def _planner_cache(cache, layers, num_kv_heads):
     rep = cache.num_kv_heads // num_kv_heads
     return [tuple(x[:, ::rep].transpose(1, 2).contiguous()
                   for x in cache._read_kv_layer(index)) for index in layers]
+
+
+def _encode_planner_images(processor, scene):
+    frames = scene.frames_in_order()
+    per_view = scene.num_camera_frames
+    config = processor.config
+    budgets = [config.current_image_pixels if index % per_view == per_view - 1
+               else config.history_image_pixels for index in range(len(frames))]
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        patches, sizes = zip(*workers.map(processor._patchify, frames, budgets))
+    return (torch.cat(patches), torch.tensor([(1, height, width) for height, width in sizes]),
+            [height * width // processor.merge_size**2 for height, width in sizes])
 
 
 def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", max_seq_len=8192,
@@ -82,6 +96,14 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         def device(self):
             return self.planning_expert.out_proj.weight.device
 
+        @QwenDriveForPlanning.processor.getter
+        def processor(self):
+            if backbone_device == "rpu" and getattr(self, "_processor", None) is None:
+                processor = super().processor
+                processor.encode_images = partial(_encode_planner_images, processor)
+                return processor
+            return super().processor
+
         def _rpu_prefill(self, inputs, *, cache_only=False):
             capacity = max_seq_len
             if cache_only:
@@ -90,6 +112,8 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
                 capacity = min(max_seq_len, ((rows + 511) // 512) * 512)
             if self._rpu_cache is None or self._rpu_cache.max_seq_len < capacity:
                 self._rpu_cache = Qwen3_5Cache.from_model(self.vlm, capacity)
+            elif cache_only:
+                self._rpu_cache._reset_for_full_prefill()
             else:
                 self._rpu_cache.reset()
             output = self.vlm(**_vision_inputs(inputs, self.vlm.config, "rpu"),

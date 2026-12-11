@@ -282,6 +282,7 @@ def main():
     max_seq_len = 8192
     backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len)
     planner = None
+    prepare_inputs = None
     stage_timings = []
     try:
         if args.task == "bev":
@@ -380,11 +381,14 @@ def main():
             scene = next(read_scene_file(args.demo_root / "planning_scenes.jsonl", **image_source))
             mode = (InferenceMode.REASONING_PLANNING if args.task == "reasoning"
                     else InferenceMode.DIRECT_PLANNING)
-            driving_scene = scene.scene
-            if args.planner_image_pixels is not None:
-                driving_scene = _limit_planner_image_pixels(
-                    driving_scene, planner.processor, args.planner_image_pixels)
-            inputs = planner.processor(driving_scene, with_reasoning=args.task == "reasoning")
+            processor = planner.processor
+
+            def prepare_inputs():
+                driving_scene = scene.scene
+                if args.planner_image_pixels is not None:
+                    driving_scene = _limit_planner_image_pixels(
+                        driving_scene, processor, args.planner_image_pixels)
+                return processor(driving_scene, with_reasoning=args.task == "reasoning")
 
             planner_head_times = []
             plan_from_cache = planner._plan_from_cache
@@ -404,16 +408,24 @@ def main():
             sample = scene.token
 
         times = []
+        complete_times = []
+        preprocessing_times = []
         for index in range(args.warmup + args.runs):
+            begin = perf_counter()
+            if prepare_inputs is not None:
+                inputs = prepare_inputs()
             start = perf_counter()
             with torch.inference_mode():
                 output = infer()
-            elapsed_ms = (perf_counter() - start) * 1000
+            end = perf_counter()
             if any(not np.isfinite(value).all() for value in output.values()
                    if isinstance(value, np.ndarray)):
                 raise ValueError(f"{args.task} output contains NaN or Inf")
             if index >= args.warmup:
-                times.append(elapsed_ms)
+                times.append((end - start) * 1000)
+                if prepare_inputs is not None:
+                    preprocessing_times.append((start - begin) * 1000)
+                    complete_times.append((end - begin) * 1000)
         stage_timings += (latency_timing(times, "normalized camera features through BEV head",
                                          metric="head_latency")
                           if args.task == "bev"
@@ -455,6 +467,10 @@ def main():
             stage_timings.extend(latency_timing(planner_head_times[args.warmup:],
                                                 "prepared scene cache through Planner",
                                                 metric="head_latency"))
+            stage_timings.extend(latency_timing(preprocessing_times, "raw scene through preprocessing",
+                                                metric="preprocessing_latency"))
+            stage_timings.extend(latency_timing(complete_times, "raw scene through trajectory output",
+                                                metric="end_to_end_latency"))
         if args.ref_resident:
             report["ref_load_ms"] = executor.load_ms
         if args.output is not None:

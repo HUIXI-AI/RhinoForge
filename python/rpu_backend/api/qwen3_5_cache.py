@@ -168,6 +168,14 @@ class Qwen3_5Cache(RPUCache):
             "Call reset_to_position(0) and re-feed the full prefix instead."
         )
 
+    def _reset_for_full_prefill(self):
+        """Restart at zero when the next prefill overwrites every readable KV row."""
+        self.position = self._seen_tokens = 0
+        states = self.recurrent_states + self.conv_states
+        if not _zero_whole_rpu_tensors(states):
+            for state in states:
+                state.zero_()
+
     @classmethod
     def from_config(cls, text_config, max_seq_len, device="rpu",
                     dtype=torch.float16, *, num_cores=8):

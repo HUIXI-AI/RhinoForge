@@ -3378,8 +3378,8 @@ static void launch_linear_ddr(const at::Tensor &input, const at::Tensor &weight,
 
   const bool use_acc32 = linear_acc32.value_or(!w8a16 && !w4a16);
   const bool in_graph = graph_dma::active();
-  TORCH_CHECK(!core_major_output || (partition == 1 && !in_graph && !live_dst_base),
-              "rpu_linear: core-major output requires eager column partition");
+  TORCH_CHECK(!core_major_output || (partition == 1 && !live_dst_base),
+              "rpu_linear: core-major output requires fixed column partition");
   TORCH_CHECK(partition != 0 || !in_graph,
               "rpu_linear: row partition is eager-only — its per-core input "
               "slice is strided (DMA moves contiguous blocks only) and its "
@@ -3417,7 +3417,8 @@ static void launch_linear_ddr(const at::Tensor &input, const at::Tensor &weight,
   // Passing live_dst_base is therefore also the caller's assertion that `input`
   // is replay-stable. If you add a graph-mode caller whose input drifts, add the
   // live_src_base twin then — with a caller to route it to.
-  TORCH_CHECK(!in_graph || live_dst_base != nullptr,
+  // The private Planner path owns fixed DDR buffers for its one-shot graph.
+  TORCH_CHECK(!in_graph || live_dst_base != nullptr || core_major_output,
               "rpu_linear: recorded inside a graph capture by a caller that did "
               "not hand over a live write-back base (live_dst_base). Both DDR "
               "operands are baked at BUILD on this path, so REPLAY would "
@@ -3737,8 +3738,19 @@ static at::Tensor qwen_drive_planner_linear_host(const at::Tensor& rows,
   // Convert directly into mapped DDR without a CPU FP16 staging tensor.
   rpu_to_cpu_zerocopy_no_graph_sync(input, false).copy_(rows);
   rpu_ddr_flush_force_sized(input.data_ptr(), input.nbytes());
-  launch_linear_ddr(input, weight, output, {}, false, 1, nullptr, 0, nullptr,
-                    NUM_CORES, {}, true, /*core_major_output=*/true);
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    graph.keep_alive(input);
+    graph.keep_alive(weight);
+    graph.keep_alive(output);
+    launch_linear_ddr(input, weight, output, {}, false, 1, nullptr, 0, nullptr,
+                      NUM_CORES, {}, true, /*core_major_output=*/true);
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
 
   // Each core writes its own columns straight to DDR. Restore row-major
   // order while widening to FP32 into independent, caller-owned CPU storage.

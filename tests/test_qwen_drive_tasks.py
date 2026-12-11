@@ -9,7 +9,9 @@ from rpu_backend.api.qwen_drive import (
     _encode_planner_images, _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
 )
 from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
-from rpu_backend.api.qwen_drive_planner import _pack_attention_cache, _prepare_attention_cache
+from rpu_backend.api.qwen_drive_planner import (
+    _pack_attention_cache, _prepare_attention_cache, _unpack_cache_block, _write_cache_blocks,
+)
 from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
 from rpu_backend.runtime.weights import transform_linear_weight
 
@@ -33,6 +35,29 @@ def test_planner_projection_preserves_column_order_on_buffer_reuse(k, n):
         second = project(-rows, weights, activation, output)
         torch.testing.assert_close(first, expected, rtol=0, atol=0)
         torch.testing.assert_close(second, -expected, rtol=0, atol=0)
+
+
+def test_planner_shared_cache_reads_only_live_tail_rows():
+    key = torch.arange(16 * 4 * 256, dtype=torch.float16).reshape(1, 16, 4, 256)
+    value = -key
+    packed = _pack_attention_cache(key, value, torch.ones(()))
+    tail_key, tail_value = _unpack_cache_block(*packed, 9)
+    torch.testing.assert_close(tail_key, key[:, :9], rtol=0, atol=0)
+    torch.testing.assert_close(tail_value, value[:, :9], rtol=0, atol=0)
+
+
+def test_planner_mapped_suffix_matches_packing_and_zeroes_padding():
+    generator = torch.Generator().manual_seed(42)
+    key = torch.randn(1, 59, 4, 256, generator=generator)
+    value = torch.randn(key.shape, generator=generator)
+    scale = torch.tensor(2.0)
+    ref_k, ref_v = _pack_attention_cache(key, value, scale)
+    packed_k = torch.full_like(ref_k, float("nan"))
+    packed_v = torch.full_like(ref_v, float("nan"))
+    _write_cache_blocks(packed_k.view(4, 16, 4, 2, 16, 16).permute(0, 4, 2, 3, 1, 5), key)
+    _write_cache_blocks(packed_v.view(4, 16, 4, 2, 16, 16).permute(0, 5, 2, 3, 1, 4), value / scale)
+    torch.testing.assert_close(packed_k, ref_k, rtol=0, atol=0)
+    torch.testing.assert_close(packed_v, ref_v, rtol=0, atol=0)
 
 
 def test_parallel_planner_images_keep_camera_and_timestamp_order():

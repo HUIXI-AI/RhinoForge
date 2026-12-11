@@ -1,4 +1,5 @@
 """RPU projections and joint attention for the released Qwen-Drive Planner."""
+from dataclasses import dataclass
 from functools import partial
 from threading import RLock
 
@@ -62,6 +63,34 @@ def _pack_attention_cache(key, value, value_scale):
     return key, value
 
 
+def _unpack_cache_block(key, value, rows):
+    def unpack(tensor, axes):
+        return (tensor.cpu().permute(axes).reshape(1, 8, 16, 256)
+                [:, ::2, :rows].transpose(1, 2).contiguous())
+
+    return (unpack(key, (0, 4, 2, 1, 5, 3, 6)),
+            unpack(value, (0, 4, 2, 1, 6, 3, 5)))
+
+
+def _write_cache_blocks(destination, rows):
+    full, tail = divmod(rows.size(1), 16)
+    if full:
+        destination[:full].copy_(rows[:, :full * 16].reshape(full, 16, 4, 1, 16, 16))
+    if tail:
+        destination[full, :tail].copy_(rows[:, full * 16:].reshape(tail, 4, 1, 16, 16))
+        destination[full, tail:].zero_()
+
+
+@dataclass(frozen=True)
+class _PlannerDevicePrefix:
+    cache: object
+    layer: int
+
+    def logical(self):
+        return tuple(value[:, ::2].transpose(1, 2).contiguous()
+                     for value in self.cache._read_kv_layer(self.layer))
+
+
 def _prepare_attention_cache(key, value):
     scale = (value.abs().amax(dim=(1, 2, 3), keepdim=True) / 32768).clamp_min(1)
     return (*_pack_attention_cache(key, value, scale), scale)
@@ -86,58 +115,125 @@ class _PlannerAttention:
     def __init__(self):
         self.graph = GraphCache(max_entries=1)
         self.key_rows = None
+        self.source = None
+
+    def _prepare_buffers(self, rows, key=None, value=None):
+        key_rows = rows + 50
+        source = (key.data_ptr(), value.data_ptr()) if key is not None else None
+        self.prefix_blocks = rows // 16
+        if key_rows != self.key_rows or source != self.source:
+            self.close()
+            self.query = torch.empty((8, 50, 2, 256), device="rpu", dtype=torch.float16)
+            self.output = torch.empty_like(self.query)
+            blocks = (key_rows + 15) // 16
+            if key is None:
+                self.key = torch.empty((1, blocks, 1, 16, 8, 16, 16),
+                                       device="rpu", dtype=torch.float16)
+                self.value = torch.empty_like(self.key)
+            else:
+                self.key, self.value = key[:, :blocks], value[:, :blocks]
+            self.signature = GraphSignature(op_id="qwen_drive_planner_attention", shapes=self.query.shape,
+                                            dyn_dims=(key_rows,), dtypes=(torch.float16,))
+            self.key_rows = key_rows
+            self.source = source
+            self.staging = self._map_staging()
+
+    def _map_staging(self):
+        if (not hasattr(torch.ops.rpu, "qwen3vl_publish_inputs")
+                or not torch.rpu.get_ddr_flush_force()):
+            return None
+        buffers = (self.query, self.key[:, self.prefix_blocks:], self.value[:, self.prefix_blocks:])
+        views = tuple(tensor.cpu() for tensor in buffers)
+        if any(device.data_ptr() != host.data_ptr() or device.stride() != host.stride()
+               for device, host in zip(buffers, views)):
+            return None
+        query, key, value = views
+        shape = (key.size(1), 16, 4, 2, 16, 16)
+        return (buffers, query, key.view(shape).permute(0, 4, 2, 3, 1, 5),
+                value.view(shape).permute(0, 5, 2, 3, 1, 4))
 
     def load_scene(self, key, value):
         rows = key.size(1)
         if key.shape != (1, rows, 4, 256) or value.shape != key.shape or rows + 50 > 8192:
             raise ValueError("RPU Planner requires one scene with at most 8142 cache rows")
-        key_rows = rows + 50
-        if key_rows != self.key_rows:
-            self.close()
-            self.query = torch.empty((8, 50, 2, 256), device="rpu", dtype=torch.float16)
-            self.output = torch.empty_like(self.query)
-            shape = (1, (key_rows + 15) // 16, 1, 16, 8, 16, 16)
-            self.key = torch.empty(shape, device="rpu", dtype=torch.float16)
-            self.value = torch.empty_like(self.key)
-            self.signature = GraphSignature(op_id="qwen_drive_planner_attention", shapes=self.query.shape,
-                                            dyn_dims=(key_rows,), dtypes=(torch.float16,))
-            self.key_rows = key_rows
+        self._prepare_buffers(rows)
+        self.device_prefix = None
         self.scene_key, self.scene_value = key, value
-        self.prefix_blocks = rows // 16
         prefix_rows = self.prefix_blocks * 16
+        self.tail_key, self.tail_value = key[:, prefix_rows:], value[:, prefix_rows:]
         self.scale = (value.float().abs().amax() / 32768).clamp_min(1) if rows else torch.ones(())
         if prefix_rows:
             packed = _pack_attention_cache(key[:, :prefix_rows], value[:, :prefix_rows], self.scale)
             self.key[:, :self.prefix_blocks].copy_(packed[0])
             self.value[:, :self.prefix_blocks].copy_(packed[1])
 
+    def load_device_scene(self, prefix):
+        rows = prefix.cache.position
+        key, value = prefix.cache.get_cache(prefix.layer)
+        blocks = (rows + 50 + 15) // 16
+        compatible = (0 < rows <= 8142 and key.ndim == 7
+                      and key.size(0) == 1 and key.size(1) >= blocks and key.shape == value.shape
+                      and key.shape[2:] == (1, 16, 8, 16, 16))
+        if compatible:
+            # The packed cache is already replicated. An out-of-range value
+            # still takes the original rescaling path.
+            lo, hi = torch.aminmax(value[:, :(rows + 15) // 16].cpu())
+            compatible = (lo >= -32768 and hi <= 32768)
+        if not compatible:
+            self.load_scene(*prefix.logical())
+            return
+        self._prepare_buffers(rows, key, value)
+        self.device_prefix = prefix
+        boundary = self.prefix_blocks
+        self.tail_key, self.tail_value = _unpack_cache_block(
+            key[:, boundary:boundary + 1], value[:, boundary:boundary + 1], rows % 16,
+        )
+        self.scale = torch.ones(())
+
     def __call__(self, query, key, value):
-        prefix_rows = self.prefix_blocks * 16
         outputs = []
         for q, k, v in zip(query.split(1), key.split(1), value.split(1)):
             if v.abs().amax() > self.scale * 32768:
-                outputs.append(_attention_once(q, torch.cat((self.scene_key, k), dim=1),
-                                              torch.cat((self.scene_value, v), dim=1)))
+                scene_key, scene_value = (self.device_prefix.logical() if self.device_prefix is not None
+                                          else (self.scene_key, self.scene_value))
+                outputs.append(_attention_once(q, torch.cat((scene_key, k), dim=1),
+                                              torch.cat((scene_value, v), dim=1)))
                 continue
-            shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
-            tail_key = torch.cat((self.scene_key[:, prefix_rows:], k), dim=1)
-            tail_value = torch.cat((self.scene_value[:, prefix_rows:], v), dim=1)
-            packed = _pack_attention_cache(tail_key, tail_value, self.scale)
-            self.query.copy_(shards)
-            self.key[:, self.prefix_blocks:].copy_(packed[0])
-            self.value[:, self.prefix_blocks:].copy_(packed[1])
+            tail_key = torch.cat((self.tail_key, k), dim=1)
+            tail_value = torch.cat((self.tail_value, v), dim=1)
+            if self.staging is not None:
+                buffers, dst_query, dst_key, dst_value = self.staging
+                dst_query.copy_(q.reshape(50, 8, 2, 256).transpose(0, 1))
+                _write_cache_blocks(dst_key, tail_key)
+                _write_cache_blocks(dst_value, tail_value / self.scale)
+                torch.ops.rpu.qwen3vl_publish_inputs(buffers)
+            else:
+                shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
+                packed = _pack_attention_cache(tail_key, tail_value, self.scale)
+                self.query.copy_(shards)
+                self.key[:, self.prefix_blocks:].copy_(packed[0])
+                self.value[:, self.prefix_blocks:].copy_(packed[1])
             with self.graph.capture(self.signature):
                 torch.ops.rpu.qwen_drive_planner_attention_out(
                     self.query, self.key, self.value, self.key_rows, self.output,
                 )
-            outputs.append(self.output.cpu().float().transpose(0, 1).reshape(1, 50, 16, 256) * self.scale)
+            rows = self.output.cpu().transpose(0, 1).to(
+                torch.float32, memory_format=torch.contiguous_format)
+            outputs.append(rows.view(1, 50, 16, 256).mul_(self.scale))
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
     def close(self):
         self.graph.clear()
         self.key_rows = None
+        self.source = None
         self.query = self.output = self.key = self.value = None
+        self.staging = None
+        self.clear_scene()
+
+    def clear_scene(self):
+        self.device_prefix = None
         self.scene_key = self.scene_value = None
+        self.tail_key = self.tail_value = None
 
     def release_queue(self):
         if self.key_rows is not None:
@@ -178,8 +274,11 @@ class _PlannerExecution:
         expert = self.expert
         with self.lock:
             try:
-                for attention, (key, value) in zip(self.attention, scene_cache):
-                    attention.load_scene(key, value)
+                for attention, prefix in zip(self.attention, scene_cache):
+                    if isinstance(prefix, _PlannerDevicePrefix):
+                        attention.load_device_scene(prefix)
+                    else:
+                        attention.load_scene(*prefix)
                 # Like the Pi0.5 action expert, batch each layer's conditioning projection
                 # across the denoising steps before entering the sequential sampler.
                 step = 1.0 / num_steps
@@ -203,7 +302,7 @@ class _PlannerExecution:
                     self.active_attention.release_queue()
                     self.active_attention = None
                 for attention in self.attention:
-                    attention.scene_key = attention.scene_value = None
+                    attention.clear_scene()
 
     def predict_endpoint(self, waypoints, flow_time, history_queries, scene_cache,
                          position_anchor, nav_command, ego_status):

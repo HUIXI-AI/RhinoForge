@@ -1,7 +1,8 @@
 """Qwen-Drive task heads using the separately released Qwen inference source."""
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
+from threading import RLock
 
 import torch
 
@@ -90,6 +91,7 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
                 config.num_history_points, config.trajectory_point_dim,
             )
             self._rpu_cache = None
+            self._rpu_request_lock = RLock()
             self.name_or_path = str(checkpoint)
 
         @property
@@ -131,10 +133,22 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         def _prefill(self, inputs):
             if backbone_device == "rpu":
                 _, anchor = self._rpu_prefill(inputs, cache_only=True)
+                cache = self._rpu_cache
+                if (projection_attention_device == "rpu" and cache.num_kv_heads == 8
+                        and cache.attn_tp == 8 and cache.head_dim == 256):
+                    from .qwen_drive_planner import _PlannerDevicePrefix
+
+                    return [_PlannerDevicePrefix(cache, index)
+                            for index in config.full_attention_layers], anchor
                 return self._scene_cache(self._rpu_cache), anchor
             output = self.vlm.model(**_vision_inputs(inputs, self.vlm.config, "cpu"), use_cache=True)
             anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
             return self._scene_cache(output.past_key_values), anchor
+
+        @wraps(QwenDriveForPlanning.plan_from_inputs)
+        def plan_from_inputs(self, *args, **kwargs):
+            with self._rpu_request_lock:
+                return super().plan_from_inputs(*args, **kwargs)
 
         def _prefill_with_reasoning(self, inputs, max_new_tokens):
             if backbone_device != "rpu":

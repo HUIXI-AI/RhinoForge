@@ -3760,9 +3760,78 @@ static at::Tensor qwen_drive_planner_linear_host(const at::Tensor& rows,
   return result;
 }
 
+static at::Tensor qwen_drive_planner_condition(const at::Tensor& rows,
+                                                at::TensorList weights) {
+  RECORD_FUNCTION("rpu::qwen_drive_planner_condition", {});
+  TORCH_CHECK(!RpuKernelGraph::has_active() && rows.device().is_cpu() &&
+                  rows.layout() == at::kStrided && rows.scalar_type() == at::kFloat &&
+                  rows.dim() == 2 && rows.size(0) > 0 && rows.size(0) <= 32 &&
+                  !weights.empty() && weights.size() <= 32,
+              "Qwen-Drive Planner conditioning requires eager FP32 CPU rows");
+  const auto m = rows.size(0);
+  const auto k = rows.size(1);
+  TORCH_CHECK(weights.front().dim() == 2,
+              "Qwen-Drive Planner conditioning requires rank-2 weights");
+  const auto n = weights.front().size(0);
+  const auto layers = static_cast<int64_t>(weights.size());
+  const auto device = weights.front().device();
+  validate_parallel_linear_geometry(m, n, k, 1, NUM_CORES);
+  for (const auto& weight : weights) {
+    TORCH_CHECK(weight.device().type() == at::kPrivateUse1 &&
+                    weight.device() == device && weight.scalar_type() == at::kHalf &&
+                    weight.is_contiguous() && weight.storage_offset() == 0 &&
+                    weight.sizes() == at::IntArrayRef({n, k}),
+                "Qwen-Drive Planner conditioning requires packed FP16 RPU weights");
+  }
+  auto input = at::empty({m, k}, weights.front().options());
+  auto output = at::empty({layers, m, n}, input.options());
+  rpu_to_cpu_zerocopy_no_graph_sync(input, false).copy_(rows);
+  rpu_ddr_flush_force_sized(input.data_ptr(), input.nbytes());
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  const auto local_elements = m * (n / NUM_CORES);
+  const auto local_bytes = local_elements * sizeof(c10::Half);
+  SpmAllocator::ScopedTemporary scratch;
+  const bool keep_input = Align(input.nbytes(), SpmAllocator::ALIGN) +
+                              Align(local_bytes, SpmAllocator::ALIGN) <= SPM_ALLOC.free_space();
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    graph.keep_alive(input);
+    graph.keep_alive(output);
+    uint32_t x = 0, y = 0;
+    if (keep_input) {
+      x = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(input.nbytes()));
+      y = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(local_bytes));
+      rpu_launch_ddr_broadcast_spm_dma(input.data_ptr<c10::Half>(), m * k, x, NUM_CORES);
+    }
+    for (const auto index : c10::irange(weights.size())) {
+      const auto& weight = weights[index];
+      auto slice = output.select(0, index);
+      graph.keep_alive(weight);
+      if (keep_input) {
+        rpu_launch_linear_spm_to_spm_kernel(x, weight, y, m, n, k, 1, NUM_CORES, 0);
+        rpu_launch_spm_scatter_ddr_dma(y, slice, 0, local_elements, local_bytes, NUM_CORES);
+      } else {
+        launch_linear_ddr(input, weight, slice, {}, false, 1, nullptr, 0, nullptr,
+                          NUM_CORES, {}, true, /*core_major_output=*/true);
+      }
+    }
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  auto columns = rpu_to_cpu_zerocopy(output).view({layers, NUM_CORES, m, n / NUM_CORES});
+  auto result = at::empty({layers, m, n}, rows.options());
+  result.view({layers, m, NUM_CORES, n / NUM_CORES}).copy_(columns.transpose(1, 2));
+  return result;
+}
+
 TORCH_LIBRARY_FRAGMENT(rpu, m) {
   m.def("qwen_drive_planner_linear_host(Tensor rows, Tensor weight, Tensor(a!) input, Tensor(b!) output) -> Tensor",
         TORCH_FN(qwen_drive_planner_linear_host));
+  m.def("qwen_drive_planner_condition(Tensor rows, Tensor[] weights) -> Tensor",
+        TORCH_FN(qwen_drive_planner_condition));
 }
 
 

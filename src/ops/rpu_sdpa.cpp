@@ -11,6 +11,7 @@
 #include <limits>
 #include <array>
 #include <utility>
+#include <ATen/Parallel.h>
 #include "rhino_launch_buffer.h"
 
 #include "rhino_launch_program.h"
@@ -122,9 +123,81 @@ static void qwen_drive_planner_attention_out(const at::Tensor& query,
   launch_qwen_drive_planner_attention(query, key, value, key_rows, output);
 }
 
+static void qwen_drive_planner_pack_suffix(const at::Tensor& query,
+                                          const at::Tensor& key,
+                                          const at::Tensor& value,
+                                          at::Tensor& packed_query,
+                                          at::Tensor& packed_key,
+                                          at::Tensor& packed_value,
+                                          int64_t prefix_rows) {
+  RECORD_FUNCTION("rpu::qwen_drive_planner_pack_suffix", {});
+  constexpr int64_t rows = 50, cores = 8, head_dim = 256, lanes = 16;
+  TORCH_CHECK(prefix_rows >= 0 && prefix_rows < lanes,
+              "Planner attention expects a partial prefix block");
+  const auto blocks = CeilDiv(rows + prefix_rows, lanes);
+  TORCH_CHECK(query.sizes() == at::IntArrayRef({1, rows, 2 * cores, head_dim}) &&
+                  key.sizes() == at::IntArrayRef({1, rows, cores / 2, head_dim}) &&
+                  value.sizes() == key.sizes(),
+              "Planner attention suffix shape mismatch");
+  for (const auto& tensor : {query, key, value}) {
+    TORCH_CHECK(tensor.device().is_cpu() && tensor.layout() == at::kStrided &&
+                    tensor.scalar_type() == at::kFloat && tensor.stride(-1) == 1,
+                "Planner attention suffix must have contiguous FP32 head channels");
+  }
+  TORCH_CHECK(packed_query.sizes() == at::IntArrayRef({cores, rows, 2, head_dim}) &&
+                  packed_key.sizes() == at::IntArrayRef({1, blocks, 1, lanes, cores, lanes, lanes}) &&
+                  packed_value.sizes() == packed_key.sizes() &&
+                  !packed_query.is_alias_of(packed_key) && !packed_query.is_alias_of(packed_value) &&
+                  !packed_key.is_alias_of(packed_value),
+              "Planner attention suffix needs separate packed destinations");
+  for (const auto& tensor : {packed_query, packed_key, packed_value}) {
+    TORCH_CHECK(tensor.device().is_cpu() && tensor.scalar_type() == at::kHalf &&
+                    tensor.is_contiguous() && !tensor.is_alias_of(query) &&
+                    !tensor.is_alias_of(key) && !tensor.is_alias_of(value),
+                "Planner attention suffix destinations must be contiguous FP16 CPU views");
+  }
+  const auto* q = query.const_data_ptr<float>();
+  const auto* k = key.const_data_ptr<float>();
+  const auto* v = value.const_data_ptr<float>();
+  auto* dst_q = packed_query.mutable_data_ptr<c10::Half>();
+  auto* dst_k = packed_key.mutable_data_ptr<c10::Half>();
+  auto* dst_v = packed_value.mutable_data_ptr<c10::Half>();
+  at::parallel_for(0, cores, 1, [&](int64_t start, int64_t end) {
+    for (auto core = start; core < end; ++core) {
+      for (int64_t row = 0; row < blocks * lanes - prefix_rows; ++row) {
+        const bool live = row < rows;
+        if (live) {
+          for (int64_t head = 0; head < 2; ++head) {
+            const auto* src = q + row * query.stride(1) + (2 * core + head) * query.stride(2);
+            auto* dst = dst_q + ((core * rows + row) * 2 + head) * head_dim;
+            for (int64_t channel = 0; channel < head_dim; ++channel) {
+              dst[channel] = c10::Half(src[channel]);
+            }
+          }
+        }
+        const auto* src_k = live ? k + row * key.stride(1) + (core / 2) * key.stride(2) : nullptr;
+        const auto* src_v = live ? v + row * value.stride(1) + (core / 2) * value.stride(2) : nullptr;
+        const auto block = (row + prefix_rows) / lanes;
+        const auto lane = (row + prefix_rows) % lanes;
+        // Each pair of cores shares a KV head. Leave existing prefix rows in DDR.
+        for (int64_t tile = 0; tile < head_dim / lanes; ++tile) {
+          const auto offset = ((block * (head_dim / lanes) + tile) * cores + core) * lanes * lanes;
+          for (int64_t channel = 0; channel < lanes; ++channel) {
+            const auto index = tile * lanes + channel;
+            dst_k[offset + lane * lanes + channel] = live ? c10::Half(src_k[index]) : c10::Half(0);
+            dst_v[offset + channel * lanes + lane] = live ? c10::Half(src_v[index]) : c10::Half(0);
+          }
+        }
+      }
+    }
+  });
+}
+
 TORCH_LIBRARY_FRAGMENT(rpu, m) {
   m.def("qwen_drive_planner_attention_out(Tensor query, Tensor key, Tensor value, int key_rows, Tensor(a!) output) -> ()",
         TORCH_FN(qwen_drive_planner_attention_out));
+  m.def("qwen_drive_planner_pack_suffix(Tensor query, Tensor key, Tensor value, Tensor(a!) packed_query, Tensor(b!) packed_key, Tensor(c!) packed_value, int prefix_rows) -> ()",
+        TORCH_FN(qwen_drive_planner_pack_suffix));
 }
 
 at::Tensor rpu_temporal_sdpa_composite_test(

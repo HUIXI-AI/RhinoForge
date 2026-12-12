@@ -51,6 +51,21 @@ def test_planner_projection_rescales_only_rows_over_limit():
     torch.testing.assert_close(projection(rows), expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_condition"),
+                    reason="requires the native Planner conditioning operator")
+def test_planner_condition_groups_different_weights_in_order():
+    rng = torch.Generator().manual_seed(42)
+    weights = [transform_linear_weight(torch.randn(6144, 1024, generator=rng).half(), 1).to("rpu")
+               for _ in range(3)]
+    rows = torch.randn(1024, 10, generator=rng).t()
+    with torch.inference_mode():
+        expected = torch.stack([torch.ops.rpu.linear_with_accumulation(
+            rows.half().to("rpu"), weight, None, 1, 8, True,
+        ).cpu().float() for weight in weights])
+        actual = torch.ops.rpu.qwen_drive_planner_condition(rows, weights)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_planner_shared_cache_reads_only_live_tail_rows():
     key = torch.arange(16 * 4 * 256, dtype=torch.float16).reshape(1, 16, 4, 256)
     value = -key
@@ -72,6 +87,29 @@ def test_planner_mapped_suffix_matches_packing_and_zeroes_padding():
     _write_cache_blocks(packed_v.view(4, 16, 4, 2, 16, 16).permute(0, 5, 2, 3, 1, 4), value / scale)
     torch.testing.assert_close(packed_k, ref_k, rtol=0, atol=0)
     torch.testing.assert_close(packed_v, ref_v, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_pack_suffix"),
+                    reason="requires the native Planner suffix packing operator")
+@pytest.mark.parametrize("prefix", [0, 9, 15])
+def test_planner_native_suffix_preserves_partial_prefix(prefix):
+    rng = torch.Generator().manual_seed(42)
+    query = torch.randn(1, 16, 50, 256, generator=rng).transpose(1, 2)
+    key = torch.randn(1, 2 * (prefix + 50), 4, 256, generator=rng)[:, ::2]
+    value = torch.randn(1, 2 * (prefix + 50), 4, 256, generator=rng)[:, ::2]
+    packed_k, packed_v = _pack_attention_cache(key, value, 1)
+    out_query = torch.empty((8, 50, 2, 256), dtype=torch.float16)
+    out_key, out_value = torch.full_like(packed_k, float("nan")), torch.full_like(packed_v, float("nan"))
+    if prefix:
+        prefix_k, prefix_v = _pack_attention_cache(key[:, :prefix], value[:, :prefix], 1)
+        out_key[:, :1].copy_(prefix_k)
+        out_value[:, :1].copy_(prefix_v)
+    torch.ops.rpu.qwen_drive_planner_pack_suffix(
+        query, key[:, prefix:], value[:, prefix:], out_query, out_key, out_value, prefix,
+    )
+    torch.testing.assert_close(out_query, query.half().reshape(50, 8, 2, 256).transpose(0, 1), rtol=0, atol=0)
+    torch.testing.assert_close(out_key, packed_k, rtol=0, atol=0)
+    torch.testing.assert_close(out_value, packed_v, rtol=0, atol=0)
 
 
 def test_parallel_planner_images_keep_camera_and_timestamp_order():

@@ -134,6 +134,7 @@ class _PlannerAttention:
         self.graph = GraphCache(max_entries=1)
         self.key_rows = None
         self.source = None
+        self.pack_suffix = getattr(torch.ops.rpu, "qwen_drive_planner_pack_suffix", None)
 
     def _prepare_buffers(self, rows, key=None, value=None):
         key_rows = rows + 50
@@ -165,9 +166,9 @@ class _PlannerAttention:
         if any(device.data_ptr() != host.data_ptr() or device.stride() != host.stride()
                for device, host in zip(buffers, views)):
             return None
-        query, key, value = views
+        _, key, value = views
         shape = (key.size(1), 16, 4, 2, 16, 16)
-        return (buffers, query, key.view(shape).permute(0, 4, 2, 3, 1, 5),
+        return (buffers, views, key.view(shape).permute(0, 4, 2, 3, 1, 5),
                 value.view(shape).permute(0, 5, 2, 3, 1, 4))
 
     def load_scene(self, key, value):
@@ -202,11 +203,17 @@ class _PlannerAttention:
             return
         self._prepare_buffers(rows, key, value)
         self.device_prefix = prefix
-        boundary = self.prefix_blocks
-        self.tail_key, self.tail_value = _unpack_cache_block(
-            key[:, boundary:boundary + 1], value[:, boundary:boundary + 1], rows % 16,
-        )
+        self.tail_key = self.tail_value = None
         self.scale = torch.ones(())
+
+    def _tail(self):
+        if self.tail_key is None:
+            boundary = self.prefix_blocks
+            self.tail_key, self.tail_value = _unpack_cache_block(
+                self.key[:, boundary:boundary + 1], self.value[:, boundary:boundary + 1],
+                (self.key_rows - 50) % 16,
+            )
+        return self.tail_key, self.tail_value
 
     def __call__(self, query, key, value):
         outputs = []
@@ -223,20 +230,28 @@ class _PlannerAttention:
                 outputs.append(_attention_once(q, torch.cat((scene_key, k), dim=1),
                                               torch.cat((scene_value, v), dim=1)))
                 continue
-            tail_key = torch.cat((self.tail_key, k), dim=1)
-            tail_value = torch.cat((self.tail_value, v), dim=1)
-            if self.staging is not None:
-                buffers, dst_query, dst_key, dst_value = self.staging
-                dst_query.copy_(q.reshape(50, 8, 2, 256).transpose(0, 1))
-                _write_cache_blocks(dst_key, tail_key)
-                _write_cache_blocks(dst_value, tail_value if unit_scale else tail_value / self.scale)
+            if (unit_scale and self.staging is not None and self.pack_suffix is not None
+                    and all(t.device.type == "cpu" and t.dtype == torch.float32
+                            and t.stride(-1) == 1 for t in (q, k, v))):
+                buffers, views, _, _ = self.staging
+                self.pack_suffix(q, k, v, *views, (self.key_rows - 50) % 16)
                 torch.ops.rpu.qwen3vl_publish_inputs(buffers)
             else:
-                shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
-                packed = _pack_attention_cache(tail_key, tail_value, self.scale)
-                self.query.copy_(shards)
-                self.key[:, self.prefix_blocks:].copy_(packed[0])
-                self.value[:, self.prefix_blocks:].copy_(packed[1])
+                tail_key, tail_value = self._tail()
+                tail_key = torch.cat((tail_key, k), dim=1)
+                tail_value = torch.cat((tail_value, v), dim=1)
+                if self.staging is not None:
+                    buffers, views, dst_key, dst_value = self.staging
+                    views[0].copy_(q.reshape(50, 8, 2, 256).transpose(0, 1))
+                    _write_cache_blocks(dst_key, tail_key)
+                    _write_cache_blocks(dst_value, tail_value if unit_scale else tail_value / self.scale)
+                    torch.ops.rpu.qwen3vl_publish_inputs(buffers)
+                else:
+                    shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
+                    packed = _pack_attention_cache(tail_key, tail_value, self.scale)
+                    self.query.copy_(shards)
+                    self.key[:, self.prefix_blocks:].copy_(packed[0])
+                    self.value[:, self.prefix_blocks:].copy_(packed[1])
             with self.graph.capture(self.signature):
                 torch.ops.rpu.qwen_drive_planner_attention_out(
                     self.query, self.key, self.value, self.key_rows, self.output,
@@ -278,6 +293,32 @@ class _PlannerExecution:
         self.lock = RLock()
         self.projection_buffers = {}
 
+    def condition_layers(self, condition):
+        modules = [layer.adaln_modulation for layer in self.expert.layers]
+        if (not hasattr(torch.ops.rpu, "qwen_drive_planner_condition")
+                or condition.device.type != "cpu" or not 0 < len(modules) <= 32
+                or not 0 < condition.shape[0] * condition.shape[1] <= 32
+                or not all(isinstance(module, torch.nn.Sequential) and len(module) == 2
+                           and type(module[0]) is torch.nn.SiLU and not module[0].inplace
+                           and isinstance(module[1], _PlannerLinear)
+                           and module[1].partition == 1 and module[1].input_padding == 0
+                           and module[1].packed.shape == modules[0][1].packed.shape
+                           for module in modules)):
+            return [module(condition) for module in modules]
+        projections = [module[1] for module in modules]
+        rows = F.silu(condition).reshape(-1, condition.shape[-1]).float()
+        lo, hi = torch.aminmax(rows)
+        if torch.maximum(-lo, hi) > min(projection.input_limit for projection in projections):
+            return [projection(rows).view(*condition.shape[:2], -1) for projection in projections]
+        output = torch.ops.rpu.qwen_drive_planner_condition(rows, [p.packed for p in projections])
+        modulations = []
+        for result, projection in zip(output.unbind(), projections):
+            result = result[:, :projection.output_size]
+            if projection.bias is not None:
+                result.add_(projection.bias)
+            modulations.append(result.view(*condition.shape[:2], -1))
+        return modulations
+
     def project_host(self, rows, weight):
         with self.lock:
             buffers = self.projection_buffers.get(weight.shape)
@@ -311,7 +352,7 @@ class _PlannerExecution:
                 nav = expert.nav_mlp(_one_hot(nav_command, expert.config.nav_command_classes, expert.dtype))
                 ego = expert.ego_mlp(ego_status.to(expert.dtype))
                 condition = (time + nav.unsqueeze(0) + ego.unsqueeze(0)).expand(-1, noise.size(0), -1)
-                self.modulations = [layer.adaln_modulation(condition) for layer in expert.layers]
+                self.modulations = self.condition_layers(condition)
                 self.time_condition = time.expand(-1, noise.size(0), -1)
                 positions = expert._waypoint_positions(position_anchor, noise.size(1))
                 self.rotary = expert.rotary_emb(positions, expert.dtype)

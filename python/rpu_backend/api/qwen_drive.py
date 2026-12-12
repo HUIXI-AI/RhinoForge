@@ -64,9 +64,10 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
 
     if variant not in {"planner-sft", "planner-rl"}:
         raise ValueError("Qwen-Drive requires planner-sft or planner-rl")
-    if projection_attention_device not in {"cpu", "rpu", "rpu-resident"}:
-        raise ValueError("Qwen-Drive Planner requires cpu, rpu, or rpu-resident")
-    resident = projection_attention_device == "rpu-resident"
+    if projection_attention_device not in {"cpu", "rpu", "rpu-resident", "rpu-full"}:
+        raise ValueError("Qwen-Drive Planner requires cpu, rpu, rpu-resident, or rpu-full")
+    full = projection_attention_device == "rpu-full"
+    resident = projection_attention_device in {"rpu-resident", "rpu-full"}
     use_rpu_planner = projection_attention_device != "cpu"
     if resident and (backbone_device != "rpu" or not hasattr(
         torch.ops.rpu, "qwen_drive_planner_resident_prefix",
@@ -76,6 +77,12 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         torch.ops.rpu, "qwen_drive_planner_attention_out",
     ):
         raise RuntimeError("The RhinoForge build lacks native Qwen-Drive Planner attention")
+    if full and not all(hasattr(torch.ops.rpu, name) for name in (
+        "qwen_drive_planner_device_condition", "qwen_drive_planner_device_mlp",
+        "qwen_drive_planner_trajectory_units",
+        "qwen_drive_gather_text", "qwen3_5_set_fast_replay",
+    )):
+        raise RuntimeError("The RhinoForge build lacks the full-device Qwen-Drive kernels")
     if use_rpu_planner:
         torch.rpu.set_caching_allocator(True)
     checkpoint = Path(checkpoint)
@@ -128,7 +135,10 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
                 self._rpu_cache.reset()
             output = self.vlm(**_vision_inputs(inputs, self.vlm.config, "rpu"),
                               past_key_values=self._rpu_cache, logits_to_keep=1,
-                              _drive_planner_cache_only=cache_only)
+                              _drive_planner_cache_only=cache_only,
+                              **({"_drive_device_prefill": True} if full and cache_only else {}))
+            if full and cache_only:
+                return output
             anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
             return output, anchor
 
@@ -157,6 +167,17 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         def plan_from_inputs(self, *args, **kwargs):
             with self._rpu_request_lock:
                 return super().plan_from_inputs(*args, **kwargs)
+
+        def _plan_from_cache(self, scene_cache, anchor, inputs, num_samples, num_steps, seed):
+            if not full:
+                return super()._plan_from_cache(scene_cache, anchor, inputs, num_samples, num_steps, seed)
+            if num_samples != 1:
+                raise ValueError("Full-device Direct Planner requires one output trajectory")
+            expert = self.planning_expert
+            execution = expert._rpu_planner_execution
+            noise = self._initial_noise(num_samples, config.num_future_points, seed, anchor.device)
+            with execution.lock:
+                return execution.resident.plan_full(expert, scene_cache, anchor, inputs, noise, num_steps, config)
 
         def _prefill_with_reasoning(self, inputs, max_new_tokens):
             if backbone_device != "rpu":
@@ -194,7 +215,10 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
     if use_rpu_planner:
         from .qwen_drive_planner import prepare_planner
 
-        prepare_planner(planner.planning_expert, resident=resident)
+        if full:
+            text = backbone.model.language_model._rpu_qwen3_5
+            torch.ops.rpu.qwen3_5_set_fast_replay(text.handle, True)
+        prepare_planner(planner.planning_expert, resident=resident, full=full)
     return planner
 
 

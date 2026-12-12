@@ -1086,7 +1086,8 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
                          logits_to_keep=0, labels=None, use_cache=None,
                          output_attentions=None, output_hidden_states=None,
                          return_dict=None, cache_position=None,
-                         _drive_bev_features=False, _drive_planner_cache_only=False, **kw):
+                         _drive_bev_features=False, _drive_planner_cache_only=False,
+                         _drive_device_prefill=False, **kw):
     """Top forward for Qwen3_5ForConditionalGeneration (fusion-shaped).
 
     embed → optional vision fuse (direct merger DMA + 3D M-RoPE) → text
@@ -1143,6 +1144,9 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         or _drive_bev_features
     ):
         raise ValueError("Planner cache extraction requires a Qwen-Drive image prefill")
+    if _drive_device_prefill and (not _drive_planner_cache_only or input_ids is None
+                                  or inputs_embeds is not None):
+        raise ValueError("Device Planner prefill requires Qwen-Drive image and token inputs")
     if pixel_values_videos is not None or video_grid_thw is not None:
         raise NotImplementedError(
             "Qwen3.5 device inference does not support video inputs.")
@@ -1217,7 +1221,11 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
     # 1. embed (CPU→device prep stays OUTSIDE any capture scope).
     caller_embeds = inputs_embeds is not None
     private_cpu_prefill = False
-    if caller_embeds:
+    if _drive_device_prefill:
+        hidden = torch.ops.rpu.qwen_drive_gather_text(
+            inner.embed_tokens.weight, input_ids.to("cpu").contiguous(), self.config.image_token_id,
+        )
+    elif caller_embeds:
         hidden = inputs_embeds.to(device="rpu", dtype=torch.float16).contiguous()
     else:
         hidden = (_ordinary_decode_embedding_cpu(
@@ -1250,7 +1258,8 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
             self, hidden, input_ids, pixel_values, image_grid_thw,
             attention_mask=attention_mask,
             mm_token_type_ids=mm_token_type_ids,
-            past_key_values=cache, _premerge_patches=premerge_patches)
+            past_key_values=cache, _premerge_patches=premerge_patches,
+            **({"_require_device_fusion": True} if _drive_device_prefill else {}))
 
     # 3. text decoder (device): returns [B, real_len, hidden].
     out = run_qwen3_5_text(
@@ -1260,6 +1269,8 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         preflight_plan=text_preflight_plan,
         _private_cpu_prefill=private_cpu_prefill)
     if _drive_planner_cache_only:
+        if _drive_device_prefill:
+            return cache, position_ids[:, -1:].contiguous()
         return cache
     if _drive_bev_features:
         image_mask = input_ids.to("cpu")[0] == self.config.image_token_id

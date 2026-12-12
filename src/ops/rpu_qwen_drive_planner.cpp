@@ -8,14 +8,184 @@ namespace {
 
 constexpr int kNoMask = 0;
 
+static at::Tensor qwen_drive_planner_trajectory_units(
+    const at::Tensor& poses, const at::Tensor& parameters, bool normalize_history) {
+  constexpr int64_t width = 16, cores = 8;
+  TORCH_CHECK(!RpuKernelGraph::has_active() && poses.dim() == 2 &&
+                  poses.size(0) > 0 && poses.size(0) <= 50 && poses.size(1) == width &&
+                  parameters.sizes() == at::IntArrayRef({2, width}),
+              "Device Planner requires padded poses and per-coordinate parameters");
+  for (const auto& tensor : {poses, parameters}) {
+    TORCH_CHECK(tensor.device().type() == at::kPrivateUse1 && tensor.device() == poses.device() &&
+                    tensor.is_contiguous() && tensor.scalar_type() == at::kHalf,
+                "Device Planner poses require contiguous FP16 device owners");
+  }
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  SpmAllocator::ScopedTemporary scratch;
+  const auto rows = poses.size(0), count = poses.numel();
+  auto spm = [](int64_t elems) {
+    return SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(elems * sizeof(c10::Half)));
+  };
+  const auto x = spm(count), wrapped = spm(count), scale = spm(2 * width);
+  auto output = at::empty_like(poses);
+  auto broadcast = [&](uint32_t vector, uint32_t src, uint32_t dst, ValuOpType op, bool reverse = false) {
+    rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
+        vector, src, dst, rows, width, c10::Half(1), op, reverse, cores);
+  };
+  auto scalar = [&](uint32_t src, double value, uint32_t dst, ValuOpType op) {
+    rpu_launch_eltwise_binary_scalar_spm_kernel(src, c10::Half(value), dst, count, op, cores);
+  };
+  constexpr double pi = 3.14159265358979323846;
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    for (const auto& owner : {poses, parameters, output}) graph.keep_alive(owner);
+    rpu_launch_ddr_broadcast_spm_dma(poses, 0, count, x, cores);
+    rpu_launch_ddr_broadcast_spm_dma(parameters, 0, 2 * width, scale, cores);
+    if (normalize_history) {
+      const auto origin = spm(width);
+      rpu_launch_ddr_broadcast_spm_dma(poses, 0, width, origin, cores);
+      broadcast(origin, x, x, ValuOpType::SUB, true);
+    } else {
+      broadcast(scale, x, x, ValuOpType::MUL);
+    }
+    // x - floor((x + pi) / (2*pi)) * 2*pi, applied only to the heading.
+    scalar(x, pi, wrapped, ValuOpType::ADD);
+    scalar(wrapped, 0.5 / pi, wrapped, ValuOpType::MUL);
+    rpu_launch_eltwise_unary_spm_kernel(wrapped, wrapped, count, ValuOpType::FLOOR);
+    scalar(wrapped, 2 * pi, wrapped, ValuOpType::MUL);
+    broadcast(scale + width * sizeof(c10::Half), wrapped, wrapped, ValuOpType::MUL);
+    rpu_launch_eltwise_sub_spm_kernel(x, wrapped, x, count);
+    if (normalize_history) broadcast(scale, x, x, ValuOpType::MUL);
+    rpu_launch_spm_copy_ddr_dma(x, output, 0, count);
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  return output;
+}
+
+static at::Tensor qwen_drive_planner_device_mlp(
+    const at::Tensor& input, const at::Tensor& first, const at::Tensor& second,
+    const at::Tensor& first_bias, const at::Tensor& second_bias) {
+  constexpr int64_t h = 1024, cores = 8, tile_rows = 16;
+  TORCH_CHECK(!RpuKernelGraph::has_active() && input.dim() == 2 &&
+                  input.size(0) > 0 && input.size(0) <= 50 && input.size(1) > 0 &&
+                  input.size(1) <= 7168 && input.size(1) % 16 == 0,
+              "Device Planner MLP input shape is unsupported");
+  const auto rows = input.size(0), width = input.size(1);
+  for (const auto& tensor : {input, first, second, first_bias, second_bias}) {
+    TORCH_CHECK(tensor.device().type() == at::kPrivateUse1 && tensor.device() == input.device() &&
+                    tensor.is_contiguous() && tensor.scalar_type() == at::kHalf,
+                "Device Planner MLP requires contiguous FP16 device operands");
+  }
+  TORCH_CHECK(first.sizes() == at::IntArrayRef({h, width}) &&
+                  second.sizes() == at::IntArrayRef({h, h}) &&
+                  first_bias.sizes() == at::IntArrayRef({h}) && second_bias.sizes() == first_bias.sizes(),
+              "Device Planner MLP weight shape mismatch");
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  SpmAllocator::ScopedTemporary scratch;
+  auto spm = [](int64_t elems) {
+    return SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(elems * sizeof(c10::Half)));
+  };
+  const auto tile = std::min(tile_rows, rows);
+  const auto input_spm = spm(tile * width), hidden_spm = spm(tile * h);
+  const auto shard = spm(tile * h / cores), bias0 = spm(h), bias1 = spm(h);
+  auto output = at::empty({rows, h}, input.options());
+  auto project = [&](uint32_t x, const at::Tensor& weight, uint32_t bias, int64_t n, int64_t k) {
+    rpu_launch_linear_spm_to_spm_kernel(x, weight, shard, n, h, k, 1, cores, 0);
+    rpu_launch_all_gather_spm_kernel(shard, hidden_spm, n, h / cores, 2, cores,
+                                    rpu_resolve_all_gather_schedule(h / cores, 2));
+    rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
+        bias, hidden_spm, hidden_spm, n, h, c10::Half(1), ValuOpType::ADD, false, cores);
+  };
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    for (const auto& tensor : {input, first, second, first_bias, second_bias, output}) graph.keep_alive(tensor);
+    rpu_launch_ddr_broadcast_spm_dma(first_bias, 0, h, bias0, cores);
+    rpu_launch_ddr_broadcast_spm_dma(second_bias, 0, h, bias1, cores);
+    for (int64_t begin = 0; begin < rows; begin += tile) {
+      const auto n = std::min(tile, rows - begin);
+      rpu_launch_ddr_broadcast_spm_dma(input, begin * width, n * width, input_spm, cores);
+      project(input_spm, first, bias0, n, width);
+      rpu_launch_eltwise_unary_spm_kernel(hidden_spm, hidden_spm, n * h, ValuOpType::SILU);
+      project(hidden_spm, second, bias1, n, h);
+      rpu_launch_spm_copy_ddr_dma(hidden_spm, output, begin * h, n * h);
+    }
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  return output;
+}
+
+static at::Tensor qwen_drive_planner_device_condition(
+    const at::Tensor& input, at::TensorList weights, const at::Tensor& biases) {
+  constexpr int64_t kHidden = 1024, kWidth = 6144, kCores = 8;
+  const auto layers = static_cast<int64_t>(weights.size());
+  TORCH_CHECK(!RpuKernelGraph::has_active() && layers == 32 &&
+                  input.dim() == 2 && input.size(1) == kHidden &&
+                  input.size(0) > 0 && input.size(0) <= 32,
+              "Device Planner conditioning requires at most 32 timestep rows");
+  auto check = [&](const at::Tensor& tensor, at::IntArrayRef shape) {
+    TORCH_CHECK(tensor.device().type() == at::kPrivateUse1 &&
+                    tensor.device() == input.device() && tensor.scalar_type() == at::kHalf &&
+                    tensor.is_contiguous() && tensor.sizes() == shape,
+                "Invalid Device Planner conditioning operand");
+  };
+  const auto rows = input.size(0);
+  check(input, {rows, kHidden});
+  check(biases, {layers, kWidth});
+  for (const auto& weight : weights) check(weight, {kWidth, kHidden});
+  auto output = at::empty({layers, rows, kWidth}, input.options());
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  SpmAllocator::ScopedTemporary scratch;
+  auto spm = [](int64_t elems) {
+    return SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(elems * sizeof(c10::Half)));
+  };
+  const auto x = spm(rows * kHidden), shards = spm(rows * (kWidth / kCores));
+  const auto assembled = spm(rows * kWidth), bias = spm(kWidth);
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    for (const auto& owner : {input, biases, output}) graph.keep_alive(owner);
+    rpu_launch_ddr_broadcast_spm_dma(input, 0, rows * kHidden, x, kCores);
+    rpu_launch_eltwise_unary_spm_kernel(x, x, rows * kHidden, ValuOpType::SILU);
+    for (int64_t layer = 0; layer < layers; ++layer) {
+      graph.keep_alive(weights[layer]);
+      rpu_launch_linear_spm_to_spm_kernel(
+          x, weights[layer], shards, rows, kWidth, kHidden, 1, kCores, 0);
+      rpu_launch_all_gather_spm_kernel(shards, assembled, rows, kWidth / kCores, 2, kCores,
+                                      rpu_resolve_all_gather_schedule(kWidth / kCores, 2));
+      rpu_launch_ddr_broadcast_spm_dma(biases, layer * kWidth, kWidth, bias, kCores);
+      rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
+          bias, assembled, assembled, rows, kWidth, c10::Half(1), ValuOpType::ADD, false, kCores);
+      rpu_launch_spm_copy_ddr_dma(assembled, output, layer * rows * kWidth, rows * kWidth);
+    }
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  return output;
+}
+
 static at::Tensor qwen_drive_planner_resident_prefix(
     const at::Tensor& input, at::TensorList weights, const at::Tensor& parameters,
     const at::Tensor& modulation, const at::Tensor& cos, const at::Tensor& sin,
-    at::TensorList keys, at::TensorList values, int64_t prefix, double epsilon) {
+    at::TensorList keys, at::TensorList values, int64_t prefix, double epsilon,
+    const c10::optional<at::Tensor>& out_weight, const c10::optional<at::Tensor>& out_params,
+    const c10::optional<at::Tensor>& waypoints, double gain, int64_t step) {
   constexpr int64_t m = 50, h = 1024, d = 256, cores = 8, a = 2 * d, f = 448;
   constexpr int64_t p = 2 * h + 2 * d, c = 6 * h, fused_qkv = 2 * a + 2 * d;
   const int64_t layers = keys.size();
-  TORCH_CHECK(!RpuKernelGraph::has_active() && layers > 0 && layers <= 23 &&
+  const bool full = out_weight.has_value();
+  TORCH_CHECK(!RpuKernelGraph::has_active() &&
+              (full ? layers == 32 : layers > 0 && layers <= 23) &&
+              out_params.has_value() == full && waypoints.has_value() == full &&
               static_cast< int64_t>(values.size()) == layers &&
               static_cast< int64_t>(weights.size()) == 4 * layers &&
               prefix >= 0 && prefix <= 8192 - m && std::isfinite(epsilon) && epsilon > 0 &&
@@ -27,9 +197,24 @@ static at::Tensor qwen_drive_planner_resident_prefix(
   };
   check(input, {m, h});
   check(parameters, {layers, p});
-  check(modulation, {layers, c});
+  int64_t step_count = 1;
+  if (full) {
+    TORCH_CHECK(modulation.dim() == 3 && step >= 0 && step < modulation.size(1),
+                "Invalid Device Planner conditioning step");
+    step_count = modulation.size(1);
+    check(modulation, {layers, step_count, c});
+  } else {
+    TORCH_CHECK(step == 0, "Resident prefix uses a single conditioning step");
+    check(modulation, {layers, c});
+  }
   check(cos, {m, 32});
   check(sin, {m, 32});
+  if (full) {
+    check(*out_weight, {128, h});
+    check(*out_params, {h + 128});
+    check(*waypoints, {m, 16});
+    TORCH_CHECK(std::isfinite(gain) && gain > 0, "Resident Planner needs a positive Euler gain");
+  }
   TORCH_CHECK(!parameters.is_alias_of(modulation), "Planner parameter buffers overlap");
   const auto blocks = (prefix + m + 15)/16;
   for (int64_t layer = 0; layer < layers; ++layer) {
@@ -49,7 +234,7 @@ static at::Tensor qwen_drive_planner_resident_prefix(
   auto absolute = [](uint32_t offset) { return SPM_ALLOC.addr(0, offset); };
   const auto state = absolute(allocate(m * h)), affine = absolute(allocate(c)), gamma = absolute(allocate(p));
   const auto projected = absolute(allocate(m * h / cores));
-  const auto output = at::empty({m, h}, input.options());
+  const auto output = at::empty({m, full ? 16 : h}, input.options());
   auto rms = [&](uint32_t x, uint32_t y, uint32_t scale, int64_t n, int64_t width) {
     rpu_launch_rmsnorm_spm_kernel(x, y, scale, n, width, epsilon, RpuRmsNormSpmRoute::NEWTON, cores);
   };
@@ -82,10 +267,15 @@ static at::Tensor qwen_drive_planner_resident_prefix(
     for (const auto& owner : weights) graph.keep_alive(owner);
     for (const auto& owner : keys) graph.keep_alive(owner);
     for (const auto& owner : values) graph.keep_alive(owner);
+    if (full) {
+      graph.keep_alive(*out_weight);
+      graph.keep_alive(*out_params);
+      graph.keep_alive(*waypoints);
+    }
     rpu_launch_ddr_broadcast_spm_dma(input, 0, m * h, state, cores);
     for (int64_t layer = 0; layer < layers; ++layer) {
       rpu_launch_ddr_broadcast_spm_dma(parameters, layer * p, p, gamma, cores);
-      rpu_launch_ddr_broadcast_spm_dma(modulation, layer * c, c, affine, cores);
+      rpu_launch_ddr_broadcast_spm_dma(modulation, (layer * step_count + step) * c, c, affine, cores);
       {
         // QKV and the gathered projection input have disjoint lifetimes.
         SpmAllocator::ScopedTemporary phase;
@@ -137,7 +327,27 @@ static at::Tensor qwen_drive_planner_resident_prefix(
       }
       residual(affine + 10 * h);
     }
-    rpu_launch_spm_copy_ddr_dma(state, output, 0, m * h);
+    if (full) {
+      const auto normalized = absolute(allocate(m * h));
+      const auto endpoint = absolute(allocate(m * 128));
+      const auto update = absolute(allocate(m * 16));
+      const auto current = absolute(allocate(m * 16));
+      rpu_launch_ddr_broadcast_spm_dma(*out_params, 0, h + 128, gamma, cores);
+      rms(state, normalized, gamma, m, h);
+      rpu_launch_linear_spm_to_spm_kernel(normalized, *out_weight, projected, m, 128, h, 1, cores, 0);
+      rpu_launch_all_gather_spm_kernel(projected, endpoint, m, 16, 2, cores,
+                                      rpu_resolve_all_gather_schedule(16, 2));
+      broadcast(gamma + 2 * h, endpoint, endpoint, 128, ValuOpType::ADD);
+      rpu_launch_slice_spm_kernel(endpoint, update, {m, 128}, {m, 16}, {0, 0}, cores, true);
+      rpu_launch_ddr_broadcast_spm_dma(*waypoints, 0, m * 16, current, cores);
+      rpu_launch_eltwise_sub_spm_kernel(update, current, update, m * 16);
+      rpu_launch_eltwise_binary_scalar_spm_kernel(update, c10::Half(gain), update, m * 16,
+                                                 ValuOpType::MUL, cores);
+      rpu_launch_eltwise_add_spm_kernel(current, update, update, m * 16);
+      rpu_launch_spm_copy_ddr_dma(update, output, 0, m * 16);
+    } else {
+      rpu_launch_spm_copy_ddr_dma(state, output, 0, m * h);
+    }
     graph.end();
   } catch (...) {
     graph.abort();
@@ -148,6 +358,12 @@ static at::Tensor qwen_drive_planner_resident_prefix(
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(rpu, m) {
-  m.def("qwen_drive_planner_resident_prefix(Tensor input, Tensor[] weights, Tensor parameters, Tensor modulation, Tensor cos, Tensor sin, Tensor(a!)[] keys, Tensor(b!)[] values, int prefix, float epsilon) -> Tensor",
+  m.def("qwen_drive_planner_trajectory_units(Tensor poses, Tensor parameters, bool normalize_history) -> Tensor",
+        TORCH_FN(qwen_drive_planner_trajectory_units));
+  m.def("qwen_drive_planner_device_mlp(Tensor input, Tensor first, Tensor second, Tensor first_bias, Tensor second_bias) -> Tensor",
+        TORCH_FN(qwen_drive_planner_device_mlp));
+  m.def("qwen_drive_planner_device_condition(Tensor input, Tensor[] weights, Tensor biases) -> Tensor",
+        TORCH_FN(qwen_drive_planner_device_condition));
+  m.def("qwen_drive_planner_resident_prefix(Tensor input, Tensor[] weights, Tensor parameters, Tensor modulation, Tensor cos, Tensor sin, Tensor(a!)[] keys, Tensor(b!)[] values, int prefix, float epsilon, Tensor? out_weight=None, Tensor? out_params=None, Tensor? waypoints=None, float gain=0., int step=0) -> Tensor",
         TORCH_FN(qwen_drive_planner_resident_prefix));
 }

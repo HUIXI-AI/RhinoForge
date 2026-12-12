@@ -15,6 +15,7 @@
 #include <ATen/ATen.h>
 #include <ATen/record_function.h>
 #include <c10/util/Half.h>
+#include <torch/library.h>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -27,13 +28,13 @@
 using namespace ::rhino_lkn;
 
 // Gather num_ids fp16 rows from vocab (DDR) into out_spm_addr (core-0 SPM).
-void rpu_launch_gather_embedding_kernel(
+static void launch_gather_embedding(
     c10::Half *vocab_ptr,   // [V, H] fp16 DDR (256B aligned)
     int32_t *ids_ptr,       // [num_ids] int32 DDR (256B aligned)
     uint32_t out_spm_addr,  // [num_ids, H] fp16 SPM (32-bit core-0 byte address)
     int64_t num_ids,
     int64_t hidden_size,
-    int num_cores)
+    int num_cores, bool record)
 {
     TORCH_CHECK(vocab_ptr != nullptr && ids_ptr != nullptr,
                 "rpu_launch_gather_embedding_kernel: null pointer");
@@ -59,7 +60,9 @@ void rpu_launch_gather_embedding_kernel(
     const int last_blk = static_cast<int>(num_ids - static_cast<int64_t>(normal_blk) * (blk_cnt - 1));
     const int tp = num_cores;
 
-    Kernel_t *kernel = KernelCache::instance().get_kernel("llama_gather_embedding");
+    Kernel_t *kernel = record
+        ? RpuKernelGraph::active().get_kernel_reset(std::string("llama_gather_embedding"))
+        : KernelCache::instance().get_kernel("llama_gather_embedding");
     TORCH_CHECK(kernel != nullptr, "Failed to get llama_gather_embedding kernel from .ref");
 
     kernel->set_regs(0, (uint16_t)(num_ids & 0xFFFF));          // param0 lo: ids_count
@@ -83,6 +86,77 @@ void rpu_launch_gather_embedding_kernel(
     std::vector<uint8_t> core_list;
     for (int i = 0; i < num_cores; ++i) core_list.push_back((uint8_t)i);
     wq->enqueu_kernel(*kernel, {(uint16_t)blk_cnt, (uint16_t)1, (uint16_t)1}, core_list);
+}
+
+void rpu_launch_gather_embedding_kernel(c10::Half* vocab_ptr, int32_t* ids_ptr,
+                                        uint32_t out_spm_addr, int64_t num_ids,
+                                        int64_t hidden_size, int num_cores) {
+    launch_gather_embedding(vocab_ptr, ids_ptr, out_spm_addr, num_ids, hidden_size, num_cores, false);
+}
+
+// Vision fusion writes the image rows. Gather just the compact text tokens
+// on the device and place them into their final hidden tensor in one batch.
+static at::Tensor qwen_drive_gather_text(const at::Tensor& vocab, const at::Tensor& token_ids,
+                                       int64_t image_token) {
+    TORCH_CHECK(!RpuKernelGraph::has_active() && vocab.dim() == 2 &&
+                    vocab.device().type() == at::kPrivateUse1 && vocab.scalar_type() == at::kHalf &&
+                    vocab.is_contiguous() && vocab.size(0) <= INT32_MAX &&
+                    vocab.size(1) > 0 && vocab.size(1) <= 8192 && vocab.size(1) % 16 == 0 &&
+                    token_ids.device().is_cpu() && token_ids.scalar_type() == at::kLong &&
+                    token_ids.dim() == 2 && token_ids.size(0) == 1 && token_ids.is_contiguous() &&
+                    token_ids.size(1) > 0 && token_ids.size(1) <= 8192,
+                "Qwen-Drive requires CPU token metadata and an FP16 device vocabulary");
+    const auto width = vocab.size(1);
+    const auto length = token_ids.size(1);
+    auto hidden = at::empty({1, length, width}, vocab.options());
+    std::vector<int32_t> text;
+    std::vector<int64_t> positions;
+    const auto* tokens = token_ids.const_data_ptr<int64_t>();
+    for (int64_t row = 0; row < length; ++row) {
+        if (tokens[row] == image_token) continue;
+        TORCH_CHECK(tokens[row] >= 0 && tokens[row] < vocab.size(0), "Qwen-Drive token ID out of range");
+        text.push_back(static_cast<int32_t>(tokens[row]));
+        positions.push_back(row);
+    }
+    if (text.empty()) return hidden;
+    const auto count = static_cast<int64_t>(text.size());
+    auto ids = at::from_blob(text.data(), {count}, at::TensorOptions().dtype(at::kInt)).to(vocab.device());
+    auto& kernels = KernelCache::instance();
+    if (kernels.get_program("llama_gather_embedding") == nullptr) {
+        TORCH_CHECK(kernels.get_kernel("llama_gather_embedding") != nullptr,
+                    "Device Qwen-Drive embedding payload is unavailable");
+    }
+    constexpr int64_t chunk = 64;  // Int32 chunk boundaries preserve the 256-byte DDR alignment.
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    SpmAllocator::ScopedTemporary scratch;
+    const auto spm = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(std::min(count, chunk) * width * 2));
+    RpuKernelGraph graph;
+    graph.begin();
+    try {
+        for (const auto& owner : {vocab, ids, hidden}) graph.keep_alive(owner);
+        for (int64_t start = 0; start < count; start += chunk) {
+            const auto end = std::min(count, start + chunk);
+            launch_gather_embedding(vocab.data_ptr<c10::Half>(), ids.data_ptr<int32_t>() + start,
+                                    spm, end - start, width, 1, true);
+            for (auto first = start; first < end;) {
+                auto last = first + 1;
+                while (last < end && positions[last] == positions[last - 1] + 1) ++last;
+                rpu_launch_spm_copy_ddr_dma(spm + (first - start) * width * 2, hidden,
+                                           positions[first] * width, (last - first) * width);
+                first = last;
+            }
+        }
+        graph.end();
+    } catch (...) {
+        graph.abort();
+        throw;
+    }
+    return hidden;
+}
+
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+    m.def("qwen_drive_gather_text(Tensor vocab, Tensor token_ids, int image_token) -> Tensor",
+          TORCH_FN(qwen_drive_gather_text));
 }
 
 // torch op: gather_embedding(vocab[V,H] fp16, ids[N] int32) -> [N,H] fp16, all device.

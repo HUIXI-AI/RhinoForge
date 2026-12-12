@@ -269,6 +269,10 @@ head the camera-aligned vision and text features. For Direct Planner,
 keeps the first 23 layers on the device in one FP16 Graph per sampling step.
 The remaining layers use the wide-range hybrid path. The resident route
 requires one trajectory with 50 waypoints and the released RPU scene-cache geometry.
+For a performance comparison, `projection_attention_device="rpu-full"` uses
+device text embedding, device vision fusion, and retained text-prefill Graphs.
+It runs the 32-layer Planner, feature projections, coordinate transforms and Euler
+updates on the device. This profile uses FP16 activations throughout the Planner.
 
 ### Qwen3.5 27B
 

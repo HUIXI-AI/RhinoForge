@@ -181,7 +181,7 @@ def main():
     parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
     parser.add_argument("--planner-image-pixels", type=int,
                         help="experimental per-image pixel budget for Direct Planner")
-    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu", "rpu-resident"),
+    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu", "rpu-resident", "rpu-full"),
                         help="Planner backend, defaults to the backbone backend for planning tasks")
     parser.add_argument("--frame", help="directory name under data/demo/perception")
     parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
@@ -216,9 +216,9 @@ def main():
         parser.error("RPU BEV head operators require --task bev")
     if args.planner_projection_attention != "cpu" and args.task == "bev":
         parser.error("--planner-projection-attention requires direct or reasoning for RPU execution")
-    if (args.planner_projection_attention == "rpu-resident"
+    if (args.planner_projection_attention in ("rpu-resident", "rpu-full")
             and (args.task != "direct" or args.backbone != "rpu")):
-        parser.error("--planner-projection-attention rpu-resident requires --task direct --backbone rpu")
+        parser.error("Resident Planner modes require --task direct --backbone rpu")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
     bev_components = (args.bev_map_ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref)
     if args.bev_full_occ_ref and not args.bev_full_ref:
@@ -435,7 +435,8 @@ def main():
                           else latency_timing(times, "prepared input through Planner task head"))
         report = {
             "task": args.task, "sample": sample, "backbone": args.backbone,
-            "head": ("cpu+rpu" if use_ref or args.planner_projection_attention == "rpu-resident"
+            "head": ("rpu" if args.planner_projection_attention == "rpu-full" else
+                     "cpu+rpu" if use_ref or args.planner_projection_attention == "rpu-resident"
                      or "rpu" in (args.bev_voxel_convolutions,
                                            args.bev_deformable_sampling,
                                            args.planner_projection_attention) else "cpu"),

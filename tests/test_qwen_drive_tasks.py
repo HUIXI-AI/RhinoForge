@@ -89,6 +89,36 @@ def test_planner_resident_prefix_preserves_identity_residual_across_steps():
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_gather_text"),
+                    reason="requires native Direct Planner token embedding")
+def test_drive_device_embedding_preserves_text_rows_across_image_gaps():
+    rng = torch.Generator().manual_seed(42)
+    vocab = torch.randn((256, 256), generator=rng).half()
+    ids = torch.arange(143).unsqueeze(0) % 200
+    ids[:, 20:26] = ids[:, 69:77] = 255
+    text = ids != 255
+    actual = torch.ops.rpu.qwen_drive_gather_text(vocab.to("rpu"), ids, 255).cpu()
+    torch.testing.assert_close(actual[text], vocab[ids[text]], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_trajectory_units"),
+                    reason="requires native Device Planner coordinate conversion")
+def test_drive_device_history_references_origin_and_wraps_heading():
+    poses = torch.zeros((3, 16), dtype=torch.float16)
+    poses[:, :3] = torch.tensor([[2., -3., 3.], [4., 1., -3.], [0., -5., 2.]])
+    parameters = torch.ones((2, 16), dtype=torch.float16)
+    parameters[0, :3] = torch.tensor([0.5, 0.25, 0.5])
+    parameters[1].zero_()
+    parameters[1, 2] = 1
+    expected = poses[:, :3].float() - poses[:1, :3].float()
+    expected[:, 2] = (expected[:, 2] + torch.pi).remainder(2 * torch.pi) - torch.pi
+    expected *= parameters[0, :3].float()
+    actual = torch.ops.rpu.qwen_drive_planner_trajectory_units(
+        poses.to("rpu"), parameters.to("rpu"), True,
+    ).cpu()[:, :3].float()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0.004)
+
+
 def test_planner_shared_cache_reads_only_live_tail_rows():
     key = torch.arange(16 * 4 * 256, dtype=torch.float16).reshape(1, 16, 4, 256)
     value = -key

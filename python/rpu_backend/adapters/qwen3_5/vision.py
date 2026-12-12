@@ -2920,7 +2920,7 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
                        pixel_values_videos=None, mm_token_type_ids=None,
                        past_key_values=None,
                        _text_bridge: Qwen3_5MoeVisionTextBridge | None = None,
-                       _premerge_patches=None,
+                       _premerge_patches=None, _require_device_fusion=False,
                        **kw):
     """Run the vision tower + fuse into ``hidden``; return ``(hidden, position_ids)``.
 
@@ -2996,6 +2996,8 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
     direct_fusion = (_premerge_patches is None
                      and getattr(vision_model, "_rpu_vision_has_merger", False)
                      and run_starts is not None)
+    if _require_device_fusion and not direct_fusion:
+        raise ValueError("Full-device Direct Planner requires device image-token fusion")
     if direct_fusion:
         hidden = hidden.to(device="rpu", dtype=torch.float16).contiguous()
         with torch.no_grad():

@@ -1,6 +1,7 @@
 """RPU projections and joint attention for the released Qwen-Drive Planner."""
 from dataclasses import dataclass
 from functools import partial
+import math
 from threading import RLock
 
 import torch
@@ -11,9 +12,10 @@ from rpu_backend.runtime.weights import get_linear_partition, transform_linear_w
 
 
 class _PlannerLinear(torch.nn.Module):
-    def __init__(self, linear, *, retain_host_weight=False, project_host=None):
+    def __init__(self, linear, *, retain_host_weight=False, project_host=None, device_activations=False):
         super().__init__()
         self.input_padding = -linear.in_features % 16
+        self.device_activations = device_activations
         self.output_size = linear.out_features
         weight = F.pad(linear.weight.detach().half(),
                        (0, self.input_padding, 0, -self.output_size % 128))
@@ -24,10 +26,22 @@ class _PlannerLinear(torch.nn.Module):
         ) else None
         self.register_buffer("packed", transform_linear_weight(weight, self.partition).to("rpu"))
         self.register_buffer("bias", None if linear.bias is None else linear.bias.detach().clone())
+        self.register_buffer("device_bias", (
+            F.pad(linear.bias.detach().half(), (0, weight.size(0) - self.output_size)).to("rpu")
+            if device_activations and linear.bias is not None else None
+        ), persistent=False)
         if retain_host_weight:
             self.register_buffer("weight", linear.weight.detach())
 
     def forward(self, inputs):
+        if inputs.device.type == "rpu" and inputs.dtype == torch.float16 and self.device_activations:
+            rows = inputs.reshape(-1, inputs.shape[-1])
+            if self.input_padding:
+                rows = F.pad(rows, (0, self.input_padding))
+            output = torch.ops.rpu.linear_with_accumulation(
+                rows.contiguous(), self.packed, self.device_bias, self.partition, 8, True,
+            )
+            return output[:, :self.output_size].reshape(*inputs.shape[:-1], self.output_size)
         rows = inputs.reshape(-1, inputs.shape[-1]).float()
         # Preserve the wide intermediate range of the FP32 SwiGLU projection.
         peaks = None
@@ -285,7 +299,9 @@ class _PlannerResidentPrefix:
     # The released expert develops wide residuals in the later blocks.
     layers = 23
 
-    def __init__(self, expert):
+    def __init__(self, expert, *, full=False):
+        self.full = full
+        self.layers = len(expert.layers) if full else self.layers
         projections = []
         parameters = []
         for layer in expert.layers[:self.layers]:
@@ -310,14 +326,57 @@ class _PlannerResidentPrefix:
         self.parameters = torch.stack(parameters).to("rpu")
         self.epsilon = expert.final_layernorm.eps
         self.layers_per_kv = expert.config.layers_per_kv
+        if full:
+            self.out_weight = expert.out_proj.packed
+            self.out_params = torch.cat((
+                expert.final_layernorm.weight.detach().half(),
+                F.pad(expert.out_proj.bias.half(), (0, 128 - expert.out_proj.output_size)),
+            )).to("rpu")
+            self.condition_weights = [layer.adaln_modulation[1].packed for layer in expert.layers]
+            self.condition_biases = torch.stack([
+                layer.adaln_modulation[1].bias.half() for layer in expert.layers
+            ]).to("rpu")
+            time = expert.time_embed
+            half = time.dim // 2
+            self.time_freqs = self._device(torch.exp(torch.arange(half) * (-math.log(10000) / (half - 1))))
+            fourier = expert.fourier_encoder
+            self.fourier_freqs = self._device(torch.logspace(
+                0, math.log10(fourier.max_frequency), steps=fourier.num_features,
+            ) * (2 * math.pi))
+            rotary = expert.rotary_emb
+            self.axes = torch.zeros(32, dtype=torch.long)
+            for offset, length in enumerate(rotary.sections[1:], start=1):
+                self.axes[offset:length * 3:3] = offset
+            self.rotary_freqs = self._device(1.0 / rotary.rope_theta ** (
+                torch.arange(0, 64, 2, dtype=torch.float32) / 64
+            ))
 
-    def prepare(self, cache, modulations, rotary):
+    @staticmethod
+    def _device(value):
+        return value.to("rpu", dtype=torch.float16)
+
+    @staticmethod
+    def _device_mlp(module, inputs):
+        first, _, second = module
+        rows = inputs.reshape(-1, inputs.size(-1))
+        if first.input_padding:
+            rows = F.pad(rows, (0, first.input_padding))
+        output = torch.ops.rpu.qwen_drive_planner_device_mlp(
+            rows.contiguous(), first.packed, second.packed, first.device_bias, second.device_bias,
+        )
+        return output.reshape(*inputs.shape[:-1], output.size(-1))
+
+    def _caches(self, cache):
         groups = (self.layers + self.layers_per_kv - 1) // self.layers_per_kv
         rows = cache[0].cache.position
         blocks = (rows + 50 + 15) // 16
         pairs = [entry.cache.get_cache(entry.layer) for entry in cache[:groups]]
         keys, values = ([pair[index][:, :blocks] for pair in pairs
                          for _ in range(self.layers_per_kv)][:self.layers] for index in (0, 1))
+        return keys, values, rows
+
+    def prepare(self, cache, modulations, rotary):
+        keys, values, rows = self._caches(cache)
         affine = torch.stack(modulations[:self.layers], dim=1).squeeze(2).to("rpu", dtype=torch.float16)
         cos, sin = [x[0, :, 0, :32].contiguous().to("rpu", dtype=torch.float16) for x in rotary]
         return keys, values, rows, affine, cos, sin
@@ -333,6 +392,70 @@ class _PlannerResidentPrefix:
         if not torch.isfinite(host).all():
             raise RuntimeError(f"Resident RPU Planner exceeded the FP16 range in its first {self.layers} layers")
         return host
+
+    def sample_full(self, expert, cache, anchor, history, velocity, acceleration, nav, ego,
+                    noise, steps, min_remaining):
+        from qwen_drive.planning_expert import _one_hot
+
+        if len(cache) != expert.config.num_kv_sources or any(
+            not isinstance(prefix, _PlannerDevicePrefix) for prefix in cache
+        ) or noise.shape != (1, 50, 3) or not 0 < steps <= 32:
+            raise ValueError("Full-device Direct Planner requires one 50-point sample and RPU scene caches")
+        nav = self._device(_one_hot(nav, expert.config.nav_command_classes, torch.float32))
+        pose = self._device_mlp(expert.history_encoder,
+                                torch.cat((self._device(history.flatten(1)), nav), dim=-1))
+        velocity = self._device_mlp(expert.history_velocity_encoder, self._device(velocity.flatten(1)))
+        acceleration = self._device_mlp(expert.history_acceleration_encoder, self._device(acceleration.flatten(1)))
+        fixed = (pose.unsqueeze(1).expand(1, 50, -1),
+                 self._device(expert.waypoint_embed.weight).unsqueeze(0),
+                 velocity.unsqueeze(1).expand(1, 50, -1),
+                 acceleration.unsqueeze(1).expand(1, 50, -1))
+        angles = self._device(torch.arange(steps, dtype=torch.float32)
+                              .mul(expert.time_embed.scale / steps).unsqueeze(1)) * self.time_freqs
+        times = self._device_mlp(expert.time_mlp, torch.cat((angles.sin(), angles.cos()), dim=-1))
+        nav_condition = self._device_mlp(expert.nav_mlp, nav).expand(steps, -1).contiguous()
+        ego_condition = self._device_mlp(expert.ego_mlp, self._device(ego)).expand(steps, -1).contiguous()
+        modulations = torch.ops.rpu.qwen_drive_planner_device_condition(
+            times + nav_condition + ego_condition, self.condition_weights, self.condition_biases,
+        )
+        positions = expert._waypoint_positions(anchor, 50)
+        angles = self._device(positions[self.axes, 0].t().contiguous()) * self.rotary_freqs
+        cos, sin = angles.cos(), angles.sin()
+        keys, values, rows = self._caches(cache)
+        waypoints = self._device(F.pad(noise.reshape(50, 3), (0, 13)))
+        for step in range(steps):
+            point = waypoints[:, :3].contiguous().view(1, 50, 3)
+            angles = point.view(150, 1).expand(-1, self.fourier_freqs.numel()).contiguous() * self.fourier_freqs
+            features = torch.cat((angles.sin(), angles.cos()), dim=-1).view(1, 50, -1)
+            time = times[step:step + 1].unsqueeze(1).expand(1, 50, -1)
+            hidden = self._device_mlp(expert.query_fusion, torch.cat((
+                expert.trajectory_proj(point), self._device_mlp(expert.fourier_encoder.net, features), time, *fixed,
+            ), dim=-1))
+            gain = (1.0 / steps) / max(1.0 - step / steps, min_remaining)
+            waypoints = torch.ops.rpu.qwen_drive_planner_resident_prefix(
+                hidden.reshape(50, 1024), self.weights, self.parameters, modulations,
+                cos, sin, keys, values, rows, self.epsilon,
+                self.out_weight, self.out_params, waypoints, gain, step,
+            )
+        return waypoints
+
+    def plan_full(self, expert, cache, anchor, inputs, noise, steps, config):
+        scale = torch.tensor(config.trajectory_scale, dtype=torch.float32)
+        mask = torch.zeros(16)
+        mask[2] = 1
+        def parameters(scale):
+            return self._device(torch.stack((F.pad(scale, (0, 13), value=1), mask)))
+        history = self._device(F.pad(inputs["history"].reshape(-1, 3), (0, 13)))
+        history = torch.ops.rpu.qwen_drive_planner_trajectory_units(
+            history, parameters(scale.reciprocal()), True,
+        )[1:, :3].contiguous().unsqueeze(0)
+        waypoints = self.sample_full(
+            expert, cache, anchor, history, inputs["history_velocity"], inputs["history_acceleration"],
+            inputs["nav_command"], inputs["ego_status"], self._device(noise) * config.noise_init_std,
+            steps, config.min_one_minus_t,
+        )
+        physical = torch.ops.rpu.qwen_drive_planner_trajectory_units(waypoints, parameters(scale), False)
+        return physical.cpu()[:, :3].float().unsqueeze(0).numpy()
 
 
 class _PlannerExecution:
@@ -398,6 +521,12 @@ class _PlannerExecution:
             raise ValueError("Resident RPU Planner requires one trajectory and on-device scene caches")
         expert = self.expert
         with self.lock:
+            if self.resident and self.resident.full:
+                waypoints = self.resident.sample_full(
+                    expert, scene_cache, position_anchor, history, history_velocity, history_acceleration,
+                    nav_command, ego_status, noise, num_steps, min_one_minus_t,
+                )
+                return waypoints.cpu()[:, :3].float().unsqueeze(0)
             try:
                 first_group = self.resident.layers // self.resident.layers_per_kv if self.resident else 0
                 for attention, prefix in zip(self.attention[first_group:], scene_cache[first_group:]):
@@ -501,7 +630,7 @@ class _PlannerExecution:
             self.resident = None
 
 
-def prepare_planner(expert, *, resident=False):
+def prepare_planner(expert, *, resident=False, full=False):
     if getattr(expert, "_rpu_planner_execution", None) is not None:
         raise RuntimeError("Qwen-Drive Planner is already prepared for RPU execution")
     execution = _PlannerExecution(expert)
@@ -514,9 +643,9 @@ def prepare_planner(expert, *, resident=False):
             retain_host_weight = name in {"out_proj", "fourier_encoder.net.0"}
             setattr(expert.get_submodule(path), child,
                     _PlannerLinear(module, retain_host_weight=retain_host_weight,
-                                   project_host=project_host))
+                                   project_host=project_host, device_activations=full))
     if resident:
-        execution.resident = _PlannerResidentPrefix(expert)
+        execution.resident = _PlannerResidentPrefix(expert, full=full)
     expert.sample = execution.sample
     expert.predict_endpoint = execution.predict_endpoint
     expert._rpu_planner_execution = execution

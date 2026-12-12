@@ -210,9 +210,15 @@ class _PlannerAttention:
 
     def __call__(self, query, key, value):
         outputs = []
+        unit_scale = self.device_prefix is not None
         for q, k, v in zip(query.split(1), key.split(1), value.split(1)):
-            if v.abs().amax() > self.scale * 32768:
-                scene_key, scene_value = (self.device_prefix.logical() if self.device_prefix is not None
+            if unit_scale:
+                lo, hi = torch.aminmax(v)
+                needs_rescaling = torch.maximum(-lo, hi) > 32768
+            else:
+                needs_rescaling = v.abs().amax() > self.scale * 32768
+            if needs_rescaling:
+                scene_key, scene_value = (self.device_prefix.logical() if unit_scale
                                           else (self.scene_key, self.scene_value))
                 outputs.append(_attention_once(q, torch.cat((scene_key, k), dim=1),
                                               torch.cat((scene_value, v), dim=1)))
@@ -223,7 +229,7 @@ class _PlannerAttention:
                 buffers, dst_query, dst_key, dst_value = self.staging
                 dst_query.copy_(q.reshape(50, 8, 2, 256).transpose(0, 1))
                 _write_cache_blocks(dst_key, tail_key)
-                _write_cache_blocks(dst_value, tail_value / self.scale)
+                _write_cache_blocks(dst_value, tail_value if unit_scale else tail_value / self.scale)
                 torch.ops.rpu.qwen3vl_publish_inputs(buffers)
             else:
                 shards = q.half().view(50, 8, 2, 256).transpose(0, 1).contiguous()
@@ -236,8 +242,8 @@ class _PlannerAttention:
                     self.query, self.key, self.value, self.key_rows, self.output,
                 )
             rows = self.output.cpu().transpose(0, 1).to(
-                torch.float32, memory_format=torch.contiguous_format)
-            outputs.append(rows.view(1, 50, 16, 256).mul_(self.scale))
+                torch.float32, memory_format=torch.contiguous_format).view(1, 50, 16, 256)
+            outputs.append(rows if unit_scale else rows.mul_(self.scale))
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
     def close(self):

@@ -113,6 +113,7 @@ set(RPU_OPS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_rope_2d.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_all_gather.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_qwen_drive_planner.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa_dispatch.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa_vctxlen.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa_minibatch.cpp"

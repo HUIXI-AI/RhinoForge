@@ -281,6 +281,60 @@ class _PlannerAttention:
                 graph.release_prepared_queues()
 
 
+class _PlannerResidentPrefix:
+    # The released expert develops wide residuals in the later blocks.
+    layers = 23
+
+    def __init__(self, expert):
+        projections = []
+        parameters = []
+        for layer in expert.layers[:self.layers]:
+            # Undo the column swizzle, and give each core two Q/gate heads
+            # plus a replicated copy of their shared K/V head.
+            logical = (layer.qkv_proj.packed.cpu().view(80, 64, 8, 16, 16)
+                       .permute(2, 0, 3, 1, 4).reshape(4, 10, 256, 1024))
+            qkv = torch.cat([
+                torch.cat((group[2 * pair:2 * pair + 2], group[4 + 2 * pair:6 + 2 * pair],
+                           group[8:10]))
+                for group in logical for pair in range(2)
+            ]).reshape(12288, 1024)
+            # Keep one gate and one up shard adjacent within each core.
+            gate_up = (layer.gate_up_proj.packed.cpu().view(2, 28, 64, 2, 4, 16, 16)
+                       .permute(3, 1, 2, 4, 0, 5, 6).reshape(7168, 1024))
+            projections.extend((transform_linear_weight(qkv, 1).to("rpu"), layer.o_proj.packed,
+                                gate_up.to("rpu"), layer.down_proj.packed))
+            parameters.append(torch.cat(tuple(norm.weight.detach().half() for norm in (
+                layer.input_layernorm, layer.post_attention_layernorm, layer.q_norm, layer.k_norm
+            ))))
+        self.weights = projections
+        self.parameters = torch.stack(parameters).to("rpu")
+        self.epsilon = expert.final_layernorm.eps
+        self.layers_per_kv = expert.config.layers_per_kv
+
+    def prepare(self, cache, modulations, rotary):
+        groups = (self.layers + self.layers_per_kv - 1) // self.layers_per_kv
+        rows = cache[0].cache.position
+        blocks = (rows + 50 + 15) // 16
+        pairs = [entry.cache.get_cache(entry.layer) for entry in cache[:groups]]
+        keys, values = ([pair[index][:, :blocks] for pair in pairs
+                         for _ in range(self.layers_per_kv)][:self.layers] for index in (0, 1))
+        affine = torch.stack(modulations[:self.layers], dim=1).squeeze(2).to("rpu", dtype=torch.float16)
+        cos, sin = [x[0, :, 0, :32].contiguous().to("rpu", dtype=torch.float16) for x in rotary]
+        return keys, values, rows, affine, cos, sin
+
+    def run(self, hidden, step, inputs):
+        keys, values, rows, affine, cos, sin = inputs
+        device_input = hidden.reshape(50, 1024).to("rpu", dtype=torch.float16)
+        output = torch.ops.rpu.qwen_drive_planner_resident_prefix(
+            device_input, self.weights, self.parameters, affine[step], cos, sin,
+            keys, values, rows, self.epsilon,
+        )
+        host = output.cpu().float().view_as(hidden)
+        if not torch.isfinite(host).all():
+            raise RuntimeError(f"Resident RPU Planner exceeded the FP16 range in its first {self.layers} layers")
+        return host
+
+
 class _PlannerExecution:
     def __init__(self, expert):
         self.expert = expert
@@ -293,6 +347,8 @@ class _PlannerExecution:
         self.lock = RLock()
         self.projection_buffers = {}
         self.rms_rotary = getattr(torch.ops.rpu, "qwen_drive_planner_rms_rotary", None)
+        self.resident = None
+        self.resident_inputs = None
 
     def condition_layers(self, condition):
         modules = [layer.adaln_modulation for layer in self.expert.layers]
@@ -337,10 +393,14 @@ class _PlannerExecution:
 
         if len(scene_cache) != len(self.attention) or noise.shape[1:] != (50, 3) or num_steps < 1:
             raise ValueError("RPU Planner requires the released scene cache and 50-waypoint profile")
+        if self.resident and (noise.size(0) != 1
+                              or any(not isinstance(prefix, _PlannerDevicePrefix) for prefix in scene_cache)):
+            raise ValueError("Resident RPU Planner requires one trajectory and on-device scene caches")
         expert = self.expert
         with self.lock:
             try:
-                for attention, prefix in zip(self.attention, scene_cache):
+                first_group = self.resident.layers // self.resident.layers_per_kv if self.resident else 0
+                for attention, prefix in zip(self.attention[first_group:], scene_cache[first_group:]):
                     if isinstance(prefix, _PlannerDevicePrefix):
                         attention.load_device_scene(prefix)
                     else:
@@ -357,12 +417,15 @@ class _PlannerExecution:
                 self.time_condition = time.expand(-1, noise.size(0), -1)
                 positions = expert._waypoint_positions(position_anchor, noise.size(1))
                 self.rotary = expert.rotary_emb(positions, expert.dtype)
+                if self.resident:
+                    self.resident_inputs = self.resident.prepare(scene_cache, self.modulations, self.rotary)
                 self.step = 0
                 return self.sample_reference(scene_cache, position_anchor, history, history_velocity,
                                              history_acceleration, nav_command, ego_status, noise,
                                              num_steps, min_one_minus_t)
             finally:
                 self.modulations = None
+                self.resident_inputs = None
                 self.time_condition = self.rotary = None
                 if self.active_attention is not None:
                     self.active_attention.release_queue()
@@ -389,7 +452,11 @@ class _PlannerExecution:
             )
             hidden = expert.query_fusion(torch.cat(
                 (expert.trajectory_proj(waypoints), expert.fourier_encoder(waypoints), *fixed), dim=-1))
-            for layer in expert.layers:
+            first_layer = 0
+            if self.resident:
+                hidden = self.resident.run(hidden, self.step, self.resident_inputs)
+                first_layer = self.resident.layers
+            for layer in expert.layers[first_layer:]:
                 hidden = layer(hidden, None, None, *self.rotary, None)
             self.step += 1
             return expert.out_proj(expert.final_layernorm(hidden)).float()
@@ -431,9 +498,10 @@ class _PlannerExecution:
             for attention in self.attention:
                 attention.close()
             self.projection_buffers.clear()
+            self.resident = None
 
 
-def prepare_planner(expert):
+def prepare_planner(expert, *, resident=False):
     if getattr(expert, "_rpu_planner_execution", None) is not None:
         raise RuntimeError("Qwen-Drive Planner is already prepared for RPU execution")
     execution = _PlannerExecution(expert)
@@ -447,6 +515,8 @@ def prepare_planner(expert):
             setattr(expert.get_submodule(path), child,
                     _PlannerLinear(module, retain_host_weight=retain_host_weight,
                                    project_host=project_host))
+    if resident:
+        execution.resident = _PlannerResidentPrefix(expert)
     expert.sample = execution.sample
     expert.predict_endpoint = execution.predict_endpoint
     expert._rpu_planner_execution = execution

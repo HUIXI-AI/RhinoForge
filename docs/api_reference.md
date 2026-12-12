@@ -262,9 +262,13 @@ The [Qwen-Drive example](../examples/configs/qwen3_5/README.md#qwen-drive-vqa)
 prepares VQA inputs and uses the controlled Qwen3.5 Vision opt-in. The entry
 returns a conditional-generation model for image-text requests.
 The [BEV and planning example](../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
-uses the functions in `rpu_backend.api.qwen_drive` to run the released task heads
-on CPU. Its controlled RPU backbone route gives the planner the eight
-full-attention K/V layers and the BEV head the camera-aligned vision and text features.
+uses `rpu_backend.api.qwen_drive` for the released task heads. Its controlled RPU
+backbone route gives the planner the eight full-attention K/V layers and the BEV
+head the camera-aligned vision and text features. For Direct Planner,
+`load_planner(..., backbone_device="rpu", projection_attention_device="rpu-resident")`
+keeps the first 23 layers on the device in one FP16 Graph per sampling step.
+The remaining layers use the wide-range hybrid path. The resident route
+requires one trajectory with 50 waypoints and the released RPU scene-cache geometry.
 
 ### Qwen3.5 27B
 

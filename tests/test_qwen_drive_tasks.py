@@ -66,6 +66,29 @@ def test_planner_condition_groups_different_weights_in_order():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_resident_prefix"),
+                    reason="requires the native Resident Planner graph")
+def test_planner_resident_prefix_preserves_identity_residual_across_steps():
+    rng = torch.Generator().manual_seed(42)
+    rows = torch.randn(50, 1024, generator=rng).half()
+    options = {"dtype": torch.float16}
+    weights = [torch.zeros(shape, **options).to("rpu")
+               for shape in ((12288, 1024), (1024, 4096), (7168, 1024), (1024, 3584))]
+    gamma = torch.ones((1, 2560), **options).to("rpu")
+    modulation = torch.zeros((1, 6144), **options).to("rpu")
+    cos = torch.ones((50, 32), **options).to("rpu")
+    sin = torch.zeros((50, 32), **options).to("rpu")
+    cache_shape = (1, 4, 1, 16, 8, 16, 16)
+    key, value = (torch.zeros(cache_shape, **options).to("rpu") for _ in range(2))
+    with torch.inference_mode():
+        for expected in (rows, -rows):
+            actual = torch.ops.rpu.qwen_drive_planner_resident_prefix(
+                expected.to("rpu"), weights, gamma, modulation, cos, sin,
+                [key], [value], 7, 1e-6,
+            ).cpu()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_planner_shared_cache_reads_only_live_tail_rows():
     key = torch.arange(16 * 4 * 256, dtype=torch.float16).reshape(1, 16, 4, 256)
     value = -key

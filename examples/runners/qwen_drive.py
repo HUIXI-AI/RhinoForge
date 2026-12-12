@@ -181,7 +181,7 @@ def main():
     parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
     parser.add_argument("--planner-image-pixels", type=int,
                         help="experimental per-image pixel budget for Direct Planner")
-    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu"),
+    parser.add_argument("--planner-projection-attention", choices=("cpu", "rpu", "rpu-resident"),
                         help="Planner backend, defaults to the backbone backend for planning tasks")
     parser.add_argument("--frame", help="directory name under data/demo/perception")
     parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
@@ -214,8 +214,11 @@ def main():
         parser.error("the official RL planner is configured for reasoning")
     if "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling) and args.task != "bev":
         parser.error("RPU BEV head operators require --task bev")
-    if args.planner_projection_attention == "rpu" and args.task == "bev":
-        parser.error("--planner-projection-attention rpu requires direct or reasoning")
+    if args.planner_projection_attention != "cpu" and args.task == "bev":
+        parser.error("--planner-projection-attention requires direct or reasoning for RPU execution")
+    if (args.planner_projection_attention == "rpu-resident"
+            and (args.task != "direct" or args.backbone != "rpu")):
+        parser.error("--planner-projection-attention rpu-resident requires --task direct --backbone rpu")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
     bev_components = (args.bev_map_ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref)
     if args.bev_full_occ_ref and not args.bev_full_ref:
@@ -432,7 +435,8 @@ def main():
                           else latency_timing(times, "prepared input through Planner task head"))
         report = {
             "task": args.task, "sample": sample, "backbone": args.backbone,
-            "head": ("cpu+rpu" if use_ref or "rpu" in (args.bev_voxel_convolutions,
+            "head": ("cpu+rpu" if use_ref or args.planner_projection_attention == "rpu-resident"
+                     or "rpu" in (args.bev_voxel_convolutions,
                                            args.bev_deformable_sampling,
                                            args.planner_projection_attention) else "cpu"),
             "threads": args.threads, "warmup": args.warmup, "input_tokens": inputs["input_ids"].shape[1],
@@ -477,7 +481,7 @@ def main():
             np.savez(args.output, **output)
         print(json.dumps(report, ensure_ascii=False))
     finally:
-        if planner is not None and args.planner_projection_attention == "rpu":
+        if planner is not None and args.planner_projection_attention != "cpu":
             planner.planning_expert._rpu_planner_execution.close()
         if isinstance(executor, _ResidentRefExecutor):
             executor.close()

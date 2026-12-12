@@ -112,6 +112,23 @@ def test_planner_native_suffix_preserves_partial_prefix(prefix):
     torch.testing.assert_close(out_value, packed_v, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_rms_rotary"),
+                    reason="requires the native Planner RMS/rotary operator")
+def test_planner_rms_rotary_preserves_float32_operations():
+    rng = torch.Generator().manual_seed(42)
+    rows = torch.randn(1, 4, 50, 256, generator=rng).transpose(1, 2)
+    weight = torch.randn(256, generator=rng)
+    cos = torch.randn(1, 50, 1, 64, generator=rng).cos()
+    sin = torch.randn(1, 50, 1, 64, generator=rng).sin()
+    eps = 1e-6
+    normalized = rows * torch.rsqrt(rows.pow(2).mean(-1, keepdim=True) + eps) * weight
+    low, high = normalized[..., :64].chunk(2, dim=-1)
+    rotated = normalized[..., :64] * cos + torch.cat((-high, low), dim=-1) * sin
+    expected = torch.cat((rotated, normalized[..., 64:]), dim=-1)
+    actual = torch.ops.rpu.qwen_drive_planner_rms_rotary(rows, weight, cos, sin, eps)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_parallel_planner_images_keep_camera_and_timestamp_order():
     frames = [10, 20, 30, 40]
     scene = SimpleNamespace(num_camera_frames=2, frames_in_order=lambda: frames)

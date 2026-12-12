@@ -292,6 +292,7 @@ class _PlannerExecution:
         self.modulations = None
         self.lock = RLock()
         self.projection_buffers = {}
+        self.rms_rotary = getattr(torch.ops.rpu, "qwen_drive_planner_rms_rotary", None)
 
     def condition_layers(self, condition):
         modules = [layer.adaln_modulation for layer in self.expert.layers]
@@ -401,8 +402,18 @@ class _PlannerExecution:
         )
         hidden = layer.input_layernorm(hidden_states).mul_(1 + scale_attn).add_(shift_attn)
         query, gate, key, value = layer._split_qkv(layer.qkv_proj(hidden))
-        query = _apply_rotary_inplace(layer.q_norm(query), cos, sin)
-        key = _apply_rotary_inplace(layer.k_norm(key), cos, sin)
+        if (self.rms_rotary is not None and cos.shape[-1] == 64
+                and query.shape[-1] == 256
+                and all(t.device.type == "cpu" and t.dtype == torch.float32
+                        for t in (query, key, cos, sin, layer.q_norm.weight, layer.k_norm.weight))
+                and cos.is_contiguous() and sin.is_contiguous()
+                and query.stride(-1) == key.stride(-1) == 1
+                and layer.q_norm.weight.is_contiguous() and layer.k_norm.weight.is_contiguous()):
+            query = self.rms_rotary(query, layer.q_norm.weight, cos, sin, layer.q_norm.eps)
+            key = self.rms_rotary(key, layer.k_norm.weight, cos, sin, layer.k_norm.eps)
+        else:
+            query = _apply_rotary_inplace(layer.q_norm(query), cos, sin)
+            key = _apply_rotary_inplace(layer.k_norm(key), cos, sin)
         attention = self.attention[index // self.expert.config.layers_per_kv]
         if self.active_attention is not attention:
             # Keep the recorded graphs and lend the command arena only to the active group.

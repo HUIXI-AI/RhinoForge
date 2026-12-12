@@ -12,6 +12,7 @@
 #include <array>
 #include <utility>
 #include <ATen/Parallel.h>
+#include <ATen/cpu/vec/vec.h>
 #include "rhino_launch_buffer.h"
 
 #include "rhino_launch_program.h"
@@ -123,6 +124,73 @@ static void qwen_drive_planner_attention_out(const at::Tensor& query,
   launch_qwen_drive_planner_attention(query, key, value, key_rows, output);
 }
 
+// The FP32 reference rounds both products before the rotary sum.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+static at::Tensor qwen_drive_planner_rms_rotary(const at::Tensor& rows,
+                                                const at::Tensor& weight,
+                                                const at::Tensor& cos,
+                                                const at::Tensor& sin,
+                                                double eps) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  RECORD_FUNCTION("rpu::qwen_drive_planner_rms_rotary", {});
+  using Vec = at::vec::Vectorized<float>;
+  constexpr int64_t lanes = Vec::size(), channels = 256;
+  for (const auto& tensor : {rows, weight, cos, sin}) {
+    TORCH_CHECK(tensor.device().is_cpu() && tensor.layout() == at::kStrided &&
+                    tensor.scalar_type() == at::kFloat,
+                "Planner RMS/rotary requires FP32 CPU operands");
+  }
+  TORCH_CHECK(rows.dim() == 4 && rows.size(3) == channels && rows.stride(3) == 1 &&
+                  weight.sizes() == at::IntArrayRef({channels}) && weight.is_contiguous() &&
+                  cos.dim() == 4 && cos.size(0) == rows.size(0) && cos.size(1) == rows.size(1) &&
+                  cos.size(2) == 1 && cos.size(3) > 0 && cos.size(3) <= channels &&
+                  cos.size(3) % (2 * lanes) == 0 &&
+                  cos.sizes() == sin.sizes() && cos.is_contiguous() && sin.is_contiguous(),
+              "Planner RMS/rotary shape or layout mismatch");
+  auto inverse = rows.pow(2).mean(-1, true).add_(eps).rsqrt_().contiguous();
+  auto output = at::empty(rows.sizes(), rows.options());
+  const auto* data = rows.const_data_ptr<float>();
+  const auto* gamma = weight.const_data_ptr<float>();
+  const auto* scales = inverse.const_data_ptr<float>();
+  const auto* cos_data = cos.const_data_ptr<float>();
+  const auto* sin_data = sin.const_data_ptr<float>();
+  auto* dest = output.mutable_data_ptr<float>();
+  const auto length = rows.size(1);
+  const auto heads = rows.size(2);
+  const auto dim = cos.size(3);
+  const auto half = dim / 2;
+  const auto rotated_rows = rows.numel() / channels;
+  at::parallel_for(0, rotated_rows, 32, [&](int64_t begin, int64_t end) {
+    for (auto index = begin; index < end; ++index) {
+      const auto token = index / heads;
+      const auto* src = data + (token / length) * rows.stride(0) +
+          (token % length) * rows.stride(1) + (index % heads) * rows.stride(2);
+      auto* out = dest + index * channels;
+      const auto* c = cos_data + token * dim;
+      const auto* s = sin_data + token * dim;
+      const Vec inv(scales[index]);
+      for (int64_t j = 0; j < half; j += lanes) {
+        const auto low = (Vec::loadu(src + j) * inv) * Vec::loadu(gamma + j);
+        const auto high = (Vec::loadu(src + j + half) * inv) * Vec::loadu(gamma + j + half);
+        (low * Vec::loadu(c + j) + high.neg() * Vec::loadu(s + j)).store(out + j);
+        (high * Vec::loadu(c + j + half) + low * Vec::loadu(s + j + half)).store(out + j + half);
+      }
+      for (int64_t j = dim; j < channels; j += lanes) {
+        ((Vec::loadu(src + j) * inv) * Vec::loadu(gamma + j)).store(out + j);
+      }
+    }
+  });
+  return output;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+
 static void qwen_drive_planner_pack_suffix(const at::Tensor& query,
                                           const at::Tensor& key,
                                           const at::Tensor& value,
@@ -198,6 +266,8 @@ TORCH_LIBRARY_FRAGMENT(rpu, m) {
         TORCH_FN(qwen_drive_planner_attention_out));
   m.def("qwen_drive_planner_pack_suffix(Tensor query, Tensor key, Tensor value, Tensor(a!) packed_query, Tensor(b!) packed_key, Tensor(c!) packed_value, int prefix_rows) -> ()",
         TORCH_FN(qwen_drive_planner_pack_suffix));
+  m.def("qwen_drive_planner_rms_rotary(Tensor rows, Tensor weight, Tensor cos, Tensor sin, float eps) -> Tensor",
+        TORCH_FN(qwen_drive_planner_rms_rotary));
 }
 
 at::Tensor rpu_temporal_sdpa_composite_test(

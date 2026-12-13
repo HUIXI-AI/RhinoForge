@@ -23,6 +23,9 @@ PyTorch 后端中提供模型适配器、融合模型运行时、图捕获与重
 使用[运行时资产指南](docs/runtime_assets.zh.md)指定的正式版组件。版本规则见[发布流程](docs/release_policy.md)。更新范围见[发行说明](CHANGELOG.md)，
 已有环境请先阅读[升级指南](docs/upgrading_1_2.zh.md)。
 
+当前稳定版是 **v1.3.0**（分支 `release/1.3`），与 `main` 的代码相同。`main` 在 2.0.0 发布前不再更新。
+2.0.0 是一次不兼容的重构，届时提供升级说明。
+
 ## 主要能力
 
 - **PyTorch 集成：** 通过标准自定义设备路径和 `torch.rpu` API 使用设备。

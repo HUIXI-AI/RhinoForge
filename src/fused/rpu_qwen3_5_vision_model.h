@@ -353,11 +353,11 @@ private:
     bool g05_qkv_spm_available_ = false;
     bool g05_qkv_linear_available_ = false;
     bool g05_w8a16_ = false;
-    bool is_g05_qkv_spm_profile() const;
-    bool use_g05_qkv_spm_layout(const LayoutContext& layout) const;
-    bool g05_qkv_spm_schedule(const FmbThreeStageChunkPlan& plan) const;
-    std::vector<int64_t> g05_qkv_spm_arguments() const;
-    bool consume_g05_qkv_spm_transport(const ChunkInfo& chunk, bool compute);
+    int64_t qkv_spm_profile_rows() const;
+    bool use_qkv_spm_layout(const LayoutContext& layout) const;
+    bool qkv_spm_schedule(const FmbThreeStageChunkPlan& plan) const;
+    std::vector<int64_t> qkv_spm_arguments() const;
+    bool consume_qkv_spm_transport(const ChunkInfo& chunk, bool compute);
     std::vector<int64_t> g05_qkv_linear_arguments() const;
     bool consume_g05_qkv_linear(const ChunkInfo& chunk, bool carry_qkv);
 

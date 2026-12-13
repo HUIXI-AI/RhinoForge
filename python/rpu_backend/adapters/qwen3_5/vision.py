@@ -2364,6 +2364,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     cache = self._rpu_vision_kv_cache
     fusion_target = kwargs.pop("_rpu_fusion_target", None)
     fusion_run_starts = kwargs.pop("_rpu_fusion_run_starts", None)
+    device_fusion_source = kwargs.pop("_rpu_fusion_device_input", False)
     temporal_num_frames = int(kwargs.pop("_rpu_temporal_num_frames", 1))
     camera_batch_count = int(kwargs.pop("_rpu_camera_batch_count", 1))
     if temporal_num_frames < 1:
@@ -2641,15 +2642,22 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
             step0_pos_i = step0_pos_all[i]
         else:
             step0_pos_i = step0_pos_all.narrow(0, offset, n_i)
+        fusion_rows = (
+            list(fusion_run_starts) if direct_fusion and camera_batch_count in (2, 3)
+            else [fusion_run_starts[i]] if direct_fusion else []
+        )
+        merge_target = fusion_target
+        if device_fusion_source and direct_fusion and camera_batch_count == 1:
+            # Device embedding has already published the text rows. Limit the
+            # native cache acquire to the rows this merger will overwrite.
+            merge_target = fusion_target.narrow(
+                1, fusion_rows[0], output_patches // spatial_merge_size**2
+            )
+            fusion_rows = [0]
         op_args = (
             handle, embed_i_3d, k_caches, v_caches, n_i,
             step0_pos_i,
-            fusion_target if direct_fusion else None,
-            (
-                [int(x) for x in fusion_run_starts]
-                if direct_fusion and camera_batch_count in (2, 3)
-                else [int(fusion_run_starts[i])] if direct_fusion else []
-            ),
+            merge_target, fusion_rows,
             temporal_num_frames,
             camera_batch_count,
             int(plan_metadata["stage_plan_fingerprint_hi"]),
@@ -3030,7 +3038,8 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
             vision_model(
                 pixel_values.type(vision_model.dtype), grid_thw=image_grid_thw,
                 return_dict=True, _rpu_fusion_target=hidden,
-                _rpu_fusion_run_starts=run_starts)
+                _rpu_fusion_run_starts=run_starts,
+                **({"_rpu_fusion_device_input": True} if _require_device_fusion else {}))
     else:
         with torch.no_grad():
             image_outputs = fusion.get_image_features(

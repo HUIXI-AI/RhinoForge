@@ -1927,7 +1927,7 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
         if (chunk.idx == 0) emit_temporal_layer(layer_idx);
         return;
     }
-    const bool carry_qkv = consume_g05_qkv_spm_transport(chunk, false);
+    const bool carry_qkv = consume_qkv_spm_transport(chunk, false);
     const bool combined_qkv = consume_g05_qkv_linear(chunk, carry_qkv);
     const auto& lw = layer_weights_[layer_idx];
     int64_t seq_len = chunk.len;
@@ -2087,7 +2087,7 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
     if (is_g05_k1_b3_profile()) { emit_g05_k1_b3_layer(layer_idx,chunk); return; }
     if (is_g05_k1_camera_group_profile()) { emit_g05_k1_camera_group_layer(layer_idx,chunk); return; }
     if (current_temporal_num_frames_ > 1) return;
-    const bool carry_qkv = consume_g05_qkv_spm_transport(chunk, true);
+    const bool carry_qkv = consume_qkv_spm_transport(chunk, true);
     const auto& lw = layer_weights_[layer_idx];
     int64_t seq_len = chunk.len;
     int64_t h = hidden_size();
@@ -2312,7 +2312,7 @@ std::vector<BufferDecl> Qwen3_5VisionModel::declare_buffers(const LayoutContext&
     const bool raw_spm = ctx.attention_policy ==
         AttentionExecutionPolicy::SPM_KV_BY_MHA;
 
-    const bool carry_qkv = use_g05_qkv_spm_layout(ctx);
+    const bool carry_qkv = use_qkv_spm_layout(ctx);
     int64_t res  = A(cs * h * DWIDTH);
     int64_t qkv  = A(cs * local_q_dim * DWIDTH);
     int64_t raw_kv = A(Align(cs, static_cast<int64_t>(16)) *
@@ -2612,59 +2612,72 @@ void Qwen3_5VisionModel::consume_g05_high_precision_merger_activation(
         1, 0, g05_high_precision_merger_arguments(rows), invocation);
 }
 
-bool Qwen3_5VisionModel::is_g05_qkv_spm_profile() const {
-    return g05_qkv_spm_available_ && is_g05_k1_fast_replay_profile() &&
-        !z2_bound_ && !get_debug_export() && current_temporal_num_frames_ == 1 &&
-        current_camera_batch_count_ == 1 && !current_compact_step0_ &&
-        current_output_patches_ == 256;
+int64_t Qwen3_5VisionModel::qkv_spm_profile_rows() const {
+    if (!g05_qkv_spm_available_ || z2_bound_ || get_debug_export() ||
+        current_temporal_num_frames_ != 1 || current_camera_batch_count_ != 1 ||
+        current_compact_step0_) return 0;
+    if (current_output_patches_ == 256 && is_g05_k1_fast_replay_profile())
+        return 256;
+    // Qwen-Drive history images already use raw SPM attention in one chunk.
+    // Preserve the Q allocation through the compute phase so K, V and Q can
+    // all stay on chip. The dedicated G05 QKV projection still requires M256.
+    if (current_output_patches_ == 624 && out_hidden_size_ == 2560 &&
+        g05_w8a16_ && !linear_acc32_ && has_step0_ && has_merger_)
+        return 624;
+    return 0;
 }
 
-bool Qwen3_5VisionModel::use_g05_qkv_spm_layout(const LayoutContext& layout) const {
-    return is_g05_qkv_spm_profile() &&
+bool Qwen3_5VisionModel::use_qkv_spm_layout(const LayoutContext& layout) const {
+    const int64_t rows = qkv_spm_profile_rows();
+    return rows > 0 &&
         layout.attention_policy == AttentionExecutionPolicy::SPM_KV_BY_MHA &&
         layout.batch_size == 1 && !layout.is_causal && !layout.use_attn_mask &&
-        layout.chunk_size == 256 && layout.effective_kv_cs() == 256 &&
-        layout.max_kv_seq_len == 256;
+        layout.chunk_size == rows && layout.effective_kv_cs() == rows &&
+        layout.max_kv_seq_len == rows;
 }
 
-bool Qwen3_5VisionModel::g05_qkv_spm_schedule(const FmbThreeStageChunkPlan& plan) const {
+bool Qwen3_5VisionModel::qkv_spm_schedule(const FmbThreeStageChunkPlan& plan) const {
+    const int64_t rows = qkv_spm_profile_rows();
     if (plan.chunk_mode != ChunkMode::KV_FIRST || plan.spans.size() != 1 ||
-        plan.spans.front().offset != 0 || plan.spans.front().len != 256 ||
+        !rows || plan.spans.front().offset != 0 || plan.spans.front().len != rows ||
         plan.spans.front().group_id != 0 || plan.qkv.chunks.size() != 1 ||
         plan.compute.chunks.size() != 1) return false;
     for (const auto* stage : {&plan.qkv, &plan.compute}) {
         const auto& chunk = stage->chunks.front();
-        if (chunk.idx != 0 || chunk.offset != 0 || chunk.len != 256 ||
-            chunk.kv_seq_len != 256) return false;
+        if (chunk.idx != 0 || chunk.offset != 0 || chunk.len != rows ||
+            chunk.kv_seq_len != rows) return false;
     }
     return true;
 }
 
-std::vector<int64_t> Qwen3_5VisionModel::g05_qkv_spm_arguments() const {
+std::vector<int64_t> Qwen3_5VisionModel::qkv_spm_arguments() const {
     // Version, physical/logical rows, H/Q/KV/D, TP, Q bytes/core, Q alias,
     // KV transport flag, single QKV/compute chunk and position.
-    return {1,256,256,1024,16,16,64,8,65536,1,G05_VISION_KV_RAW_SPM_ONLY,1,1,0};
+    const int64_t rows = qkv_spm_profile_rows();
+    return {1, rows, rows, 1024, 16, 16, 64, 8, rows * 256,
+            1, G05_VISION_KV_RAW_SPM_ONLY, 1, 1, 0};
 }
 
-bool Qwen3_5VisionModel::consume_g05_qkv_spm_transport(
+bool Qwen3_5VisionModel::consume_qkv_spm_transport(
     const ChunkInfo& chunk, bool compute) {
-    if (!is_g05_qkv_spm_profile() || ctx().attention_policy !=
+    const int64_t rows = qkv_spm_profile_rows();
+    if (!rows || ctx().attention_policy !=
             AttentionExecutionPolicy::SPM_KV_BY_MHA) return false;
     TORCH_CHECK(ctx().has_complete_physical_manifest() &&
-        g05_qkv_spm_schedule(ctx().stage_plan) && ctx().position == 0 &&
-        ctx().seq_len == 256 && ctx().batch_size == 1 && !ctx().is_causal &&
+        qkv_spm_schedule(ctx().stage_plan) && ctx().position == 0 &&
+        ctx().seq_len == rows && ctx().batch_size == 1 && !ctx().is_causal &&
         !ctx().attention_mask.has_value() && chunk.idx == 0 && chunk.offset == 0 &&
-        chunk.len == 256 && chunk.kv_seq_len == 256 &&
+        chunk.len == rows && chunk.kv_seq_len == rows &&
         addr(0, "q") == addr(0, "q_comp"),
-        "G05 QKV SPM transport requires its exact COMPLETE schedule and live Q alias");
+        "Vision QKV SPM transport requires its exact COMPLETE schedule and live Q alias");
     // Validate both transport intents before either callback emits DMA/kernels.
     const auto& kv = ctx().find_physical_route(
         FmbRouteFamily::KV_INSERT, QWEN35_VISION_KV_SITE, 0);
     TORCH_CHECK(kv.flags == G05_VISION_KV_RAW_SPM_ONLY,
-                "G05 QKV SPM transport lost its raw-SPM-only KV intent");
+                "Vision QKV SPM transport lost its raw-SPM-only KV intent");
     ctx().consume_physical_route(FmbRouteFamily::GRAPH_SCHEDULE,
         G05_VISION_QKV_SPM_TRANSPORT_SITE, 1, 0,
-        g05_qkv_spm_arguments(), compute ? 1 : 0);
+        qkv_spm_arguments(), compute ? 1 : 0);
     return true;
 }
 
@@ -2678,9 +2691,9 @@ std::vector<int64_t> Qwen3_5VisionModel::g05_qkv_linear_arguments() const {
 
 bool Qwen3_5VisionModel::consume_g05_qkv_linear(
     const ChunkInfo& chunk, bool carry_qkv) {
-    if (!g05_qkv_linear_available_ || !carry_qkv) return false;
-    TORCH_CHECK(is_g05_qkv_spm_profile() && ctx().has_complete_physical_manifest() &&
-        g05_qkv_spm_schedule(ctx().stage_plan) && chunk.idx == 0 &&
+    if (!g05_qkv_linear_available_ || !carry_qkv || chunk.len != 256) return false;
+    TORCH_CHECK(qkv_spm_profile_rows() == 256 && ctx().has_complete_physical_manifest() &&
+        qkv_spm_schedule(ctx().stage_plan) && chunk.idx == 0 &&
         chunk.offset == 0 && chunk.len == 256 && chunk.kv_seq_len == 256,
         "G05 Vision QKV Linear requires its exact COMPLETE raw-SPM schedule");
     ctx().consume_physical_route(FmbRouteFamily::LINEAR,
@@ -3377,9 +3390,9 @@ Qwen3_5VisionModel::physical_manifest_for_candidate(
             AttentionExecutionPolicy::SPM_KV_BY_MHA &&
         raw_eligible;
 
-    const bool carry_qkv = raw_spm && use_g05_qkv_spm_layout(layout) &&
-        physical_len == 256 && logical_len == 256 && position == 0 &&
-        g05_qkv_spm_schedule(plan);
+    const bool carry_qkv = raw_spm && use_qkv_spm_layout(layout) &&
+        physical_len == logical_len && position == 0 &&
+        qkv_spm_schedule(plan);
     auto append_kv_route = [&](int64_t site_id, int64_t invocation,
                                int64_t insert_position, int64_t rows,
                                int num_cores, int64_t num_heads,
@@ -3636,7 +3649,7 @@ Qwen3_5VisionModel::physical_manifest_for_candidate(
             }
         }
         for (const ChunkInfo& chunk : plan.qkv.chunks) {
-            if (carry_qkv && g05_qkv_linear_available_) {
+            if (carry_qkv && chunk.len == 256 && g05_qkv_linear_available_) {
                 append_route(FmbRouteFamily::LINEAR,
                              g05_w8a16_ ? G05_VISION_QKV_W8_LINEAR_SITE : G05_VISION_QKV_LINEAR_SITE,
                              1, chunk.idx, g05_qkv_linear_arguments());
@@ -3664,7 +3677,7 @@ Qwen3_5VisionModel::physical_manifest_for_candidate(
                 for (int phase : {0,1}) {
                     append_route(FmbRouteFamily::GRAPH_SCHEDULE,
                         G05_VISION_QKV_SPM_TRANSPORT_SITE, 1, phase,
-                        g05_qkv_spm_arguments());
+                        qkv_spm_arguments());
                 }
             }
         }

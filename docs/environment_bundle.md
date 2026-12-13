@@ -14,7 +14,7 @@ source binding and maintenance; it does not introduce a separate developer envir
 | Board platform | OS, kernel, driver, complete SDK including user-space libraries, permissions | Platform provider |
 | Dependency environment | Python, third-party dependencies, build/development and media tools | GitHub Releases |
 | RhinoForge | Git history, source, examples, documentation; native extension built locally | GitHub tag/commit checkout and local build |
-| Runtime assets | Rhino Launch development package, main/DDR-expansion operators and sidecars | Separate delivery under the provider's terms |
+| Runtime assets | Rhino Launch development package, main/DDR-expansion operators and sidecars | Requested from business; separate delivery under the provider's terms |
 
 Model weights, inputs and model-specific external source remain separate.
 The public dependency archive excludes RF source, wheels, installed `rhinoforge` /

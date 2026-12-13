@@ -107,7 +107,7 @@ source model 与 converter version 以便复现。
 - 由 `RPU_KERNEL_LIB_PATH` 选择的匹配主算子资产与扩展算子资产，以及相邻的 `.kernels` 清单；
 - 匹配的板卡 SDK/runtime，按平台安装说明配置。
 
-这些组件均不存放在仓库、source archive 或 Python 包中。请向运行时提供方获取与源码
-版本匹配的资产，并核对其提供的校验值。构建和运行时应
+这些组件均不存放在仓库、source archive 或 Python 包中。请联系商务 business@rhino.auto 获取与源码
+版本匹配的资产，并核对随资产提供的校验值。构建和运行时应
 使用一致的 Launch 路径。所需能力、路径配置和算子清单检查见
 [外部运行时资产](runtime_assets.zh.md)。

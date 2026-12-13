@@ -15,6 +15,13 @@ _LAB_SUBNET_PREFIX = r"\.".join(("10", "10"))
 _WORKSTATION_PREFIX = "h" + "x"
 _NAS_PREFIX = "-".join(("rpu", "nas"))
 _CORP_DOMAIN = r"\.".join(("rhino", "auto"))
+# Published contact addresses at the corporate domain. Every other address there stays forbidden.
+_PUBLIC_CONTACTS = ("business@" + ".".join(("rhino", "auto")),)
+_PUBLIC_CONTACT_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])(?:" + "|".join(re.escape(contact) for contact in _PUBLIC_CONTACTS)
+    + r")(?!\.?[A-Za-z0-9-])",
+    re.IGNORECASE,
+)
 _NFS_MOUNT = "/" + "-".join(("nfs3", "sh"))
 _PLANNING_DIR = r"\." + "planning" + "/"
 _AGENT_THREAD = "codex" + r"[\s_-]+" + "thread"
@@ -65,8 +72,9 @@ def scan_text(text: str) -> list[tuple[int, str, str, str]]:
     """Return [(lineno, rule_id, reason, snippet)] for forbidden matches in `text`."""
     hits: list[tuple[int, str, str, str]] = []
     for lineno, line in enumerate(text.splitlines(), 1):
+        candidate = _PUBLIC_CONTACT_RE.sub("", line)
         for rule_id, pattern, reason in FORBIDDEN_PATTERNS:
-            if pattern.search(line):
+            if pattern.search(candidate):
                 hits.append((lineno, rule_id, reason, line.strip()[:120]))
                 break
     return hits
@@ -116,6 +124,8 @@ def _self_test() -> int:
         ("host " + "-".join(("hx", "OptiPlex", "7090")), "internal_hostname"),
         ("storage " + "-".join(("rpu", "nas", "02")), "internal_hostname"),
         ("Author: User <user@" + ".".join(("rhino", "auto")) + ">", "internal_email"),
+        ("mail notbusiness@" + ".".join(("rhino", "auto")), "internal_email"),
+        ("mail business@" + ".".join(("rhino", "auto", "example")), "internal_email"),
         ("export PATH=/" + "-".join(("nfs3", "sh")) + "/miniconda3/bin:$PATH", "internal_nfs_path"),
         ("see ." + "planning/ROADMAP.md for notes", "planning_directory"),
         ("see " + " ".join(("codex", "thread")) + " 0195f2c4-1111-2222-3333-444455556666", "agent_thread_id"),
@@ -126,6 +136,7 @@ def _self_test() -> int:
         "version = '1.10.10.2.0'",
         "offset = hx - 1",
         "Author: Contributor <contributor@example.com>",
+        "Runtime assets: contact business@" + ".".join(("rhino", "auto")) + ".",
         "cache_dir = '/var/cache/models'",
         "doc = 'docs/planning/overview.md'",
         "# codex round-2 review note",

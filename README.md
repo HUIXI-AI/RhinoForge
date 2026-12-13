@@ -17,8 +17,7 @@ RhinoForge 将 Rhino RPU 接入为 `torch.rpu`。项目在同一个
 PyTorch 后端中提供模型适配器、融合模型运行时、图捕获与重放、SPM 内存管理、
 多核执行、离线量化和模型移植模板。
 
-发行包名为 `rhinoforge`，Python 导入名仍为 `rpu_backend`。RhinoForge 仅支持
-推理，不支持训练和微调。
+发行包名为 `rhinoforge`，Python 导入名仍为 `rpu_backend`。
 
 当前源码版本为 **v1.3.0.dev0**（开发版），依赖已归档的 **Rhino Launch v1.2.0**；
 使用[运行时资产指南](docs/runtime_assets.zh.md)指定的正式版组件。版本规则见[发布流程](docs/release_policy.md)。更新范围见[发行说明](CHANGELOG.md)，
@@ -84,6 +83,11 @@ SDK、运行资产和模型仍单独准备。推荐 SDK 版本和平台适配要
 | 离线量化 | [量化](docs/quantization.zh.md) |
 | 报告安全问题 | [安全策略](SECURITY.md) |
 | 参与贡献 | [贡献指南](CONTRIBUTING.md) |
+
+## 获取与支持
+
+- 运行时资产（Rhino Launch 与算子库）、R1 SDK 和硬件产品：联系商务 business@rhino.auto。
+- 技术问题与缺陷：在本仓库提交 Issue。
 
 ## 许可证
 

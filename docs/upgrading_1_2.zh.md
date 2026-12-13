@@ -10,8 +10,8 @@
 1. 按[入门指南](getting_started.zh.md)创建新的 Python 3.12 Conda 环境。
    [pyproject.toml](../pyproject.toml)固定 PyTorch 2.10.0 和 Transformers 5.3.0；
    按模型选择 `vision`、`vla` 或 `audio` 可选依赖。
-2. 从[资产申请入口](runtime_assets.zh.md#申请运行时资产)获取
-   `RhinoForge-runtime-v1.2.0.tar.gz` 及校验和。核对归档，保留 main、DDR-expansion
+2. 联系商务获取 `RhinoForge-runtime-v1.2.0.tar.gz` 及校验和，见
+   [申请运行时资产](runtime_assets.zh.md#申请运行时资产)。核对归档，保留 main、DDR-expansion
    两份资产及各自清单。Rhino Launch 同样使用 `1.2.0`；组件修订见
    [依赖清单](../release/runtime-dependencies.json)。
 3. 更新 `RHINO_LAUNCH_ROOT`、`RPU_KERNEL_LIB_PATH` 和

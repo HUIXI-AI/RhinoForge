@@ -19,8 +19,7 @@ management, multi-core execution, offline quantization, and a model-porting
 template in one PyTorch backend.
 
 The distribution name is `rhinoforge`; the Python import remains
-`rpu_backend`. RhinoForge is inference-only and does not support training or
-fine-tuning.
+`rpu_backend`.
 
 This source tree targets **v1.3.0.dev0** and depends on archived **Rhino Launch v1.2.0**.
 Use the published components specified in the [runtime asset guide](docs/runtime_assets.md).
@@ -97,6 +96,11 @@ source-version compatibility.
 | Offline quantization | [Quantization](docs/quantization.md) |
 | Report a vulnerability | [Security policy](SECURITY.md) |
 | Contribute | [Contributing](CONTRIBUTING.md) |
+
+## Access and support
+
+- Runtime assets (Rhino Launch and the operator libraries), the R1 SDK and hardware products: contact business@rhino.auto.
+- Technical questions and defects: open an issue in this repository.
 
 ## License
 

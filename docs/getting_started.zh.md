@@ -19,6 +19,7 @@ Conda 环境替代：
 | RhinoForge 运行资产 | 与所选源码版本匹配的 Rhino Launch、main / DDR-expansion 算子资产、各自 `.kernels` 清单、SHA256 和分发条款 |
 | 运行约定 | 支持的 OS / 驱动 / SDK 组合，以及空闲检查、设备锁或调度器的使用方式 |
 
+上表各项联系商务 business@rhino.auto 申请。
 请先按平台交付说明完成系统、驱动和 SDK 的配置，并取得匹配的运行资产；具体资产
 身份和检查方法见[运行时资产说明](runtime_assets.zh.md)。本指南中的“从零构建”指
 新建应用环境并构建 RhinoForge，不包含裸板刷机、驱动安装或 SDK 适配。

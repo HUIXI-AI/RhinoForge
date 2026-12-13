@@ -1,6 +1,6 @@
 # RhinoForge agent guide
 
-RhinoForge is an inference-only PyTorch `PrivateUse1` backend exposed as
+RhinoForge is a PyTorch `PrivateUse1` backend exposed as
 `torch.rpu`. Its distribution name is `rhinoforge`; its Python package remains
 `rpu_backend`.
 

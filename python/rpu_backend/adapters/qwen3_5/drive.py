@@ -50,3 +50,27 @@ def load_drive_vlm(path, config, dtype, **kwargs):
     if any(info.values()) or model.get_input_embeddings().weight is not model.get_output_embeddings().weight:
         raise UnsupportedModelError(f"Qwen-Drive checkpoint does not match the tied Qwen3.5 backbone: {info}")
     return model.to(dtype=dtype).eval()
+
+
+def quantize_drive_text_w8a16(model):
+    """Prepare VLM projections from the original CPU checkpoint before upload."""
+    import torch
+    from rpu_backend.quant._common import quantize_linear_per_channel
+    from rpu_backend.quant.convert_qwen3_5 import DEFAULT_GROUP_SIZE, _quant_config
+
+    from .quant_scope import W8A16, resolve_quant_specs
+    from .text import _iter_text_projections, layer_types_to_is_full
+
+    if not getattr(model.config, "_rpu_qwen_drive_vlm", False):
+        raise UnsupportedModelError("W8A16 Direct Planner requires the original Qwen-Drive VLM")
+    is_full = layer_types_to_is_full(model.config)
+    quant = _quant_config(is_full, None, DEFAULT_GROUP_SIZE, "w8_main_w8_gdn")
+    specs = resolve_quant_specs(is_full, quant)
+    for linear, name in _iter_text_projections(model.model.language_model, is_full):
+        if specs[name].method != W8A16:
+            continue
+        weight, scale = quantize_linear_per_channel(linear.weight.detach())
+        linear.weight = torch.nn.Parameter(weight, requires_grad=False)
+        linear.register_buffer("weight_scale", scale)
+    model.config.quant_config = quant
+    model._qwen3_5_quant_config = quant

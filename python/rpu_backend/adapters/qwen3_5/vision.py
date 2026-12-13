@@ -1707,6 +1707,14 @@ def install_qwen3_5_vision_for_rpu(
         )
     if type(_g05_w8a16) is not bool:
         raise TypeError("_g05_w8a16 must be bool")
+    drive_w8a16 = getattr(getattr(model, "config", None), "_rpu_qwen_drive_vision_w8a16", False)
+    if drive_w8a16 and (
+            not getattr(model.config, "_rpu_qwen_drive_vlm", False)
+            or _allow_certified_g05_k1 or prepared_profile is not None or num_cores != 8
+            or tuple(getattr(config, key, None) for key in
+                     ("depth", "num_heads", "hidden_size", "intermediate_size", "out_hidden_size"))
+            != (24, 16, 1024, 4096, 2560)):
+        raise ValueError("Qwen-Drive W8 Vision requires the released eight-core tower")
     from rpu_backend.adapters.qwen3_5._g05_cold import normalize_math_precision, require_g05_high_math_native
 
     math_precision = normalize_math_precision(_g05_math_precision)
@@ -1726,6 +1734,9 @@ def install_qwen3_5_vision_for_rpu(
         execution_config, certified_g05=_allow_certified_g05_k1,
         prepared_profile=prepared_profile,
         g05_acc16_experiment=_g05_acc16_experiment, g05_w8a16=_g05_w8a16)
+    if drive_w8a16 and requested_acc32:
+        raise ValueError("Qwen-Drive W8 Vision requires ACC16")
+    w8a16 = _g05_w8a16 or drive_w8a16
     if num_cores != 8:
         for name in ("qwen3_5_vision_set_execution_cores", "qwen3_5_vision_get_execution_topology"):
             if not hasattr(torch.ops.rpu, name):
@@ -1755,7 +1766,7 @@ def install_qwen3_5_vision_for_rpu(
                     )
             if getattr(vision_model, "_rpu_vision_num_cores", 8) != num_cores:
                 raise RuntimeError("Qwen3.5 Vision core count is immutable after installation")
-            if getattr(vision_model, "_rpu_vision_w8a16", False) != _g05_w8a16:
+            if getattr(vision_model, "_rpu_vision_w8a16", False) != w8a16:
                 raise RuntimeError("Qwen3.5 Vision projection precision is immutable after installation")
             if getattr(vision_model, "_rpu_vision_math_precision", "base") != math_precision:
                 raise RuntimeError("Qwen3.5 Vision math precision is immutable after installation")
@@ -1821,7 +1832,7 @@ def install_qwen3_5_vision_for_rpu(
                     max_hw=max_hw,
                     max_seq_len=max_seq_len,
                     _allow_certified_g05_k1=_allow_certified_g05_k1,
-                    _g05_w8a16=_g05_w8a16,
+                    _g05_w8a16=w8a16,
                     _g05_acc16_experiment=_g05_acc16_experiment,
                     _g05_math_precision=math_precision,
                     num_cores=num_cores,
@@ -1984,9 +1995,10 @@ def _install_qwen3_5_vision_for_rpu_impl(
         execution_config, certified_g05=_allow_certified_g05_k1,
         prepared_profile=_prepared_profile,
         g05_acc16_experiment=_g05_acc16_experiment, g05_w8a16=_g05_w8a16)
-    if _g05_w8a16 and ((not linear_acc32 and not _g05_acc16_experiment) or ultra_erf or
+    drive_w8a16 = getattr(getattr(model, "config", None), "_rpu_qwen_drive_vision_w8a16", False)
+    if _g05_w8a16 and ((not linear_acc32 and not (_g05_acc16_experiment or drive_w8a16)) or ultra_erf or
             not hasattr(torch.ops.rpu, "qwen3_5_vision_set_weight_scales")):
-        raise RuntimeError("G05 W8 Vision requires its cold accumulation policy and native scale installation")
+        raise RuntimeError("W8 Vision requires its cold accumulation policy and native scale installation")
     set_moe_precision = getattr(torch.ops.rpu, "qwen3_5_vision_set_moe_precision", None)
     if _prepared_profile is not None and set_moe_precision is None:
         raise RuntimeError("Qwen3.5-MoE vision binary lacks qwen3_5_vision_set_moe_precision; rebuild before installing")
@@ -2574,10 +2586,25 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
 
     merged_per_image: list[torch.Tensor] = []
 
-    offset = 0
-    for i, ((grid_start, n_i, output_patches), vision_plan) in enumerate(
-        planned_groups
-    ):
+    group_offsets = [0]
+    for _, patch_count, _ in groups:
+        group_offsets.append(group_offsets[-1] + patch_count)
+    group_indices = range(len(planned_groups))
+    if (direct_fusion and graph_requests and camera_batch_count == 1
+            and temporal_num_frames == 1 and self.config.out_hidden_size == 2560
+            and all(
+                start + group[1] // spatial_merge_size**2 <= next_start
+                for group, start, next_start in zip(
+                    groups, fusion_run_starts, fusion_run_starts[1:]
+                )
+            )):
+        # The merger writes each image to its original token run. Dispatch equal
+        # graphs consecutively so a size change does not retire their queues
+        # between the current and history frame of every camera.
+        group_indices = sorted(group_indices, key=lambda i: graph_requests[i][0])
+    for i in group_indices:
+        (grid_start, n_i, output_patches), vision_plan = planned_groups[i]
+        offset = group_offsets[i]
         plan_metadata = dict(
             vision_plan.selected.stage_tuple.physical_metadata
         )
@@ -2730,7 +2757,6 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
             merged_i = torch.ops.rpu.qwen3_5_vision_get_merger_out(
                 handle)  # [1, n_i/sm², out_hidden] device fp16
             merged_per_image.append(merged_i.squeeze(0).clone())
-        offset += n_i
 
     # ----- Concatenate per-image outputs ----------------------------------
     if direct_fusion:

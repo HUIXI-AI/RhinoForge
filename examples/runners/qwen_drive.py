@@ -177,6 +177,8 @@ def main():
                         help="data/demo from the released Qwen-Drive source")
     parser.add_argument("--task", choices=("bev", "direct", "reasoning"), required=True)
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
+    parser.add_argument("--vlm-w8a16", action="store_true",
+                        help="pack Direct Planner VLM block projections in W8A16 at load time")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
     parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
     parser.add_argument("--planner-image-pixels", type=int,
@@ -212,6 +214,8 @@ def main():
         parser.error("warmup must be nonnegative, runs and threads must be positive")
     if args.task == "direct" and args.planner == "planner-rl":
         parser.error("the official RL planner is configured for reasoning")
+    if args.vlm_w8a16 and (args.task != "direct" or args.backbone != "rpu"):
+        parser.error("--vlm-w8a16 requires --task direct --backbone rpu")
     if "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling) and args.task != "bev":
         parser.error("RPU BEV head operators require --task bev")
     if args.planner_projection_attention != "cpu" and args.task == "bev":
@@ -283,7 +287,8 @@ def main():
 
     torch.set_num_threads(args.threads)
     max_seq_len = 8192
-    backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len)
+    backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len,
+                             vlm_w8a16=args.vlm_w8a16)
     planner = None
     prepare_inputs = None
     stage_timings = []
@@ -467,6 +472,8 @@ def main():
         else:
             report["projection_attention"] = args.planner_projection_attention
             report["planner_steps"] = args.planner_steps or planner.config.num_inference_steps
+            if args.vlm_w8a16:
+                report["vlm_block_precision"] = "w8a16"
             if args.planner_image_pixels is not None:
                 report["planner_image_pixels"] = args.planner_image_pixels
             stage_timings.extend(latency_timing(planner_head_times[args.warmup:],

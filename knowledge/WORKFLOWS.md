@@ -156,6 +156,12 @@ prepared queue when switching scene-cache groups or returning to the backbone.
 Verify changing input contents, replay counters, the graph-cache invariant,
 and fixed-seed trajectory parity with CPU FP32. [Qwen-Drive task runner](../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
 
+For the VLM performance comparison, use the same source checkpoint, raw camera
+frames and sampling steps. Compare the FP16 and optional W8A16 projection
+paths with separate Vision, text prefill and raw-scene-to-trajectory timings.
+Alternate requests and verify that reordered Vision dispatch preserves each
+camera's destination token run.
+
 ## Speech changes
 
 Start with the [Qwen3 speech guide](../docs/qwen3_audio.md) and retain these contracts:

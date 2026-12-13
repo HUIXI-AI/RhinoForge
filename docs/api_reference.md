@@ -273,6 +273,10 @@ For a performance comparison, `projection_attention_device="rpu-full"` uses
 device text embedding, device vision fusion, and retained text-prefill Graphs.
 It runs the 32-layer Planner, feature projections, coordinate transforms and Euler
 updates on the device. This profile uses FP16 activations throughout the Planner.
+For controlled Direct Planner performance evaluation,
+`load_backbone(..., device="rpu", vlm_w8a16=True)` packs the original checkpoint's
+Vision block and text projection weights into per-channel INT8 during loading.
+It retains FP16 activations and requires `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1`.
 
 ### Qwen3.5 27B
 

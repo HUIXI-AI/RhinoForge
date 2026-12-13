@@ -65,6 +65,7 @@ BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占�
 - Planner 使用 `--planner-projection-attention rpu`，在 RPU 执行规划专家的线性层和联合注意力。支持原生共享 DDR 投影的构建会复用 50 路点投影缓冲区，将输入直接转换到共享内存，并由各 RPU 核写回自己的输出列。每次规划上传一次场景 K/V，随后仅更新路点 K/V 和查询。注意力使用 Graph 重放，各步的调制投影提前批量计算。CPU 执行 FP32 归一化、调制应用和轨迹积分。
 - Direct Planner 可用 `--backbone rpu --planner-projection-attention rpu-resident`，每个采样步把前 23 层的投影、归一化、旋转位置编码、注意力和前馈合并成一张 RPU 图。后 9 层继续使用支持大范围 FP32 中间值的路径。该模式需要一条 50 路点轨迹和 RPU 场景缓存，FP16 常驻计算会带来数值差异。
 - 性能测试可选 `--backbone rpu --planner-projection-attention rpu-full`，启用 VLM 的 RPU 文本查表、视觉合并和文本预填充图快速重放。Planner 的 32 层、输出投影和 Euler 更新均在 RPU 执行。该模式会改变 FP16 数值结果。帧解码、输入准备和最终轨迹格式转换由主机完成。
+- Direct Planner 可在上述性能配置中设置 `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1` 并追加 `--vlm-w8a16`。加载原始 checkpoint 时，视觉 block 的投影和文本主投影转换为逐输出通道 INT8 权重，激活保持 FP16。采样步数和相机分辨率沿用原配置。该路径用于性能评估，轨迹可能与 FP16 VLM 有差异。
 
 启用这些开关后，报告中的任务头为 `cpu+rpu`。
 

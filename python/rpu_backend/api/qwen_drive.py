@@ -1,4 +1,5 @@
 """Qwen-Drive task heads using the separately released Qwen inference source."""
+import os
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial, wraps
 from pathlib import Path
@@ -10,7 +11,20 @@ from .conditional_generation import RPUModelForConditionalGeneration
 from .qwen3_5_cache import Qwen3_5Cache
 
 
-def load_backbone(checkpoint, device, max_seq_len):
+def load_backbone(checkpoint, device, max_seq_len, *, vlm_w8a16=False):
+    if vlm_w8a16:
+        if device != "rpu" or os.environ.get("QWEN3_5_QUANT_ALLOW_UNCERTIFIED") != "1":
+            raise ValueError("Qwen-Drive VLM W8A16 requires RPU and QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1")
+        if not hasattr(torch.ops.rpu, "qwen3_5_vision_set_weight_scales"):
+            raise RuntimeError("Qwen-Drive VLM W8A16 requires a runtime with Vision weight-scale support")
+        from rpu_backend.adapters.qwen3_5.drive import quantize_drive_text_w8a16
+
+        model = RPUModelForConditionalGeneration.from_pretrained(
+            checkpoint, device="cpu", max_seq_len=max_seq_len, local_files_only=True,
+        )
+        quantize_drive_text_w8a16(model)
+        model.config._rpu_qwen_drive_vision_w8a16 = True
+        return model.to("rpu")
     if device == "rpu":
         return RPUModelForConditionalGeneration.from_pretrained(
             checkpoint, device="rpu", max_seq_len=max_seq_len, local_files_only=True,

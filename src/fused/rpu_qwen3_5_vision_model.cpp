@@ -3186,13 +3186,22 @@ ModelStaticConfig Qwen3_5VisionModel::static_config() {
         !z2_bound_ && !get_debug_export() && current_temporal_num_frames_ == 1 &&
         current_camera_batch_count_ == 1 && !current_compact_step0_ &&
         current_output_patches_ == 256;
+    const bool drive_fast_replay = !z2_bound_ && !get_debug_export() &&
+        !has_temporal_ && !current_compact_step0_ &&
+        current_temporal_num_frames_ == 1 && current_camera_batch_count_ == 1 &&
+        has_step0_ && has_merger_ && merger_wrote_fusion_target_ &&
+        out_hidden_size_ == 2560 && hidden_size() == 1024 &&
+        num_layers() == 24 && num_cores() == 8;
     // forward_impl refreshes/retains pixel, position and merger destination
     // bases before run_all_layers. The retained graph executes its recorded
     // preloads, STEP0, tower and merger even when their host emission is skipped.
     // FMB permits the skip only on REPLAY with the matching physical manifest;
     // standalone output cloning remains after capture in the Python caller.
-    cfg.fast_replay_skip_layer_loop = has_temporal_ || g05_k1_fast_replay || is_g05_k1_b3_profile() || is_g05_k1_camera_group_profile();
-    cfg.fast_replay_skip_preload = has_temporal_ || g05_k1_fast_replay || is_g05_k1_b3_profile() || is_g05_k1_camera_group_profile();
+    const bool fast_replay = has_temporal_ || g05_k1_fast_replay ||
+        drive_fast_replay || is_g05_k1_b3_profile() ||
+        is_g05_k1_camera_group_profile();
+    cfg.fast_replay_skip_layer_loop = fast_replay;
+    cfg.fast_replay_skip_preload = fast_replay;
 
     // KV_FIRST 双向分块两相（照 rpu_gemma_model.cpp）：Phase1 把全量 KV 插满 + 存 rope 后 Q，
     // Phase2 逐 query chunk 对全量 KV 做 SDPA + MLP。

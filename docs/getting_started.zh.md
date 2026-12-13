@@ -157,7 +157,7 @@ printf '#include <optional>\nint main() { std::optional<int> x{1}; return *x - 1
 
 按[运行时校验及双层解包](runtime_assets.zh.md#配置路径)设置 `RHINO_LAUNCH_ROOT`、
 `RPU_KERNEL_LIB_PATH`、`RPU_KERNEL_LIB_PATH_EXPANSION` 以及所选 Launch/SDK 的动态库
-路径。当前 `1.3.0.dev0` 源码使用[依赖清单](../release/runtime-dependencies.json)
+路径。当前 `1.3.0` 源码使用[依赖清单](../release/runtime-dependencies.json)
 固定的 sanitized **Release Launch 1.2.0**，不要按 RhinoForge 版本号选择同名开发包。
 校验两份算子资产及各自相邻的 `.kernels` 文件，再完成提供方的
 [SDK 与设备权限检查](runtime_assets.zh.md#板卡-sdk-与设备权限)。

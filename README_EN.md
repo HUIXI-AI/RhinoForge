@@ -21,7 +21,7 @@ template in one PyTorch backend.
 The distribution name is `rhinoforge`; the Python import remains
 `rpu_backend`.
 
-This source tree targets **v1.3.0.dev0** and depends on archived **Rhino Launch v1.2.0**.
+This source tree targets **v1.3.0** and depends on archived **Rhino Launch v1.2.0**.
 Use the published components specified in the [runtime asset guide](docs/runtime_assets.md).
 See the [release policy](docs/release_policy.md), [changelog](CHANGELOG.md)
 and [upgrade guide](docs/upgrading_1_2.md) before updating an existing installation.

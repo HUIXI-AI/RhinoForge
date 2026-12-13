@@ -1,6 +1,7 @@
 # Source history / 源码历史
 
-The current stable release is [v1.2.0](https://github.com/HUIXI-AI/RhinoForge/releases/tag/v1.2.0).
+The current stable release is [v1.3.0](https://github.com/HUIXI-AI/RhinoForge/releases/tag/v1.3.0);
+the previous one is [v1.2.0](https://github.com/HUIXI-AI/RhinoForge/releases/tag/v1.2.0).
 These earlier source records remain identifiable after retiring their temporary tags.
 
 | Record / 记录 | Archive date / 归档日期 | Source commit / 源码 commit |

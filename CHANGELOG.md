@@ -1,8 +1,8 @@
 # Changelog
 
-## v1.3.0.dev0
+## v1.3.0
 
-开发线已进入 1.3；当前仅提供源码。
+本版本只提供源码，配套 v1.2.0 的 Runtime/Launch 包。
 
 - 合并入门与开发安装文档，统一使用 Miniconda3 和 `RHINOFORGE_ENV`，补齐下载安装、环境创建、原生库构建与模型资产准备步骤。
 - 增加完整 Conda 环境包的制作、校验与部署工具，可包含默认依赖及 vision、vla、audio 扩展；运行资产继续遵循原有分发条款。
@@ -15,7 +15,7 @@
   与 2 CPU / 1 inter-op 线程的 T160 配置；loader 同时支持官方 checkpoint 省略未使用的 tied LM heads，
   无需更改 v1.2.0 Runtime/Launch 包。
 
-Development has moved to 1.3; this line currently provides source only.
+This release provides source only and uses the v1.2.0 Runtime/Launch package.
 
 - Unified installation and development instructions around Miniconda3 and `RHINOFORGE_ENV`, including installer download, environment creation, native builds and model asset preparation.
 - Added tools to create, verify and deploy complete Conda environments with default dependencies and optional vision, VLA and audio dependencies. Runtime assets retain their original distribution terms.

@@ -25,7 +25,7 @@ preconfigured board environment remain subject to their owners' security
 processes. A report that appears to belong elsewhere may be redirected without
 exposing its contents publicly.
 
-This source tree targets v1.2.0. Report issues against the exact
+This source tree targets v1.3.0. Report issues against the exact
 version or commit you use; support scope is recorded in published release notes.
 
 ## Trusted inputs

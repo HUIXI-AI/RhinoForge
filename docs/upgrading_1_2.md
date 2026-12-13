@@ -2,7 +2,7 @@
 
 [简体中文](upgrading_1_2.zh.md) | English
 
-The current release is `1.2.0`. See the [changelog](../CHANGELOG.md) for
+This guide describes the upgrade to `1.2.0`. See the [changelog](../CHANGELOG.md) for
 changes. The distribution is `rhinoforge`; Python uses `rpu_backend` and `torch.rpu`.
 
 ## Install

@@ -4,7 +4,7 @@ This directory contains the operator-manifest generator and provenance manifests
 for public model sources and weights. Runtime binaries, opaque operator payloads,
 and model checkpoints are distributed separately under their own terms.
 
-RhinoForge `1.3.0.dev0` depends on archived Rhino Launch `1.2.0` at
+RhinoForge `1.3.0` depends on archived Rhino Launch `1.2.0` at
 `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`, with CMake version `1.2.0` and ABI
 version `1`. Use the Launch package and two operator assets from the stable
 `RhinoForge-runtime-v1.2.0.tar.gz` distribution, as pinned in

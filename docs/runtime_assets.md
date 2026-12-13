@@ -10,7 +10,7 @@ OS/driver and complete SDK from the platform provider, and the matching Launch
 and operator assets, delivered separately, from business@rhino.auto. Follow each
 package's distribution terms and integrity instructions.
 
-This `1.3.0.dev0` development line depends on archived Rhino Launch **1.2.0**,
+RhinoForge `1.3.0` depends on archived Rhino Launch **1.2.0**,
 commit `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`, with CMake version `1.2.0` and
 ABI version `1`. Request the stable `RhinoForge-runtime-v1.2.0.tar.gz` and its
 `.tar.gz.sha256` from business@rhino.auto. Its Launch package directory is
@@ -24,7 +24,7 @@ See the [release policy](release_policy.md).
 
 Select the bundle by the dependency manifest in the checkout being built. A
 provider's development download page or a bundle README may describe an older
-source revision: `1.3.0.dev0` does not imply a Launch `1.3.0.dev0` dependency.
+source revision: RhinoForge `1.3.0` does not imply a Launch `1.3.0` dependency.
 For this source line, use the stable 1.2.0 identities above. Contact
 business@rhino.auto when a page conflicts with them; do not bypass CMake or asset identity checks.
 

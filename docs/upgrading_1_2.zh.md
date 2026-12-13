@@ -2,7 +2,7 @@
 
 简体中文 | [English](upgrading_1_2.md)
 
-当前正式版为 `1.2.0`，主要变化见[发行说明](../CHANGELOG.md)。
+本指南针对 `1.2.0`，主要变化见[发行说明](../CHANGELOG.md)。
 发行包名为 `rhinoforge`，Python 使用 `rpu_backend` 和 `torch.rpu`。
 
 ## 安装

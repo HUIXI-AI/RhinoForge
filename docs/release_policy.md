@@ -8,13 +8,14 @@ Package names retain their full version, including any development suffix.
 
 | Line | Version | Purpose |
 |---|---|---|
-| `main` | `1.3.0.dev0` | Next release development |
-| `release/1.2` | `1.2.0` | Current stable release |
-| `release/1.2` after release | `1.2.1` | Compatible fixes |
+| `release/1.3` | `1.3.0` | Current stable release (source only) |
+| `release/1.3` after release | `1.3.1` | Compatible fixes |
+| `release/1.2` | `1.2.0` | Previous stable release |
+| `main` | `1.3.0.dev0` | Unchanged until the 2.0.0 release |
 | Historical tags | Original version | Reproducible source and downloads |
 
 Cut the release branch before advancing `main`. Launch uses `develop` for its
-own development line. RhinoForge `main` currently retains archived Launch
+own development line. RhinoForge `1.3.0` retains archived Launch
 `1.2.0` at `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`, ABI `1`.
 Change that dependency only when adopting a new Launch revision, with the matching
 package and affected compatibility checks. Merge release fixes back into
@@ -69,8 +70,8 @@ dependency release.
 ## 中文说明
 
 RhinoForge 的 `VERSION` 决定自身发行版本，Rhino Launch 独立版本化并由依赖清单固定。
-`release/1.2` 发布正式版 `1.2.0`，`main` 开发 `1.3.0.dev0`，继续依赖已归档的
-Launch `1.2.0`（`3dd1b410f5f46373997fef3dfbf9b67eecec6a84`，ABI `1`）。
+`release/1.3` 发布正式版 `1.3.0`（仅源码），继续依赖已归档的
+Launch `1.2.0`（`3dd1b410f5f46373997fef3dfbf9b67eecec6a84`，ABI `1`）；`main` 在 2.0.0 发布前保持 `1.3.0.dev0`。
 RhinoForge 升版不要求 Launch 同步升版，也不改名或覆盖已发布的 runtime 包。
 Launch 自身的开发分支为 `develop`；采用新 Launch 提交时，单独更新依赖、获取配套包，
 并验证受影响的兼容性。兼容修复递增各自的补丁号，并合回开发分支。

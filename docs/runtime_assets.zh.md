@@ -7,7 +7,7 @@ RhinoForge 源码和 wheel 不包含 Rhino Launch 二进制、主算子资产与
 也不包含 RhinoForge 本身。RhinoForge 从 GitHub 获取，OS/驱动和完整 SDK 由平台方
 提供，匹配的 Launch 与算子资产联系商务申请、单独交付。各包按随包条款和完整性说明使用。
 
-当前 `1.3.0.dev0` 开发线依赖已归档的 **Rhino Launch 1.2.0**，
+RhinoForge `1.3.0` 依赖已归档的 **Rhino Launch 1.2.0**，
 commit 为 `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`，CMake 数值版本为 `1.2.0`，ABI 为 `1`。
 联系商务 business@rhino.auto 获取正式版 `RhinoForge-runtime-v1.2.0.tar.gz` 及其 `.tar.gz.sha256`。
 其中 Launch 开发包目录为 `rhino-launch-kernel-v1.2.0-linux-aarch64`，main 和
@@ -18,7 +18,7 @@ DDR-expansion 资产与[依赖清单](../release/runtime-dependencies.json)一�
 见[发布流程](release_policy.md)。
 
 按当前 checkout 的依赖清单选择资产。提供方的开发版下载页或包内 README
-可能描述旧源码：`1.3.0.dev0` 不意味着依赖 Launch `1.3.0.dev0`。
+可能描述旧源码：RhinoForge `1.3.0` 不意味着依赖 Launch `1.3.0`。
 本源码线使用上面标识的稳定 1.2.0 资产；页面不一致时联系商务确认，
 不要绕过 CMake 或资产身份检查。
 

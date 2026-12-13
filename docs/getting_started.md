@@ -172,7 +172,7 @@ settings alone do not establish that the compiler exists on this board.
 Follow [runtime verification and nested extraction](runtime_assets.md#configure-paths)
 to set `RHINO_LAUNCH_ROOT`, `RPU_KERNEL_LIB_PATH`,
 `RPU_KERNEL_LIB_PATH_EXPANSION` and the selected Launch/SDK library paths.
-Current `1.3.0.dev0` source requires the archived sanitized **Release Launch 1.2.0**
+Current `1.3.0` source requires the archived sanitized **Release Launch 1.2.0**
 pinned in [runtime-dependencies.json](../release/runtime-dependencies.json),
 not a same-version development package. Verify both operator assets and their
 adjacent `.kernels` files against that manifest. Complete the provider's

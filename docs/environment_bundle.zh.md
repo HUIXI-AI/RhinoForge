@@ -13,7 +13,7 @@
 | 平台基础环境 | 板卡 OS、内核、驱动、完整 SDK（含用户态库）及权限配置 | 平台方提供和维护 |
 | 依赖环境包 | Python、第三方运行依赖及构建、开发和音视频工具 | GitHub Releases |
 | RhinoForge | Git 历史、源码、示例、文档；在目标机编译的 native extension | 从 GitHub 检出指定 tag/commit，本地构建 |
-| 运行资产 | Rhino Launch 开发包、main / DDR-expansion 算子及相邻清单 | 按提供方条款单独交付 |
+| 运行资产 | Rhino Launch 开发包、main / DDR-expansion 算子及相邻清单 | 联系商务申请，按提供方条款单独交付 |
 
 模型权重、模型输入和模型专用的外部源码仍按各模型指南单独准备。
 公开依赖包不包含 RhinoForge 源码、wheel、已安装的 `rhinoforge` / `rpu_backend`

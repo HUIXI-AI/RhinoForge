@@ -26,6 +26,7 @@ combination; it is not a minimum-version claim or a guarantee for other SDK
 versions. Ask the platform provider to confirm the matching OS, kernel and
 driver. **Rhino Launch 1.2.0 is a separate runtime version, not the SDK version.**
 
+Contact business@rhino.auto to request these prerequisites.
 See [runtime assets and platform setup](runtime_assets.md). The platform supplies
 the complete SDK; we do not package SDK libraries. Rhino Launch and the operator
 assets are delivered separately from the public dependency environment, under

@@ -71,7 +71,7 @@ without exact public evidence.
 | Batch requirement beyond the profile | the reference forward requires more examples than the admitted public profile | Check the exact model entry and state/cache/output ownership. Generic batch submission does not widen a model profile. |
 | Different primary precision | checkpoint or reference requires a dtype outside the admitted profile, or profile inputs overflow at the selected dtype | Require a reviewed precision path and profile-specific numerical evidence; casting is not a correctness argument. |
 | Non-cache generation | generation disables or omits incremental state and recomputes a different forward lifecycle | Trace that lifecycle independently; do not reuse a cache-oriented route by approximation. |
-| Training or loss | backward, optimizer, gradient state, or a required training/loss return | Stop as Blocked: RhinoForge's public scope is inference only. |
+| Training or loss | backward, optimizer, gradient state, or a required training/loss return | Stop as Blocked. |
 
 ## Explicit CPU glue boundaries
 

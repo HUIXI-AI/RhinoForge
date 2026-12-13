@@ -122,8 +122,8 @@ Model assets do not replace the external runtime prerequisites:
   installation instructions.
 
 These components are not stored in this repository, a source archive, or a
-Python package. Obtain assets compatible with the source revision from the
-runtime provider and verify its supplied checksums. Package versions alone do
+Python package. Contact business@rhino.auto for assets compatible with the source
+revision and verify the checksums supplied with them. Package versions alone do
 not establish compatibility; keep build-time and run-time Launch paths
 consistent. Follow [External runtime assets](runtime_assets.md) for required
 capabilities, path configuration and operator-manifest checks.

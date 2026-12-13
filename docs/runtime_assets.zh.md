@@ -5,11 +5,11 @@
 RhinoForge 源码和 wheel 不包含 Rhino Launch 二进制、主算子资产与扩展算子资产、板卡 SDK 或
 模型权重。[公开依赖环境包](environment_bundle.zh.md)同样不包含这些组件，
 也不包含 RhinoForge 本身。RhinoForge 从 GitHub 获取，OS/驱动和完整 SDK 由平台方
-提供，匹配的 Launch 与算子资产仍单独交付。各包按随包条款和完整性说明使用。
+提供，匹配的 Launch 与算子资产联系商务申请、单独交付。各包按随包条款和完整性说明使用。
 
 当前 `1.3.0.dev0` 开发线依赖已归档的 **Rhino Launch 1.2.0**，
 commit 为 `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`，CMake 数值版本为 `1.2.0`，ABI 为 `1`。
-向提供方获取正式版 `RhinoForge-runtime-v1.2.0.tar.gz` 及其 `.tar.gz.sha256`。
+联系商务 business@rhino.auto 获取正式版 `RhinoForge-runtime-v1.2.0.tar.gz` 及其 `.tar.gz.sha256`。
 其中 Launch 开发包目录为 `rhino-launch-kernel-v1.2.0-linux-aarch64`，main 和
 DDR-expansion 资产与[依赖清单](../release/runtime-dependencies.json)一致，
 两份资产都需保留相邻的 `.ref.kernels` 清单。
@@ -19,14 +19,15 @@ DDR-expansion 资产与[依赖清单](../release/runtime-dependencies.json)一�
 
 按当前 checkout 的依赖清单选择资产。提供方的开发版下载页或包内 README
 可能描述旧源码：`1.3.0.dev0` 不意味着依赖 Launch `1.3.0.dev0`。
-本源码线使用上面标识的稳定 1.2.0 资产；页面不一致时向提供方申请修正文案，
+本源码线使用上面标识的稳定 1.2.0 资产；页面不一致时联系商务确认，
 不要绕过 CMake 或资产身份检查。
 
 ## 申请运行时资产
 
-可通过仓库 [GitHub Issues](https://github.com/HUIXI-AI/RhinoForge/issues/new) 提交资产申请，
-注明源码版本或 commit、板卡平台，以及所需 Launch、main 和 DDR-expansion 组件。
-公开 issue 中不附受限文件、凭据或本机信息；资产获取按提供方的分发条款办理。
+联系商务 business@rhino.auto 申请运行时资产，注明源码版本或 commit、板卡平台，以及所需
+Launch、main 和 DDR-expansion 组件；资产获取按提供方的分发条款办理。技术问题和缺陷在仓库
+[GitHub Issues](https://github.com/HUIXI-AI/RhinoForge/issues/new) 提交，公开 issue 中不附
+受限文件、凭据或本机信息。
 
 ## 必需组件
 
@@ -44,7 +45,7 @@ DDR-expansion 资产与[依赖清单](../release/runtime-dependencies.json)一�
 
 ## 配置路径
 
-从提供方的受控交付入口下载 `RhinoForge-runtime-v1.2.0.tar.gz` 和其 `.sha256`，
+从商务提供的交付入口下载 `RhinoForge-runtime-v1.2.0.tar.gz` 和其 `.sha256`，
 放入同一下载目录。以下命令校验并解开两层包；只解外层包并不会产生可安装的
 Launch 前缀。使用源码和 Python 环境之外的新目录，任何校验失败都应停止：
 
@@ -194,7 +195,7 @@ PY
 前检查格式和资产大小。这能发现元数据缺失及大小不匹配，但不能验证算子实现，也不
 替代提供方的完整性检查。
 
-缺少所需 kernel 时，向提供方获取匹配的公开模型算子资产。给清单加一个名称不会给
+缺少所需 kernel 时，联系商务获取匹配的公开模型算子资产。给清单加一个名称不会给
 资产增加实现。算子源码和资产内容不在本仓库中分发。
 
 ## 常见配置问题

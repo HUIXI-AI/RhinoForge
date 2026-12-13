@@ -10,8 +10,8 @@ changes. The distribution is `rhinoforge`; Python uses `rpu_backend` and `torch.
 1. Follow [Getting started](getting_started.md) in a fresh Python 3.12 Conda environment.
    [pyproject.toml](../pyproject.toml) pins PyTorch 2.10.0 and Transformers 5.3.0;
    select the `vision`, `vla` or `audio` extra for the models you use.
-2. Obtain `RhinoForge-runtime-v1.2.0.tar.gz` and its checksum from the
-   [asset request entry](runtime_assets.md#request-runtime-assets). Verify the
+2. Contact business for `RhinoForge-runtime-v1.2.0.tar.gz` and its checksum; see
+   [Request runtime assets](runtime_assets.md#request-runtime-assets). Verify the
    archive and keep both main and DDR-expansion assets with their sidecars.
    Rhino Launch uses the same `1.2.0` version. Exact component revisions are in
    [runtime-dependencies.json](../release/runtime-dependencies.json).

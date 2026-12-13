@@ -7,13 +7,13 @@ main and expansion operator assets, the board SDK, or model weights. The
 [public dependency environment bundle](environment_bundle.md) also excludes all
 of these components and RhinoForge itself. Obtain RhinoForge from GitHub, the
 OS/driver and complete SDK from the platform provider, and the matching Launch
-and operator assets through their separate delivery channel. Follow each
+and operator assets, delivered separately, from business@rhino.auto. Follow each
 package's distribution terms and integrity instructions.
 
 This `1.3.0.dev0` development line depends on archived Rhino Launch **1.2.0**,
 commit `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`, with CMake version `1.2.0` and
-ABI version `1`. Obtain the stable `RhinoForge-runtime-v1.2.0.tar.gz` and its
-`.tar.gz.sha256` from the provider. Its Launch package directory is
+ABI version `1`. Request the stable `RhinoForge-runtime-v1.2.0.tar.gz` and its
+`.tar.gz.sha256` from business@rhino.auto. Its Launch package directory is
 `rhino-launch-kernel-v1.2.0-linux-aarch64`; its main and DDR-expansion assets match
 [runtime-dependencies.json](../release/runtime-dependencies.json).
 Each operator asset requires its adjacent `.ref.kernels` file.
@@ -25,15 +25,16 @@ See the [release policy](release_policy.md).
 Select the bundle by the dependency manifest in the checkout being built. A
 provider's development download page or a bundle README may describe an older
 source revision: `1.3.0.dev0` does not imply a Launch `1.3.0.dev0` dependency.
-For this source line, use the stable 1.2.0 identities above. Request corrected
-provider metadata when it conflicts; do not bypass CMake or asset identity checks.
+For this source line, use the stable 1.2.0 identities above. Contact
+business@rhino.auto when a page conflicts with them; do not bypass CMake or asset identity checks.
 
 ## Request runtime assets
 
-Submit an [asset request](https://github.com/HUIXI-AI/RhinoForge/issues/new)
-with the source version or commit, board platform, and required Launch, main and
-DDR-expansion components. Keep restricted files, credentials and machine details
-out of the public issue. Asset access follows the provider's distribution terms.
+Contact business@rhino.auto to request runtime assets, stating the source version
+or commit, board platform, and required Launch, main and DDR-expansion components.
+Asset access follows the provider's distribution terms. Report technical problems
+and defects through [GitHub Issues](https://github.com/HUIXI-AI/RhinoForge/issues/new),
+and keep restricted files, credentials and machine details out of public issues.
 
 ## Required components
 
@@ -53,8 +54,8 @@ Do not mix an old operator payload with a new sidecar or merge payloads locally.
 
 ## Configure paths
 
-Download `RhinoForge-runtime-v1.2.0.tar.gz` and its `.sha256` from the provider's
-delivery location into the same download directory. The following
+Download `RhinoForge-runtime-v1.2.0.tar.gz` and its `.sha256` from the delivery
+location that business supplies into the same download directory. The following
 commands verify both layers and unpack the nested Launch archive; the outer
 archive alone does not create an installed Launch prefix. Use new directories
 outside the source checkout and Python environment, and stop if any check fails:
@@ -222,8 +223,8 @@ and the asset size before resolving kernels. This check catches missing metadata
 and size mismatches; it does not verify the operator implementation or replace
 the provider's integrity checks.
 
-If a required kernel is missing, obtain a compatible public-model asset from the
-provider. Adding a name to the sidecar does not add its implementation to the
+If a required kernel is missing, contact business@rhino.auto for a compatible
+public-model asset. Adding a name to the sidecar does not add its implementation to the
 payload. Operator source and payload contents remain outside this repository.
 
 ## Common setup errors

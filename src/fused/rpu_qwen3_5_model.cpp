@@ -76,6 +76,7 @@ constexpr int64_t QWEN35_TEXT_CORE_TOPOLOGY_SITE = 3215916181030544856LL;
 constexpr int64_t QWEN35_TEXT_GDN_PREPARE_ALL_REDUCE_SITE = 6288021177778164369LL;
 constexpr int64_t QWEN35_TEXT_GDN_MASK_RESIDENCY_SITE = 120356759196541611LL;
 constexpr int64_t QWEN35_TEXT_GDN_LOCAL_SLICE_SITE = 4624574716066886237LL;
+constexpr int64_t QWEN35_TEXT_GDN_BETA_DECAY_SITE = 5143893077419183374LL;
 constexpr int64_t QWEN35_TEXT_OWNER_RMS_SITE = 8722488789555919585LL;
 constexpr int64_t QWEN35_TEXT_GDN_OWNER_RMS_SITE = 7871266237092441430LL;
 constexpr int64_t QWEN35_TEXT_MLP_TAIL_SITE = 8475656447499929675LL;
@@ -4909,12 +4910,21 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode,
     launch_linear(chunk.idx,
                   D("input_norm"), lw.gdn_in_z_w, z_out, L, value_dim, hidden,
                   1, nc, 0, lw.gdn_in_z_ws);
-    launch_linear(chunk.idx,
-                  D("input_norm"), lw.gdn_b_bg_w, b_out, L, N_bg, hidden,
-                  1, nc, 0, lw.gdn_b_bg_ws);
-    launch_linear(chunk.idx,
-                  D("input_norm"), lw.gdn_a_bg_w, a_out, L, N_bg, hidden,
-                  1, nc, 0, lw.gdn_a_bg_ws);
+    const bool packed_beta_decay = !decode && lw.gdn_beta_decay_w.defined();
+    if (packed_beta_decay) {
+        ctx().consume_physical_route(
+            FmbRouteFamily::GRAPH_SCHEDULE, QWEN35_TEXT_GDN_BETA_DECAY_SITE,
+            1, 0, {L, hidden, nc, N_bg, Hc}, chunk.idx);
+        launch_linear(chunk.idx, D("input_norm"), lw.gdn_beta_decay_w,
+                      b_out, L, N_bg, hidden, 1, nc);
+    } else {
+        launch_linear(chunk.idx,
+                      D("input_norm"), lw.gdn_b_bg_w, b_out, L, N_bg, hidden,
+                      1, nc, 0, lw.gdn_b_bg_ws);
+        launch_linear(chunk.idx,
+                      D("input_norm"), lw.gdn_a_bg_w, a_out, L, N_bg, hidden,
+                      1, nc, 0, lw.gdn_a_bg_ws);
+    }
 
     // ── Divergent token mixer: decode = recurrent single step / prefill = chunked delta-rule.
     //    Both converge on the shared phase-6 tail below. ──
@@ -5060,7 +5070,8 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode,
 
     // ===== Phase 3: prep (beta/g) + q/k l2norm + GQA tile =====
     slice_pc(D("gdn_c_b"), D("gdn_c_beta"), {L, n_bg}, {L, vg_c}, {0, 0});
-    slice_pc(D("gdn_c_a"), D("gdn_c_g"),    {L, n_bg}, {L, vg_c}, {0, 0});
+    slice_pc(packed_beta_decay ? b_out : a_out, D("gdn_c_g"),
+             {L, n_bg}, {L, vg_c}, {0, packed_beta_decay ? vg_c : 0});
     rpu_launch_eltwise_unary_spm_kernel(D("gdn_c_beta"), D("gdn_c_beta"), L * vg_c, ValuOpType::SIGMOID, false, nc);
     rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(D("gdn_dt"), D("gdn_c_g"), D("gdn_c_g"), L, vg_c, c10::Half(1.0f), ValuOpType::ADD, false, nc);  // +dt_bias
     rpu_launch_eltwise_unary_spm_kernel(
@@ -6248,7 +6259,16 @@ FmbPhysicalExecutionManifest Qwen3_5Model::physical_manifest_for_candidate(
             }
         }
     }
+    const bool packed_beta_decay = physical_len > 1 && std::any_of(
+        layer_weights_.begin(), layer_weights_.end(),
+        [](const LayerWeights& weights) { return weights.gdn_beta_decay_w.defined(); });
     for (const ChunkInfo& chunk : plan.compute.chunks) {
+        if (packed_beta_decay) {
+            manifest.routes.push_back({
+                QWEN35_TEXT_GDN_BETA_DECAY_SITE, FmbRouteFamily::GRAPH_SCHEDULE,
+                1, 0, {chunk.len, hidden_size(), gdn_tp(), 16 * gdn_tp(),
+                       gdn_nvh_ / gdn_tp()}, chunk.idx});
+        }
         if (use_action_attn_sigmoid_mul(chunk.len)) {
             manifest.routes.push_back({QWEN35_ACTION_ATTN_SIGMOID_MUL_SITE,
                 FmbRouteFamily::ACTIVATION,1,0,action_attn_sigmoid_mul_arguments(),chunk.idx});
@@ -7347,6 +7367,9 @@ void Qwen3_5Model::set_weights(
     adaptive_mod_row_offset_ = 0;
     action_prefix_lens_.clear();
     layer_weights_.assign(N, LayerWeights{});
+    const bool pack_gdn_beta_decay =
+        N == 32 && hidden_size == 2560 && intermediate_size == 9216 &&
+        gdn_tp() == 8 && gdn_num_v_heads == 32 && head_dim == 256;
     for (int64_t i = 0; i < N; ++i) {
         auto& lw = layer_weights_[i];
         // Every layer (full + GDN) has input_layernorm (unified channel), post_norm, MLP.
@@ -7388,6 +7411,21 @@ void Qwen3_5Model::set_weights(
                     gdn_b_bg_list[i], gdn_b_bg_scale_list[i]);
                 lw.gdn_a_bg_ws = rpu_retain_linear_quant_scale(
                     gdn_a_bg_list[i], gdn_a_bg_scale_list[i]);
+                if (pack_gdn_beta_decay && lw.gdn_q_w.scalar_type() == at::kChar &&
+                    lw.gdn_b_bg_w.scalar_type() == at::kHalf &&
+                    lw.gdn_a_bg_w.scalar_type() == at::kHalf &&
+                    lw.gdn_b_bg_w.sizes() == at::IntArrayRef({128, 2560}) &&
+                    lw.gdn_a_bg_w.sizes() == lw.gdn_b_bg_w.sizes()) {
+                    // Col-swizzled FP16 weights are [K/16, TP, N/TP, 16]
+                    // when each core owns one 16-column block. Reuse beta's
+                    // padded columns for decay's four live columns per core.
+                    auto joined = lw.gdn_b_bg_w.to(at::kCPU);
+                    auto decay = lw.gdn_a_bg_w.to(at::kCPU);
+                    const auto shape = {hidden_size / 16, int64_t{8}, int64_t{16}, int64_t{16}};
+                    joined.view(shape).narrow(2, 4, 4).copy_(
+                        decay.view(shape).narrow(2, 0, 4));
+                    lw.gdn_beta_decay_w = joined.to(lw.gdn_b_bg_w.device());
+                }
             }
             continue;
         }

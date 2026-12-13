@@ -684,22 +684,27 @@ at::Tensor Qwen3_5VisionModel::forward_impl(
     // and the device DMA reads stale (zero or prior-forward) data, silently
     // collapsing 2D RoPE to identity. Same pattern as Qwen3 M-RoPE in
     // CausalDecoderModel::forward (Phase 1 keepalive flush).
-    // Only the installed G05 K1 owner profile may defer these four acquires.
+    // The admitted still-image profiles may defer these four acquires.
     // Prove all current sized ranges before skipping the first scalar call;
     // unknown owners/rounded bounds keep every original scalar call in place.
     bool batch_input_acquire = false;
     std::array<void*, 4> input_acquire_ptrs{};
     std::array<size_t, 4> input_acquire_sizes{};
-    if (g_rpu_ddr_flush_force_enabled && is_g05_k1_fast_replay_profile() &&
-        (g05_w8a16_ || g05_qkv_spm_available_) && !high_precision_ &&
-        !z2_dispatch && !get_debug_export() && !compact_input &&
-        temporal_num_frames == 1 &&
+    const bool g05_batch_acquire = is_g05_k1_fast_replay_profile() &&
+        (g05_w8a16_ || g05_qkv_spm_available_) &&
         (camera_batch_count == 1 || (camera_batch_count == 3 &&
             (is_g05_k1_b3_profile() || is_g05_k1_camera_group_profile()))) &&
-        num_patches_in == camera_batch_count * 256 &&
+        num_patches_in == camera_batch_count * 256;
+    const bool drive_batch_acquire = g05_w8a16_ && out_hidden_size_ == 2560 &&
+        camera_batch_count == 1 && (num_patches_in == 624 || num_patches_in == 2200);
+    if (g_rpu_ddr_flush_force_enabled && (g05_batch_acquire || drive_batch_acquire) &&
+        !high_precision_ && !z2_dispatch && !get_debug_export() && !compact_input &&
+        temporal_num_frames == 1 &&
         step0_pos.has_value() && fusion_target.has_value()) {
         const auto& pos = *step0_pos;
         const auto& target = *fusion_target;
+        const int64_t merged_rows =
+            num_patches_in / camera_batch_count / QWEN3_5_SPATIAL_MERGE_UNIT;
         if (pos.defined() && pos.device().type() == at::kPrivateUse1 &&
             pos.scalar_type() == at::kHalf && pos.is_contiguous() &&
             pos.dim() == 2 && pos.size(0) == num_patches_in &&
@@ -707,10 +712,10 @@ at::Tensor Qwen3_5VisionModel::forward_impl(
             target.defined() && target.device().type() == at::kPrivateUse1 &&
             target.scalar_type() == at::kHalf && target.is_contiguous() &&
             target.dim() == 3 && target.size(0) == 1 &&
-            target.size(2) == out_hidden_size_ && target.size(1) >= 64 &&
+            target.size(2) == out_hidden_size_ && target.size(1) >= merged_rows &&
             fusion_row_starts.size() == camera_batch_count &&
             std::all_of(fusion_row_starts.begin(), fusion_row_starts.end(),
-                [&](int64_t row) { return row >= 0 && row <= target.size(1) - 64; })) {
+                [&](int64_t row) { return row >= 0 && row <= target.size(1) - merged_rows; })) {
             input_acquire_ptrs = {{position_idx_keepalive_.data_ptr<int16_t>(),
                 input.data_ptr<c10::Half>(), pos.data_ptr<c10::Half>(),
                 target.data_ptr<c10::Half>()}};
@@ -1957,7 +1962,7 @@ void Qwen3_5VisionModel::emit_kv_first_body(int layer_idx, const ChunkInfo& chun
             addr(0, "q"), addr(0, "k"), addr(0, "v"),
             layer_addr(layer_idx, 0, "q_bias"), layer_addr(layer_idx, 0, "k_bias"),
             layer_addr(layer_idx, 0, "v_bias"), lw.q_ws, lw.k_ws, lw.v_ws,
-            linear_acc32_);
+            linear_acc32_, seq_len);
     } else if (combined_qkv) {
         rpu_launch_g05_vision_qkv_linear_fp16_acc32_kernel(
             addr(0, "input_norm"), lw.q_w, lw.k_w, lw.v_w,
@@ -2681,24 +2686,29 @@ bool Qwen3_5VisionModel::consume_qkv_spm_transport(
     return true;
 }
 
-std::vector<int64_t> Qwen3_5VisionModel::g05_qkv_linear_arguments() const {
+bool Qwen3_5VisionModel::use_batched_qkv_linear(int64_t rows) const {
+    return g05_qkv_linear_available_ &&
+        (rows == 256 || (rows == 624 && g05_w8a16_ && !linear_acc32_));
+}
+
+std::vector<int64_t> Qwen3_5VisionModel::g05_qkv_linear_arguments(int64_t rows) const {
     // Version, M/local N/K, TP, ACC bits, parent M/N/K tile, blocks per
     // projection/total grid, byte row strides, owners, bias bytes, has bias.
-    if (g05_w8a16_) return {1,256,128,1024,8,linear_acc32_ ? 32 : 16,
-        linear_acc32_ ? 400 : 512,48,128,3,9,2048,256,3,256,1,8,3};
+    if (g05_w8a16_) return {1,rows,128,1024,8,linear_acc32_ ? 32 : 16,
+        linear_acc32_ ? 400 : 512,48,128,3,9*((rows+511)/512),2048,256,3,256,1,8,3};
     return {1,256,128,1024,8,32,352,64,128,2,6,2048,256,3,256,1};
 }
 
 bool Qwen3_5VisionModel::consume_g05_qkv_linear(
     const ChunkInfo& chunk, bool carry_qkv) {
-    if (!g05_qkv_linear_available_ || !carry_qkv || chunk.len != 256) return false;
-    TORCH_CHECK(qkv_spm_profile_rows() == 256 && ctx().has_complete_physical_manifest() &&
+    if (!carry_qkv || !use_batched_qkv_linear(chunk.len)) return false;
+    TORCH_CHECK(qkv_spm_profile_rows() == chunk.len && ctx().has_complete_physical_manifest() &&
         qkv_spm_schedule(ctx().stage_plan) && chunk.idx == 0 &&
-        chunk.offset == 0 && chunk.len == 256 && chunk.kv_seq_len == 256,
-        "G05 Vision QKV Linear requires its exact COMPLETE raw-SPM schedule");
+        chunk.offset == 0 && chunk.kv_seq_len == chunk.len,
+        "Vision QKV Linear requires its installed COMPLETE raw-SPM schedule");
     ctx().consume_physical_route(FmbRouteFamily::LINEAR,
         g05_w8a16_ ? G05_VISION_QKV_W8_LINEAR_SITE : G05_VISION_QKV_LINEAR_SITE,
-        1, 0, g05_qkv_linear_arguments(), chunk.idx);
+        1, 0, g05_qkv_linear_arguments(chunk.len), chunk.idx);
     return true;
 }
 
@@ -3649,10 +3659,10 @@ Qwen3_5VisionModel::physical_manifest_for_candidate(
             }
         }
         for (const ChunkInfo& chunk : plan.qkv.chunks) {
-            if (carry_qkv && chunk.len == 256 && g05_qkv_linear_available_) {
+            if (carry_qkv && use_batched_qkv_linear(chunk.len)) {
                 append_route(FmbRouteFamily::LINEAR,
                              g05_w8a16_ ? G05_VISION_QKV_W8_LINEAR_SITE : G05_VISION_QKV_LINEAR_SITE,
-                             1, chunk.idx, g05_qkv_linear_arguments());
+                             1, chunk.idx, g05_qkv_linear_arguments(chunk.len));
             } else {
                 for (const int64_t site_id : {
                          QWEN35_VISION_Q_SITE,

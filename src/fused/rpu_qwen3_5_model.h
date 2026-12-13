@@ -545,7 +545,7 @@ private:
         at::Tensor gdn_in_z_w, gdn_out_w, gdn_A_log, gdn_dt_bias, gdn_norm_w;
         // prefill (chunk) per-path: separate q/k/v proj + conv, N_bg-padded b/a.
         at::Tensor gdn_q_w, gdn_k_w, gdn_v_w, gdn_conv_q_w, gdn_conv_k_w, gdn_conv_v_w;
-        at::Tensor gdn_b_bg_w, gdn_a_bg_w;
+        at::Tensor gdn_b_bg_w, gdn_a_bg_w, gdn_beta_decay_w;
         at::Tensor gdn_in_z_ws, gdn_out_ws;
         at::Tensor gdn_q_ws, gdn_k_ws, gdn_v_ws;
         at::Tensor gdn_b_bg_ws, gdn_a_bg_ws;
@@ -724,7 +724,8 @@ private:
                     &weights.gdn_norm_w, &weights.gdn_q_w, &weights.gdn_k_w, &weights.gdn_v_w,
                     &weights.gdn_conv_q_w, &weights.gdn_conv_k_w, &weights.gdn_conv_v_w, &weights.gdn_b_bg_w,
                     &weights.gdn_a_bg_w, &weights.gdn_in_z_ws, &weights.gdn_out_ws, &weights.gdn_q_ws,
-                    &weights.gdn_k_ws, &weights.gdn_v_ws, &weights.gdn_b_bg_ws, &weights.gdn_a_bg_ws}) {
+                &weights.gdn_k_ws, &weights.gdn_v_ws, &weights.gdn_b_bg_ws, &weights.gdn_a_bg_ws,
+                &weights.gdn_beta_decay_w}) {
                 append_kvinsert_cost_tensor_identity(identity, *tensor);
             }
         }

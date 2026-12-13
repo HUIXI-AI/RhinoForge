@@ -2146,6 +2146,13 @@ void rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
     uint32_t value_output, uint32_t query_bias, uint32_t key_bias,
     uint32_t value_bias, const at::Tensor& query_scale,
     const at::Tensor& key_scale, const at::Tensor& value_scale, bool linear_acc32 = true);
+void rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
+    uint32_t input, const at::Tensor& query_weight, const at::Tensor& key_weight,
+    const at::Tensor& value_weight, uint32_t query_output, uint32_t key_output,
+    uint32_t value_output, uint32_t query_bias, uint32_t key_bias,
+    uint32_t value_bias, const at::Tensor& query_scale,
+    const at::Tensor& key_scale, const at::Tensor& value_scale,
+    bool linear_acc32, int64_t rows);
 // Exact M32/N512-per-core/K1024 DDR Gate/Up pair. Preserves separate FP16
 // outputs for the existing SiLU/MUL sequence; independent typed weight owners.
 void rpu_launch_g05_gate_up_linear_fp16_acc32_kernel(

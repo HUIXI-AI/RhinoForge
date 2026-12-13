@@ -358,7 +358,8 @@ private:
     bool qkv_spm_schedule(const FmbThreeStageChunkPlan& plan) const;
     std::vector<int64_t> qkv_spm_arguments() const;
     bool consume_qkv_spm_transport(const ChunkInfo& chunk, bool compute);
-    std::vector<int64_t> g05_qkv_linear_arguments() const;
+    bool use_batched_qkv_linear(int64_t rows) const;
+    std::vector<int64_t> g05_qkv_linear_arguments(int64_t rows = 256) const;
     bool consume_g05_qkv_linear(const ChunkInfo& chunk, bool carry_qkv);
 
     struct VisionExecutionPlan {

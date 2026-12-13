@@ -624,8 +624,23 @@ void rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
     uint32_t value_output, uint32_t query_bias, uint32_t key_bias,
     uint32_t value_bias, const at::Tensor& query_scale,
     const at::Tensor& key_scale, const at::Tensor& value_scale, bool linear_acc32) {
-  constexpr size_t input_bytes = 256 * 1024 * sizeof(c10::Half);
-  constexpr size_t output_bytes = 256 * 128 * sizeof(c10::Half);
+  rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
+      input, query_weight, key_weight, value_weight, query_output, key_output,
+      value_output, query_bias, key_bias, value_bias, query_scale, key_scale,
+      value_scale, linear_acc32, 256);
+}
+
+void rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
+    uint32_t input, const at::Tensor& query_weight, const at::Tensor& key_weight,
+    const at::Tensor& value_weight, uint32_t query_output, uint32_t key_output,
+    uint32_t value_output, uint32_t query_bias, uint32_t key_bias,
+    uint32_t value_bias, const at::Tensor& query_scale,
+    const at::Tensor& key_scale, const at::Tensor& value_scale,
+    bool linear_acc32, int64_t rows) {
+  TORCH_CHECK(rows == 256 || (rows == 624 && !linear_acc32),
+              "Vision QKV W8 requires an admitted row count and accumulation mode");
+  const size_t input_bytes = rows * 1024 * sizeof(c10::Half);
+  const size_t output_bytes = rows * 128 * sizeof(c10::Half);
   constexpr size_t bias_bytes = 128 * sizeof(c10::Half);
   TORCH_CHECK(SPM_ALLOC.is_initialized(), "G05 Vision QKV requires initialized SPM");
   const uint64_t base = SPM_ALLOC.addr(0, 0);
@@ -693,14 +708,16 @@ void rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
   kernel->reset_regs();
   rpu_pl_tiling::set_parallel_linear_regs(*kernel,
       rpu_pl_tiling::ParallelLinearRegisterArgs{
-          input,0,query_output,query_bias,256,128,1024,1,8,2048,256,0,1,1});
+          input,0,query_output,query_bias,static_cast<uint32_t>(rows),
+          128,1024,1,8,2048,256,0,1,1});
   for (const auto& field : {std::pair<uint32_t,uint32_t>{26,key_output},
                             {28,key_bias},{32,value_output},{34,value_bias}})
     rpu_pl_tiling::set_u32_reg_pair(*kernel,field.first,field.second);
   writer.write(*kernel);
   auto* queue = GET_QUEUE(8);
   queue->set_broadcast_mode(true);
-  queue->enqueu_kernel(*kernel,{9,1,1},{0,1,2,3,4,5,6,7});
+  const auto row_tiles = static_cast<uint16_t>((rows + 511) / 512);
+  queue->enqueu_kernel(*kernel,{9,row_tiles,1},{0,1,2,3,4,5,6,7});
 }
 
 

@@ -19,7 +19,7 @@ FastWAM LIBERO 双摄策略在 R1 上使用缓存指令时，双专家 W8A16 **9
 
 同精度、同步数的优化前后共 12 对输出，标准化动作和完整反归一化命令均逐位一致。整链构建 126 个 Graph，重放 1,358 次，重捕获 0 次。9 步相对原 10 步 CUDA FP16 参考的标准化动作最大绝对差为 0.01367，5 步为 0.06689。板测覆盖两个离线输入，R1 实机闭环成功率待验证。[逐档汇总](results.json)
 
-计时从已归一化的 `[1,3,224,448]` 双摄输入、8 维状态和 RPU 生成的缓存文本开始，包含 VAE、状态投影、单帧视觉预填充、动作去噪和 `[32,7]` 标准化动作读回。分词、输入归一化、固定初始噪声准备、冷加载和最终反归一化在计时区间之外。独立的 UMT5 FP16 板测中位数为 **152.1 ms**，使用独立的权重驻留状态。新指令编码和动作链分别执行。
+计时从已归一化的 `[1,3,224,448]` 双摄输入、8 维状态和 RPU 生成的缓存文本开始，包含 VAE、状态投影、单帧视觉预填充、动作去噪和 `[32,7]` 标准化动作读回。文本编码和以上模型计算均在 RPU 执行。分词、输入归一化、固定初始噪声准备、冷加载和最终反归一化在计时区间之外。独立的 UMT5 FP16 板测中位数为 **152.1 ms**，使用独立的权重驻留状态。新指令编码和动作链分别执行。
 
 ## 优化方法和 Roofline
 
@@ -56,11 +56,12 @@ test "$(git -C "$FASTWAM_UPSTREAM" rev-parse HEAD)" = 7faa71108368fbb3b6885649f1
 
 ### 2. 在工作站生成两组参考
 
-使用独立 CUDA Python 环境和 FFmpeg。激活该环境后，生成合成样本与公开数据样本的十步 CUDA FP16 参考。两组均固定 seed 42、shift 5，并对 UMT5 最后五层使用 FP16 残差缩放。[LIBERO 数据快照](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91/lerobot_v30/libero_spatial_no_noops_lerobot)
+使用独立 CUDA Python 环境和 FFmpeg。12 GiB 显卡复现时，需要为参考进程预留显存，并使用下方的可扩展分配设置。参考脚本生成合成样本与公开数据样本的十步 CUDA FP16 参考，两组均固定 seed 42、shift 5，并对 UMT5 最后五层使用 FP16 残差缩放。[LIBERO 数据快照](https://huggingface.co/datasets/yuanty/LIBERO-fastwam/tree/ee018b997c430bb12b5bf3c892d744798c5a2f91/lerobot_v30/libero_spatial_no_noops_lerobot)
 
 ```bash
 set -euo pipefail
 export FASTWAM_UPSTREAM FASTWAM_ASSETS
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 HOST_STAGE=$(mktemp -d)
 cp "$EXAMPLE/libero-fixture.json" "$HOST_STAGE/fixture.json"
 dataset="${HF_ENDPOINT:-https://huggingface.co}/datasets/yuanty/LIBERO-fastwam/resolve/ee018b997c430bb12b5bf3c892d744798c5a2f91/lerobot_v30/libero_spatial_no_noops_lerobot"

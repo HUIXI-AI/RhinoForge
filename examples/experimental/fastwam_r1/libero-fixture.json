@@ -1,0 +1,19 @@
+{
+  "id": "libero_spatial_episode0_frame0",
+  "task": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+  "revision": "ee018b997c430bb12b5bf3c892d744798c5a2f91",
+  "episode": 0,
+  "frame": 0,
+  "state": [
+    -0.2095613330602646,
+    -0.0015048858476802707,
+    1.1769193410873413,
+    3.139798879623413,
+    -0.000211120888707228,
+    -0.09269014000892639,
+    0.038787227123975754,
+    -0.03878862410783768
+  ],
+  "image": "image.png",
+  "wrist_image": "wrist_image.png"
+}

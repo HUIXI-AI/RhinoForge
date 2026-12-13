@@ -26,6 +26,9 @@ Use the published components specified in the [runtime asset guide](docs/runtime
 See the [release policy](docs/release_policy.md), [changelog](CHANGELOG.md)
 and [upgrade guide](docs/upgrading_1_2.md) before updating an existing installation.
 
+The current stable release is **v1.3.0** (branch `release/1.3`); its code is identical to `main`.
+`main` will not be updated until 2.0.0 is released. 2.0.0 is a breaking restructuring and will ship with an upgrade guide.
+
 ## Highlights
 
 - **PyTorch integration:** use the device through the standard custom-device path

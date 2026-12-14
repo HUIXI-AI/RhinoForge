@@ -8,7 +8,25 @@ from threading import RLock
 import torch
 
 from .conditional_generation import RPUModelForConditionalGeneration
+from .generation import greedy_token_ids
 from .qwen3_5_cache import Qwen3_5Cache
+
+
+def _drive_greedy(logits):
+    if (logits.device.type == "rpu" and logits.dtype == torch.float16
+            and logits.shape == (1, 248320) and hasattr(torch.ops.rpu, "qwen_drive_top1")):
+        return torch.ops.rpu.qwen_drive_top1(logits.contiguous())
+    return greedy_token_ids(logits)
+
+
+def _reasoning_token(logits, endings, suppress):
+    token = int(_drive_greedy(logits[:, -1]).item())
+    if suppress and token in endings:
+        # Only materialize a masked row when the best token would stop too early.
+        row = logits[0, -1].to(device="cpu", dtype=torch.float32, copy=True)
+        row[endings] = -torch.inf
+        token = int(row.argmax())
+    return token
 
 
 def load_backbone(checkpoint, device, max_seq_len, *, vlm_w8a16=False):
@@ -81,6 +99,8 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
     if projection_attention_device not in {"cpu", "rpu", "rpu-resident", "rpu-full"}:
         raise ValueError("Qwen-Drive Planner requires cpu, rpu, rpu-resident, or rpu-full")
     full = projection_attention_device == "rpu-full"
+    if full and variant != "planner-sft":
+        raise ValueError("The full-device Planner requires the planner-sft weights")
     resident = projection_attention_device in {"rpu-resident", "rpu-full"}
     use_rpu_planner = projection_attention_device != "cpu"
     if resident and (backbone_device != "rpu" or not hasattr(
@@ -147,17 +167,25 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
                 self._rpu_cache._reset_for_full_prefill()
             else:
                 self._rpu_cache.reset()
+            device_prefill = resident and hasattr(torch.ops.rpu, "qwen_drive_gather_text")
             output = self.vlm(**_vision_inputs(inputs, self.vlm.config, "rpu"),
                               past_key_values=self._rpu_cache, logits_to_keep=1,
                               _drive_planner_cache_only=cache_only,
-                              **({"_drive_device_prefill": True} if full and cache_only else {}))
-            if full and cache_only:
+                              _drive_device_prefill=device_prefill,
+                              _drive_device_logits=resident and not cache_only)
+            if device_prefill:
                 return output
             anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
             return output, anchor
 
         def _scene_cache(self, past_key_values):
             if isinstance(past_key_values, Qwen3_5Cache):
+                if (use_rpu_planner and past_key_values.num_kv_heads == 8
+                        and past_key_values.attn_tp == 8 and past_key_values.head_dim == 256):
+                    from .qwen_drive_planner import _PlannerDevicePrefix
+
+                    return [_PlannerDevicePrefix(past_key_values, index)
+                            for index in config.full_attention_layers]
                 return _planner_cache(past_key_values, config.full_attention_layers,
                                       config.expert_config.num_key_value_heads)
             return super()._scene_cache(past_key_values)
@@ -165,13 +193,6 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         def _prefill(self, inputs):
             if backbone_device == "rpu":
                 _, anchor = self._rpu_prefill(inputs, cache_only=True)
-                cache = self._rpu_cache
-                if (use_rpu_planner and cache.num_kv_heads == 8
-                        and cache.attn_tp == 8 and cache.head_dim == 256):
-                    from .qwen_drive_planner import _PlannerDevicePrefix
-
-                    return [_PlannerDevicePrefix(cache, index)
-                            for index in config.full_attention_layers], anchor
                 return self._scene_cache(self._rpu_cache), anchor
             output = self.vlm.model(**_vision_inputs(inputs, self.vlm.config, "cpu"), use_cache=True)
             anchor = self._rope_positions(inputs["input_ids"], inputs["image_grid_thw"])[:, :, -1]
@@ -186,7 +207,7 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
             if not full:
                 return super()._plan_from_cache(scene_cache, anchor, inputs, num_samples, num_steps, seed)
             if num_samples != 1:
-                raise ValueError("Full-device Direct Planner requires one output trajectory")
+                raise ValueError("Full-device Planner requires one output trajectory")
             expert = self.planning_expert
             execution = expert._rpu_planner_execution
             noise = self._initial_noise(num_samples, config.num_future_points, seed, anchor.device)
@@ -196,6 +217,8 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         def _prefill_with_reasoning(self, inputs, max_new_tokens):
             if backbone_device != "rpu":
                 return super()._prefill_with_reasoning(inputs, max_new_tokens)
+            if resident and not hasattr(torch.ops.rpu, "qwen_drive_gather_text"):
+                raise RuntimeError("Resident reasoning requires the Qwen-Drive text gather operator")
             processor = self.processor
             endings = [processor.im_end_id, config.vlm_config.text_config.eos_token_id]
             closing = [processor.im_end_id, *processor.newline_ids]
@@ -203,23 +226,23 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
             if length > max_seq_len:
                 raise ValueError(f"Qwen-Drive reasoning requires {length} cache rows; limit is {max_seq_len}")
 
-            def append(token):
+            def append(token, *, cache_only=False):
                 return self.vlm(input_ids=torch.tensor([[token]]),
-                                past_key_values=self._rpu_cache, logits_to_keep=1)
+                                past_key_values=self._rpu_cache, logits_to_keep=1,
+                                _drive_planner_cache_only=cache_only,
+                                _drive_device_logits=resident and not cache_only)
 
             output, anchor = self._rpu_prefill(inputs)
             content = []
             for index in range(max_new_tokens):
-                logits = output.logits[0, -1]
-                if index < config.min_reasoning_tokens:
-                    logits[endings] = -torch.inf
-                token = int(logits.argmax())
+                token = _reasoning_token(output.logits, endings, index < config.min_reasoning_tokens)
                 if token in endings:
                     break
                 content.append(token)
                 output = append(token)
             for token in closing:
-                append(token)
+                # Closing tokens update the scene K/V without predicting the next word.
+                append(token, cache_only=True)
             reasoning = processor.tokenizer.decode(content, skip_special_tokens=True)
             return (self._scene_cache(self._rpu_cache), anchor + len(content) + len(closing),
                     reasoning.rsplit("</think>", 1)[-1].strip())
@@ -352,10 +375,11 @@ def extract_bev_features(backbone, inputs, metadata, *, cache=None):
         image_mask = ids[0].eq(backbone.config.image_token_id)
         tokens = backbone.model.language_model.norm(output.last_hidden_state[0][image_mask])
     else:
-        cache.reset()
+        cache._reset_for_full_prefill()
         patches, tokens = backbone(**_vision_inputs(inputs, backbone.config, "rpu"),
                                   past_key_values=cache, _drive_bev_features=True)
-    vit = torch.stack(QwenDrivePerception._premerge_grids(patches, grid)[-count:])
+    vit = (patches[-count:].float() if patches.ndim == 4
+           else torch.stack(QwenDrivePerception._premerge_grids(patches, grid)[-count:]))
     llm = tokens[-count * 448:].reshape(count, 16, 28, -1)
     if not torch.isfinite(vit).all() or not torch.isfinite(llm).all():
         raise ValueError("Qwen-Drive BEV backbone produced nonfinite camera features")

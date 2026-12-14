@@ -264,16 +264,17 @@ returns a conditional-generation model for image-text requests.
 The [BEV and planning example](../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
 uses `rpu_backend.api.qwen_drive` for the released task heads. Its controlled RPU
 backbone route gives the planner the eight full-attention K/V layers and the BEV
-head the camera-aligned vision and text features. For Direct Planner,
+head the camera-aligned vision and text features. For direct and reasoning planners,
 `load_planner(..., backbone_device="rpu", projection_attention_device="rpu-resident")`
 keeps the first 23 layers on the device in one FP16 Graph per sampling step.
 The remaining layers use the wide-range hybrid path. The resident route
 requires one trajectory with 50 waypoints and the released RPU scene-cache geometry.
-For a performance comparison, `projection_attention_device="rpu-full"` uses
+For `planner-sft`, `projection_attention_device="rpu-full"` uses
 device text embedding, device vision fusion, and retained text-prefill Graphs.
 It runs the 32-layer Planner, feature projections, coordinate transforms and Euler
 updates on the device. This profile uses FP16 activations throughout the Planner.
-For controlled Direct Planner performance evaluation,
+Use the same build for Python and the native runtime so that the SwiGLU weights
+and residual scaling agree. For controlled planning and BEV performance evaluation,
 `load_backbone(..., device="rpu", vlm_w8a16=True)` packs the original checkpoint's
 Vision block and text projection weights into per-channel INT8 during loading.
 It retains FP16 activations and requires `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1`.

@@ -17,6 +17,7 @@
 #include <c10/util/Half.h>
 #include <torch/library.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -113,7 +114,7 @@ static at::Tensor qwen_drive_gather_text(const at::Tensor& vocab, const at::Tens
     std::vector<int64_t> positions;
     const auto* tokens = token_ids.const_data_ptr<int64_t>();
     for (int64_t row = 0; row < length; ++row) {
-        if (tokens[row] == image_token) continue;
+        if (image_token >= 0 && tokens[row] == image_token) continue;
         TORCH_CHECK(tokens[row] >= 0 && tokens[row] < vocab.size(0), "Qwen-Drive token ID out of range");
         text.push_back(static_cast<int32_t>(tokens[row]));
         positions.push_back(row);
@@ -154,7 +155,120 @@ static at::Tensor qwen_drive_gather_text(const at::Tensor& vocab, const at::Tens
     return hidden;
 }
 
+// The two BEV taps have different norms but share the same camera-row DMA.
+static at::Tensor qwen_drive_bev_norm(const at::Tensor& input, const at::Tensor& weight,
+                                      const c10::optional<at::Tensor>& bias,
+                                      at::IntArrayRef starts, double eps) {
+    constexpr int cores = 8;
+    const int64_t rows = bias ? 896 : 448, per_core = rows / cores;
+    const int64_t width = bias ? 1024 : 2560;
+    auto valid = [&](const at::Tensor& x) {
+        return x.device() == input.device() && x.is_contiguous() && x.scalar_type() == at::kHalf;
+    };
+    TORCH_CHECK(!RpuKernelGraph::has_active() && input.device().type() == at::kPrivateUse1 &&
+                valid(input) && input.dim() == 2 && input.size(1) == width &&
+                valid(weight) && weight.numel() == width &&
+                (!bias || (valid(*bias) && bias->numel() == width)) &&
+                !starts.empty() && starts.size() <= 8 && std::isfinite(eps) && eps > 0,
+                "Invalid Qwen-Drive BEV feature layout");
+    for (auto start : starts)
+        TORCH_CHECK(start >= 0 && start <= input.size(0) - rows, "BEV camera rows out of range");
+    auto output = at::empty({static_cast<int64_t>(starts.size()) * rows, width}, input.options());
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    SpmAllocator::ScopedTemporary scratch;
+    auto alloc = [](int64_t n) { return SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(n * 2)); };
+    const auto count = per_core * width;
+    const auto x = alloc(count), y = alloc(count), gamma = alloc(width), beta = alloc(width);
+    RpuKernelGraph graph;
+    graph.begin();
+    try {
+        for (const auto& owner : {input, weight, output}) graph.keep_alive(owner);
+        rpu_launch_ddr_broadcast_spm_dma(weight, 0, width, gamma, cores);
+        if (bias) {
+            graph.keep_alive(*bias);
+            rpu_launch_ddr_broadcast_spm_dma(*bias, 0, width, beta, cores);
+        }
+        int64_t offset = 0;
+        for (auto start : starts) {
+            rpu_launch_ddr_scatter_spm_dma(input, start * width, count, count * 2, x, cores);
+            if (bias)
+                rpu_launch_layernorm_spm_kernel(x, y, gamma, beta, per_core, width, eps, false, 0, cores);
+            else
+                rpu_launch_rmsnorm_spm_kernel(x, y, gamma, per_core, width, eps,
+                                              RpuRmsNormSpmRoute::NEWTON, cores);
+            // Each vision shard covers two image rows in 2x2 merger order.
+            if (bias)
+                rpu_launch_permute4d_0213_spm_kernel(y, x, 1, 28, 2, 2 * width, cores);
+            rpu_launch_spm_scatter_ddr_dma(bias ? x : y, output, offset, count, count * 2, cores);
+            offset += rows * width;
+        }
+        graph.end();
+    } catch (...) {
+        graph.abort();
+        throw;
+    }
+    return output;
+}
+
+// Each core handles a 32-row RGB strip (two 16-pixel patch rows).
+static at::Tensor qwen_drive_patchify(const at::Tensor& input, at::IntArrayRef grids) {
+    constexpr int64_t patch_width = 3 * 2 * 16 * 16;
+    TORCH_CHECK(!RpuKernelGraph::has_active() && input.device().type() == at::kPrivateUse1 &&
+                input.scalar_type() == at::kHalf && input.is_contiguous() && input.dim() == 1 &&
+                !grids.empty() && grids.size() % 2 == 0 && grids.size() <= 24,
+                "Qwen-Drive requires flattened FP16 camera planes and grid pairs");
+    int64_t patches = 0, max_strip = 0;
+    for (size_t i = 0; i < grids.size(); i += 2) {
+        const auto h = grids[i], w = grids[i + 1];
+        TORCH_CHECK(h >= 2 && h <= 64 && w >= 2 && w <= 64 && !(h % 2 || w % 2),
+                    "Invalid Qwen-Drive camera grid");
+        patches += h * w;
+        max_strip = std::max(max_strip, 32 * 16 * w);
+    }
+    TORCH_CHECK(input.numel() == patches * 3 * 256, "Qwen-Drive input size disagrees with camera grids");
+    auto output = at::empty({patches, patch_width}, input.options());
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    SpmAllocator::ScopedTemporary scratch;
+    const auto a = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(max_strip * 6 * 2));
+    const auto b = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(max_strip * 3 * 2));
+    RpuKernelGraph graph;
+    graph.begin();
+    try {
+        graph.keep_alive(input);
+        graph.keep_alive(output);
+        int64_t base = 0;
+        for (size_t i = 0; i < grids.size(); i += 2) {
+            const auto strips = grids[i] / 2, cols = grids[i + 1], strip = 32 * 16 * cols;
+            for (int64_t j = 0; j < strips; j += 8) {
+                const int cores = std::min<int64_t>(8, strips - j);
+                for (int c = 0; c < 3; ++c)
+                    rpu_launch_ddr_scatter_spm_dma(input, base + (c * strips + j) * strip,
+                                                   strip, strip * 2, a + c * strip * 2, cores);
+                rpu_launch_eltwise_binary_scalar_spm_kernel(a, c10::Half(-127.5), a, 3 * strip,
+                                                           ValuOpType::ADD, cores);
+                rpu_launch_eltwise_binary_scalar_spm_kernel(a, c10::Half(2.f / 255), a, 3 * strip,
+                                                           ValuOpType::MUL, cores);
+                rpu_launch_permute4d_0213_spm_kernel(a, b, 6, 16, cols, 16, cores);
+                rpu_launch_permute4d_0213_spm_kernel(b, a, 1, 3, 2 * cols, 256, cores);
+                rpu_launch_permute4d_0213_spm_kernel(a, b, 1, 2, cols / 2, 6 * 256, cores);
+                rpu_launch_tile_spm_kernel(b, a, 6 * cols, 1, 256, 1, 2, 1, cores);
+                rpu_launch_spm_scatter_ddr_dma(a, output, base * 2 + j * 6 * strip,
+                                               6 * strip, 12 * strip, cores);
+            }
+            base += 3 * strips * strip;
+        }
+        graph.end();
+    } catch (...) {
+        graph.abort();
+        throw;
+    }
+    return output;
+}
+
 TORCH_LIBRARY_FRAGMENT(rpu, m) {
+    m.def("qwen_drive_patchify(Tensor input, int[] grids) -> Tensor", TORCH_FN(qwen_drive_patchify));
+    m.def("qwen_drive_bev_norm(Tensor input, Tensor weight, Tensor? bias, int[] starts, float eps) -> Tensor",
+          TORCH_FN(qwen_drive_bev_norm));
     m.def("qwen_drive_gather_text(Tensor vocab, Tensor token_ids, int image_token) -> Tensor",
           TORCH_FN(qwen_drive_gather_text));
 }

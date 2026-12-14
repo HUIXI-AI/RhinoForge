@@ -812,6 +812,7 @@ private:
     bool                       text_gateup_pair_w8_ = false;
     bool                       text_owner_rms_available_ = false;
     bool                       text_gdn_owner_rms_available_ = false;
+    bool                       drive_gdn_step8_ = false;
     std::vector<at::Tensor>     action_gateup_resident_; // FP16 layers 1..3 / W8 1..6, [core, Gate | Up]
     std::vector<at::Tensor>     action_o_resident_; // W8 ACC16: six [core, four O layers] bundles.
     bool                       action_descriptor_include_io_ = false;

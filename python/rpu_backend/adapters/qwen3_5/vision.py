@@ -2365,6 +2365,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     fusion_target = kwargs.pop("_rpu_fusion_target", None)
     fusion_run_starts = kwargs.pop("_rpu_fusion_run_starts", None)
     device_fusion_source = kwargs.pop("_rpu_fusion_device_input", False)
+    premerge = kwargs.pop("_rpu_premerge", None)
     temporal_num_frames = int(kwargs.pop("_rpu_temporal_num_frames", 1))
     camera_batch_count = int(kwargs.pop("_rpu_camera_batch_count", 1))
     if temporal_num_frames < 1:
@@ -2730,6 +2731,14 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
                 )
         self._rpu_vision_has_dispatched = True
 
+        if premerge is not None:
+            # The next camera reuses out_3d. Normalize its rows before readback.
+            rows = out_3d.squeeze(0)
+            if premerge.ndim == 4:
+                weight, bias = self._rpu_vision_merger_refs[-2:]
+                rows = torch.ops.rpu.qwen_drive_bev_norm(
+                    rows, weight, bias, [0, 896], self.merger.norm.eps)
+            premerge.view(-1, rows.size(-1))[offset:offset + n_i].copy_(rows)
         if not direct_fusion:
             # .clone() is REQUIRED, not defensive. Graph mode returns a per-shape
             # model buffer, so a second same-size image overwrites the first view.
@@ -3027,19 +3036,30 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
         _text_bridge=_text_bridge)
 
     run_starts = _visual_run_starts(input_ids_cpu, image_token_id, split_sizes)
-    direct_fusion = (_premerge_patches is None
-                     and getattr(vision_model, "_rpu_vision_has_merger", False)
+    direct_fusion = (getattr(vision_model, "_rpu_vision_has_merger", False)
                      and run_starts is not None)
-    if _require_device_fusion and not direct_fusion:
-        raise ValueError("Full-device Direct Planner requires device image-token fusion")
+    if _require_device_fusion and not direct_fusion and _premerge_patches is None:
+        raise ValueError("Full-device Planner requires device image-token fusion")
     if direct_fusion:
         hidden = hidden.to(device="rpu", dtype=torch.float16).contiguous()
         with torch.no_grad():
+            if _premerge_patches is not None:
+                device_norm = (vision_model.config.hidden_size == 1024
+                               and image_grid_thw.tolist() == [[1, 32, 56]] * len(split_sizes)
+                               and hasattr(torch.ops.rpu, "qwen_drive_bev_norm"))
+                if device_norm:
+                    patches = torch.empty((len(split_sizes), 32, 56, 1024), dtype=torch.float16, device="cpu")
+                else:
+                    patches = torch.empty((pixel_values.shape[0], vision_model.config.hidden_size),
+                                          device="cpu", dtype=torch.float16)
             vision_model(
                 pixel_values.type(vision_model.dtype), grid_thw=image_grid_thw,
                 return_dict=True, _rpu_fusion_target=hidden,
                 _rpu_fusion_run_starts=run_starts,
+                **({"_rpu_premerge": patches} if _premerge_patches is not None else {}),
                 **({"_rpu_fusion_device_input": True} if _require_device_fusion else {}))
+            if _premerge_patches is not None:
+                _premerge_patches.append(patches if device_norm else vision_model.merger.norm(patches.float()))
     else:
         with torch.no_grad():
             image_outputs = fusion.get_image_features(
@@ -3049,6 +3069,8 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
                 _premerge_patches.append(vision_model.merger.norm(patches))
         image_embeds = torch.cat(list(image_outputs.pooler_output), dim=0)
         hidden_cpu = hidden.to("cpu", dtype=torch.float16)
+        if hidden_cpu.size(1) > visual_mask.size(1):
+            visual_mask = torch.nn.functional.pad(visual_mask, (0, hidden_cpu.size(1) - visual_mask.size(1)))
         visual_mask_expanded = visual_mask.unsqueeze(-1).expand_as(hidden_cpu)
         hidden_cpu = hidden_cpu.masked_scatter(
             visual_mask_expanded, image_embeds.to("cpu", dtype=torch.float16))
@@ -3059,7 +3081,7 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
     # get_rope_index path and stashes fusion.rope_deltas for decode.
     position_ids = fusion.compute_3d_position_ids(
         input_ids=input_ids_cpu,
-        inputs_embeds=hidden,
+        inputs_embeds=hidden[:, :input_ids_cpu.size(1)] if _require_device_fusion else hidden,
         image_grid_thw=image_grid_thw.detach().cpu(),
         video_grid_thw=None,
         attention_mask=attention_mask.to("cpu") if attention_mask is not None else None,

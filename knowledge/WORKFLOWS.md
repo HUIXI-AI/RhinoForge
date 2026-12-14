@@ -156,6 +156,10 @@ prepared queue when switching scene-cache groups or returning to the backbone.
 Verify changing input contents, replay counters, the graph-cache invariant,
 and fixed-seed trajectory parity with CPU FP32. [Qwen-Drive task runner](../examples/configs/qwen3_5/README.md#qwen-drive-tasks)
 
+For `planner-sft` with `rpu-full`, compare all 50 waypoints with `rpu-resident`
+across repeated requests. Check the generated token IDs for reasoning and the
+order of camera grids for BEV. See [R1 measurements](../docs/qwen_drive_inference_latency.zh.md).
+
 For the VLM performance comparison, use the same source checkpoint, raw camera
 frames and sampling steps. Compare the FP16 and optional W8A16 projection
 paths with separate Vision, text prefill and raw-scene-to-trajectory timings.

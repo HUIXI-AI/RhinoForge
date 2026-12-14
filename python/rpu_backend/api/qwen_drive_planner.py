@@ -295,6 +295,17 @@ class _PlannerAttention:
                 graph.release_prepared_queues()
 
 
+def _pack_resident_ffn(gate_up, down, index):
+    # Pair gate and up shards on each core. In block 26 the linear branch
+    # and down projection absorb 21 bits of the graph's residual scaling.
+    packed = (gate_up.cpu().view(2, 28, 64, 2, 4, 16, 16)
+              .permute(3, 1, 2, 4, 0, 5, 6).contiguous())
+    if index == 25:
+        packed[1].mul_(2.0 ** -14)
+        down = (down.cpu() * (2.0 ** -7)).to(down.device)
+    return packed.view_as(gate_up).to(gate_up.device), down
+
+
 class _PlannerResidentPrefix:
     # The released expert develops wide residuals in the later blocks.
     layers = 23
@@ -304,7 +315,7 @@ class _PlannerResidentPrefix:
         self.layers = len(expert.layers) if full else self.layers
         projections = []
         parameters = []
-        for layer in expert.layers[:self.layers]:
+        for index, layer in enumerate(expert.layers[:self.layers]):
             # Undo the column swizzle, and give each core two Q/gate heads
             # plus a replicated copy of their shared K/V head.
             logical = (layer.qkv_proj.packed.cpu().view(80, 64, 8, 16, 16)
@@ -314,11 +325,9 @@ class _PlannerResidentPrefix:
                            group[8:10]))
                 for group in logical for pair in range(2)
             ]).reshape(12288, 1024)
-            # Keep one gate and one up shard adjacent within each core.
-            gate_up = (layer.gate_up_proj.packed.cpu().view(2, 28, 64, 2, 4, 16, 16)
-                       .permute(3, 1, 2, 4, 0, 5, 6).reshape(7168, 1024))
+            gate_up, down = _pack_resident_ffn(layer.gate_up_proj.packed, layer.down_proj.packed, index)
             projections.extend((transform_linear_weight(qkv, 1).to("rpu"), layer.o_proj.packed,
-                                gate_up.to("rpu"), layer.down_proj.packed))
+                                gate_up, down))
             parameters.append(torch.cat(tuple(norm.weight.detach().half() for norm in (
                 layer.input_layernorm, layer.post_attention_layernorm, layer.q_norm, layer.k_norm
             ))))
@@ -413,8 +422,10 @@ class _PlannerResidentPrefix:
         angles = self._device(torch.arange(steps, dtype=torch.float32)
                               .mul(expert.time_embed.scale / steps).unsqueeze(1)) * self.time_freqs
         times = self._device_mlp(expert.time_mlp, torch.cat((angles.sin(), angles.cos()), dim=-1))
-        nav_condition = self._device_mlp(expert.nav_mlp, nav).expand(steps, -1).contiguous()
-        ego_condition = self._device_mlp(expert.ego_mlp, self._device(ego)).expand(steps, -1).contiguous()
+        # Broadcast singleton rows in add. Materializing expanded RPU views
+        # can read stale rows when the allocator reuses a conditioning buffer.
+        nav_condition = self._device_mlp(expert.nav_mlp, nav)
+        ego_condition = self._device_mlp(expert.ego_mlp, self._device(ego))
         modulations = torch.ops.rpu.qwen_drive_planner_device_condition(
             times + nav_condition + ego_condition, self.condition_weights, self.condition_biases,
         )

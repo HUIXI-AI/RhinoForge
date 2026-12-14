@@ -53,6 +53,7 @@ constexpr uint32_t QWEN35_TEXT_KV_CAPABILITIES =
     KV_INSERT_CAP_V2 | KV_INSERT_CAP_V16 |
     KV_INSERT_CAP_NON8_TP_V16;
 constexpr int64_t QWEN35_TEXT_KV_REASON_DDR_REQUIRED = 1;
+constexpr char DRIVE_GDN_STEP8[] = "wall_qwen35_gdn_chunk_step8_h2c64d128";
 
 enum Qwen35TextAttentionRouteFlags : int64_t {
     QWEN35_TEXT_ATTN_PREFIX_HISTORY_DDR_REQUIRED = 1LL << 0,
@@ -550,7 +551,10 @@ bool Qwen3_5Model::use_g05_gdn_local_slice(int64_t rows) const {
 std::vector<int64_t> Qwen3_5Model::g05_gdn_local_slice_arguments(int64_t rows) const {
     // Version, chunk rows, GDN64, per-core heads/padded columns, TP,
     // calls/layer, launches/call, copy width, hardware-local address ABI.
-    return {1, rows, 64, gdn_nvh_ / gdn_tp(), 16, 8, 2 + 2 * (rows / 64), 1, 2,
+    // Step8 consumes the two last-row slices inside each recurrent update.
+    const bool fused = fast_replay_enabled_ && drive_gdn_step8_;
+    return {fused ? 2 : 1, rows, 64, gdn_nvh_ / gdn_tp(), 16, 8,
+            fused ? 2 : 2 + 2 * (rows / 64), 1, 2,
             0x40000000, 0x1000000};
 }
 
@@ -5182,6 +5186,39 @@ void Qwen3_5Model::build_gdn(int layer_idx, const ChunkInfo& chunk, bool decode,
         const uint32_t a_outc  = D("gdn_c_coreout") + (uint32_t)(i * Hc * C * Dv * 2);
         rpu_launch_bmm_spm_kernel(a_qc, a_kc, D("gdn_c_attnc"), C, C, Dk, Hc, nc, BmmMode::RowByRow);
         rpu_launch_eltwise_binary_spm_kernel(D("gdn_c_attnc"), a_decc, D("gdn_c_attnc"), Hc * C * C, ValuOpType::MUL, c10::Half(1.0f), nc);
+        if (g05_local_slice && fast_replay_enabled_ && drive_gdn_step8_) {
+            // Four heads per core, two per launch. Scale Q after forming the attention matrix.
+            TORCH_INTERNAL_ASSERT(Hc == 4 && C == 64 && Dk == 128 && Dv == 128 && nc == 8);
+            rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(
+                a_gexpc, a_qc, a_qc, Hc * C, Dk, c10::Half(1.0f), ValuOpType::MUL, false, nc);
+            auto& graph = RpuKernelGraph::active();
+            for (int h = 0; h < Hc; h += 2) {
+                auto& kernel = *graph.get_kernel_reset(DRIVE_GDN_STEP8);
+                const uint32_t vec = h * C * Dk * 2;
+                const uint32_t state = D("gdn_state") + h * Dk * Dv * 2;
+                // The first seven addresses use V16 units, the rest are byte addresses.
+                const uint32_t args[] = {
+                    (a_kcdc + vec) >> 5, state >> 5, (a_vc + vec) >> 5, (a_qc + vec) >> 5,
+                    (a_outc + vec) >> 5, (D("gdn_c_attnc") + uint32_t(h * C * C * 2)) >> 5,
+                    (a_kc + vec) >> 5, a_gc + uint32_t(h * C * 2), a_gexpc + uint32_t(h * C * 2),
+                    state, a_kc + vec};
+                int reg = 0;
+                for (auto address : args) {
+                    TORCH_CHECK(kernel.set_regs(reg, uint16_t(address)) == 0 &&
+                                kernel.set_regs(reg + 1, uint16_t(address >> 16)) == 0,
+                                "Drive GDN Step8 address setup failed");
+                    reg += 2;
+                }
+                const uint16_t params[]{0, 1, 4, 8, 64, 128, 0x3c00, 32};
+                for (int j = 0; j < 8; ++j)
+                    TORCH_CHECK(kernel.set_regs(24 + j, params[j]) == 0,
+                                "Drive GDN Step8 constant setup failed");
+                TORCH_CHECK(kernel.set_regs(128, uint32_t{0}) == 0,
+                            "Drive GDN Step8 barrier reset failed");
+                graph.enqueue(kernel, {1, 4, 2}, {0, 1, 2, 3, 4, 5, 6, 7});
+            }
+            continue;
+        }
         rpu_launch_bmm_spm_kernel(a_kcdc, D("gdn_state"), a_outc, C, Dv, Dk, Hc, nc);
         rpu_launch_eltwise_binary_spm_kernel(a_vc, a_outc, a_vc, Hc * C * Dv, ValuOpType::SUB, c10::Half(1.0f), nc);
         rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(a_gexpc, a_qc, a_qc, Hc * C, Dk, c10::Half(1.0f), ValuOpType::MUL, false, nc);
@@ -7370,6 +7407,8 @@ void Qwen3_5Model::set_weights(
     const bool pack_gdn_beta_decay =
         N == 32 && hidden_size == 2560 && intermediate_size == 9216 &&
         gdn_tp() == 8 && gdn_num_v_heads == 32 && head_dim == 256;
+    drive_gdn_step8_ = pack_gdn_beta_decay && !high_precision_ &&
+        KernelCache::instance().get_kernel(DRIVE_GDN_STEP8) != nullptr;
     for (int64_t i = 0; i < N; ++i) {
         auto& lw = layer_weights_[i];
         // Every layer (full + GDN) has input_layernorm (unified channel), post_norm, MLP.

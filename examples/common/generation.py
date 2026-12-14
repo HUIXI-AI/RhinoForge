@@ -208,6 +208,13 @@ def _generate(model, cache, input_ids, decode_steps, prefill=None, tokenizer=Non
     else:
         select_token = token_selector
     reuse_logits = reuse_greedy_logits and token_selector is None and not forward_argmax
+    drive = (getattr(getattr(model, "config", None), "_rpu_qwen_drive_vlm", False) is True
+             and token_selector is None and prefill is not None and "pixel_values" in prefill
+             and prefill["pixel_values"].device.type == "rpu")
+    if drive:
+        from rpu_backend.api.qwen_drive import _drive_greedy
+        select_token = _drive_greedy
+    drive_kwargs = {"_drive_device_logits": True} if drive else {}
 
     def select_output(logits):
         # Reuse the FP16 CPU read already needed for greedy selection.
@@ -228,7 +235,7 @@ def _generate(model, cache, input_ids, decode_steps, prefill=None, tokenizer=Non
     start = time.perf_counter()
     output = model(input_ids=input_ids.to(device), past_key_values=cache,
                    logits_to_keep=1, use_cache=True, return_dict=True,
-                   **(prefill or {}))
+                   **drive_kwargs, **(prefill or {}))
     token, cpu_logits = select_output(output.logits)
     if forward_argmax:
         prefill_ms = (time.perf_counter() - start) * 1000
@@ -252,15 +259,16 @@ def _generate(model, cache, input_ids, decode_steps, prefill=None, tokenizer=Non
         # logits selection, matching the language report without an extra view.
         output = model(input_ids=token.to(device), past_key_values=cache,
                        use_cache=True, return_dict=True,
-                       **({"logits_to_keep": 1} if forward_argmax else {}))
+                       **drive_kwargs, **({"logits_to_keep": 1} if forward_argmax else {}))
         token, cpu_logits = select_output(output.logits)
         decode_ms += (time.perf_counter() - start) * 1000
         generated.append(token.cpu().clone())
     tokens = torch.cat(generated, dim=1)
     calls = len(generated) - 1
     prefill_tokens = int(input_ids.shape[1])
+    last_logits = output.logits.cpu() if cpu_logits is None else cpu_logits
     result = {"token_ids": tokens,
-              "logits": (output.logits.cpu() if cpu_logits is None else cpu_logits).clone(),
+              "logits": (last_logits.float() if drive else last_logits).clone(),
               "first_logits": first_logits,
               "generation": {
                   "prefill_tokens": prefill_tokens, "decode_calls": calls,

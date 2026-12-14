@@ -178,6 +178,7 @@ struct Call{uint32_t src,dst;std::vector<int64_t>is,os,begin;int cores;bool loca
 std::vector<Call>calls;
 void rpu_launch_slice_spm_kernel(uint32_t s,uint32_t d,const std::vector<int64_t>&is,const std::vector<int64_t>&os,const std::vector<int64_t>&b,int n,bool local=false){calls.push_back({s,d,is,os,b,n,local});}
 struct Model{
+ bool drive_gdn_step8_=false;
  bool action_mode_=false,z2_bound_=false,debug=false,fast_replay_enabled_=true,retained_prefill_graph_=true,has_gdn_=true,complete=true;
  int cores=8,layers=24,h=2048,inter=6144,nq=8,nkv=8,hd=256;
  int64_t gdn_nvh_=16,gdn_dk_=128,gdn_dv_=128,gdn_conv_dim_=6144,gdn_kc_=4;
@@ -249,6 +250,14 @@ int main(){
  calls.clear();drive.slice(chunk,true);
  assert(calls.size()==1&&calls[0].local&&calls[0].cores==8);
  assert(calls[0].os==std::vector<int64_t>({4,1}));
+ auto fused=drive;fused.drive_gdn_step8_=true;
+ assert(fused.layout_hash()==drive.layout_hash());
+ fused.fast_replay_enabled_=true;
+ assert(fused.layout_hash()!=drive.layout_hash()&&fused.cost_identity()!=drive.cost_identity());
+ reject([&]{fused.slice(chunk);});
+ fused.plan(chunk);
+ assert(fused.routes[0].args==std::vector<int64_t>({2,384,64,4,16,8,2,1,2,0x40000000,0x1000000}));
+ fused.slice(chunk);
  assert(!drive.use_g05_gdn_local_slice(448));
 }
 '''

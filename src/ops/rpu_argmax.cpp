@@ -5,6 +5,7 @@
 #include "rhino_launch_queue.h"
 #include "rpu_ops.h"
 #include "rpu_spm_allocator.h"
+#include <torch/library.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -85,7 +86,7 @@ static KernelId get_argmin_kernel_id(int64_t reduce_dim, int64_t C, bool select_
 // Input: [B, N, C], Output: [B, N]
 // =============================================================================
 static void rpu_launch_argmax_reduceC_kernel(const at::Tensor &input, at::Tensor &output,
-                                             bool select_last_index) {
+                                             bool select_last_index, bool device_input = false) {
     TORCH_CHECK(input.dim() == 3, "argmax reduceC expects 3D input [B, N, C]");
     SpmAllocator::ScopedTemporary scratch;
 
@@ -122,7 +123,12 @@ static void rpu_launch_argmax_reduceC_kernel(const at::Tensor &input, at::Tensor
 
     // Copy input to SPM
     const c10::Half* in_ptr = input.data_ptr<c10::Half>();
-    ddr_to_spm(spm_input.get_cpu_ptr(), in_ptr, x_bytes);
+    if (device_input) {
+        rpu_launch_ddr_broadcast_spm_dma_immediate(input.data_ptr<c10::Half>(), input.numel(),
+                                                  SPM_ALLOC.addr(0, spm_input.get_rpu_addr()), 1);
+    } else {
+        ddr_to_spm(spm_input.get_cpu_ptr(), in_ptr, x_bytes);
+    }
 
     // Calculate grid dimensions
     int64_t normal_blk_n = is_C128 ? 256 : 16;
@@ -815,4 +821,31 @@ at::Tensor rpu_argmin(const at::Tensor &self, c10::optional<int64_t> dim,
     } else {
         return output_3d.reshape(output_sizes);
     }
+}
+
+// The reduction kernel uses a 16-bit column count. Only the 16 tile
+// winners need comparison on the host, in vocabulary order for ties.
+static at::Tensor qwen_drive_top1(const at::Tensor& logits) {
+    constexpr int64_t tiles = 16, width = 15520;
+    TORCH_CHECK(!RpuKernelGraph::has_active() && logits.device().type() == at::kPrivateUse1 &&
+                logits.scalar_type() == at::kHalf && logits.is_contiguous() &&
+                logits.sizes() == at::IntArrayRef({1, tiles * width}),
+                "Expected one contiguous FP16 Qwen-Drive logit row");
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    auto winners = at::empty({tiles}, at::TensorOptions().dtype(at::kInt).device(at::kCPU));
+    rpu_launch_argmax_reduceC_kernel(logits.view({1, tiles, width}), winners, false, true);
+    auto scores = rpu_to_cpu_zerocopy(logits);
+    const auto* ids = winners.const_data_ptr<int32_t>();
+    const auto* values = scores.const_data_ptr<c10::Half>();
+    int64_t best = 0;
+    for (int64_t i = 0; i < tiles; ++i) {
+        TORCH_CHECK(ids[i] >= 0 && ids[i] < width, "Invalid Qwen-Drive top1 index");
+        const auto index = i * width + ids[i];
+        if (values[index] > values[best]) best = index;
+    }
+    return at::full({1, 1}, best, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+}
+
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+    m.def("qwen_drive_top1(Tensor logits) -> Tensor", TORCH_FN(qwen_drive_top1));
 }

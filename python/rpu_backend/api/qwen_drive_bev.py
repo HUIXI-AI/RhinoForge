@@ -4,18 +4,56 @@ from torch.nn import functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
 
+class _BEVUpsample(torch.nn.Module):
+    """Non-overlapping 2x2 transposed convolution as one projection per input pixel."""
+
+    def __init__(self, layer):
+        super().__init__()
+        from .qwen_drive_planner import _PlannerLinear
+
+        if (layer.kernel_size != (2, 2) or layer.stride != (2, 2)
+                or layer.padding != (0, 0) or layer.output_padding != (0, 0)
+                or layer.dilation != (1, 1) or layer.groups != 1):
+            raise ValueError("RPU BEV upsampling requires non-overlapping 2x2 filters")
+        # Flatten [dy, dx, out] so a reshape and transpose restore the spatial grid.
+        projection = torch.nn.Linear(layer.in_channels, 4 * layer.out_channels, bias=False, device="meta")
+        projection.weight = torch.nn.Parameter(
+            layer.weight.detach().permute(2, 3, 1, 0).reshape(4 * layer.out_channels, layer.in_channels),
+            requires_grad=False,
+        )
+        self.projection = _PlannerLinear(projection)
+        self.register_buffer("bias", None if layer.bias is None else layer.bias.detach())
+
+    def forward(self, features):
+        batch, _, height, width = features.shape
+        with torch._C._DisableTorchDispatch():
+            pixels = self.projection(features.permute(0, 2, 3, 1).contiguous())
+        grid = pixels.view(batch, height, width, 2, 2, -1).transpose(2, 3)
+        output = grid.reshape(batch, 2 * height, 2 * width, -1)
+        if self.bias is not None:
+            output.add_(self.bias)
+        return output.permute(0, 3, 1, 2)
+
+
+def prepare_bev_upsampling(bev):
+    for stage in bev.adaptor.stages:
+        for index, layer in enumerate(stage):
+            if isinstance(layer, torch.nn.ConvTranspose2d):
+                stage[index] = _BEVUpsample(layer)
+
+
 def _bilinear_neighbors(grid, height, width):
-    sizes = grid.new_tensor((width, height))
-    positions = (grid + 1) * sizes / 2 - 0.5
+    positions = (grid + 1) * grid.new_tensor((width / 2, height / 2)) - 0.5
     origin = positions.floor()
-    delta = positions - origin
-    offsets = grid.new_tensor(((0, 0), (1, 0), (0, 1), (1, 1)))
-    neighbors = origin.unsqueeze(-2) + offsets
-    valid = ((neighbors >= 0) & (neighbors < sizes)).all(-1)
-    weights = torch.where(offsets.bool(), delta.unsqueeze(-2), 1 - delta.unsqueeze(-2)).prod(-1)
-    x, y = neighbors.unbind(-1)
-    indices = (y * width + x).masked_fill(~valid, 0).int()
-    return indices, weights.masked_fill(~valid, 0)
+    dx, dy = (positions - origin).unbind(-1)
+    x, y = origin.unbind(-1)
+    left, right = (x >= 0) & (x < width), (x >= -1) & (x < width - 1)
+    top, bottom = (y >= 0) & (y < height), (y >= -1) & (y < height - 1)
+    valid = torch.stack((left & top, right & top, left & bottom, right & bottom), -1)
+    weights = torch.stack(((1 - dx) * (1 - dy), dx * (1 - dy), (1 - dx) * dy, dx * dy), -1)
+    base = (y * width + x).int()
+    indices = torch.stack((base, base + 1, base + width, base + width + 1), -1)
+    return indices.masked_fill_(~valid, 0), weights.masked_fill_(~valid, 0)
 
 
 def _sample_grid(features, grid):
@@ -85,20 +123,23 @@ class BEVConv3dOnRPU(torch.nn.Module):
         height = (input_h + 2 * pad_h - kernel_h) // stride_h + 1
         width = (input_w + 2 * pad_w - kernel_w) // stride_w + 1
         tile_h, tile_w = min(height, 16), min(width, 32)
+        # Cover the reduced square grids without padding the last tile.
+        if height == width and height in (25, 50, 100):
+            tile_h, tile_w = 25, 25
         padded_h, padded_w = height + (-height % tile_h), width + (-width % tile_w)
         required_h = (padded_h - 1) * stride_h + kernel_h
         required_w = (padded_w - 1) * stride_w + kernel_w
-        padded = F.pad(volume[0].half(), (pad_w, required_w - input_w - pad_w,
-                                        pad_h, required_h - input_h - pad_h, pad_z, pad_z))
-        windows = padded.unfold(1, kernel_z, 1)
+        planes = volume[0].permute(1, 2, 3, 0).contiguous().half()
+        padded = F.pad(planes, (0, 0, pad_w, required_w - input_w - pad_w,
+                                pad_h, required_h - input_h - pad_h, pad_z, pad_z))
+        windows = padded.unfold(0, kernel_z, 1).transpose(-2, -1)
         output = volume.new_empty((1, self.output_channels, 16, padded_h, padded_w))
         for z in range(0, 16, 8):
             for y in range(0, padded_h, tile_h):
                 for x in range(0, padded_w, tile_w):
                     y0, x0 = y * stride_h, x * stride_w
                     y1, x1 = y0 + (tile_h - 1) * stride_h + kernel_h, x0 + (tile_w - 1) * stride_w + kernel_w
-                    patch = windows[:, z:z + 8, y0:y1, x0:x1]
-                    patch = patch.permute(1, 2, 3, 4, 0).flatten(3).contiguous().to("rpu")
+                    patch = windows[z:z + 8, y0:y1, x0:x1].contiguous().flatten(3).to("rpu")
                     # The sampling mode must not route eager convolutions through the FakeTensor shim.
                     with torch._C._DisableTorchDispatch():
                         tile = torch.ops.rpu.conv2d_mc_nhwc(

@@ -1911,7 +1911,7 @@ def _plan_qwen3_5_decode(text_model):
 
 def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
                      position_ids=None, multimodal_prefill=False,
-                     preflight_plan=None, _private_cpu_prefill=False):
+                     preflight_plan=None, _private_cpu_prefill=False, _drive_real_len=None):
     """Drive the device text decoder for one forward and return the raw output.
 
     ``hidden`` is the already-embedded [B, seq, hidden] input (the orchestration
@@ -1943,6 +1943,11 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
         attention_mask = attention_mask.to("rpu")
     seq_len = hidden.shape[1]
     real_len = seq_len
+    if _drive_real_len is not None:
+        if (not multimodal_prefill or preflight_plan is None or seq_len != preflight_plan[0]
+                or not 1 < _drive_real_len <= seq_len):
+            raise ValueError("Qwen-Drive padded embeddings must match the image prefill plan")
+        real_len = _drive_real_len
     if preflight_plan is None:
         preflight_plan = _preflight_qwen3_5_text(
             text_model, cache, real_len,

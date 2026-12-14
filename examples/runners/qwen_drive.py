@@ -149,6 +149,23 @@ def _use_coarse_bev_grid(model, stride=4):
     transformer.uvtr_occ_proj = torch.nn.Identity()
 
 
+def _use_half_resolution_occupancy(transformer):
+    import torch
+
+    # Match the 100x100 REF decoder: resize class scores before selecting labels.
+    for name in ("occ_voxel_size", "nuplan_occ_voxel_size"):
+        x, y, z = getattr(transformer, name)
+        setattr(transformer, name, (2 * x, 2 * y, z))
+
+    def restore_grid(_module, _inputs, scores):
+        batch, width, height, depth, classes = scores.shape
+        planes = scores.permute(0, 3, 4, 1, 2).reshape(batch, depth * classes, width, height)
+        planes = torch.nn.functional.interpolate(planes, scale_factor=2, mode="bilinear", align_corners=False)
+        return planes.reshape(batch, depth, classes, 2 * width, 2 * height).permute(0, 3, 4, 1, 2)
+
+    transformer.occ_pred_head.register_forward_hook(restore_grid)
+
+
 def _limit_planner_image_pixels(scene, processor, budget):
     from qwen_drive.scene import smart_resize
 
@@ -170,6 +187,64 @@ def _limit_planner_image_pixels(scene, processor, budget):
     return replace(scene, views=views)
 
 
+def _camera_inputs(processor, scene, *, reasoning=None):
+    """Keep official bicubic resizing, then normalize and patch all cameras together."""
+    from copy import copy
+    from functools import partial
+
+    import torch
+
+    def process(owner):
+        return owner(scene) if reasoning is None else owner(scene, with_reasoning=reasoning)
+
+    if (not hasattr(torch.ops.rpu, "qwen_drive_patchify")
+            or (processor.patch_size, processor.merge_size, processor.temporal_patch_size) != (16, 2, 2)):
+        return process(processor)
+
+    from torchvision.transforms import InterpolationMode, functional as TF
+
+    def planes(image, size):
+        if reasoning is None:
+            from qwen_drive_perception.dataset import smart_resize
+
+            image = TF.resize(image, list(reversed(size)), interpolation=InterpolationMode.BICUBIC)
+            height, width = smart_resize(image.height, image.width, processor.factor)
+        else:
+            from qwen_drive.scene import smart_resize
+
+            frame = image
+            image = frame.load()
+            if frame.target_size is not None:
+                image = TF.resize(image, list(reversed(frame.target_size)), interpolation=InterpolationMode.BICUBIC)
+                size = processor.grid_pixel_limit
+            height, width = smart_resize(image.height, image.width, processor.factor, processor.min_pixels, size)
+        image = TF.resize(image, [height, width], interpolation=InterpolationMode.BICUBIC)
+        return TF.pil_to_tensor(image).flatten(), (height // 16, width // 16)
+
+    compact = copy(processor)
+    compact._patchify = planes
+    if reasoning is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Camera calibration also reads each image for its original dimensions.
+        scene = copy(scene)
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            images = dict(zip(scene.cam_order, workers.map(scene.image, scene.cam_order)))
+        scene.image = images.__getitem__
+    else:
+        from rpu_backend.api.qwen_drive import _encode_planner_images
+
+        compact.encode_images = partial(_encode_planner_images, compact)
+    result = process(compact)
+    inputs = result[0] if reasoning is None else result
+    grid = inputs["image_grid_thw"][:, 1:].flatten().tolist()
+    if len(grid) > 24 or max(grid) > 64:
+        return process(processor)
+    inputs["pixel_values"] = torch.ops.rpu.qwen_drive_patchify(
+        inputs["pixel_values"].to("rpu", dtype=torch.float16), grid)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -178,7 +253,7 @@ def main():
     parser.add_argument("--task", choices=("bev", "direct", "reasoning"), required=True)
     parser.add_argument("--backbone", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--vlm-w8a16", action="store_true",
-                        help="pack Direct Planner VLM block projections in W8A16 at load time")
+                        help="pack VLM block projections in W8A16 at load time")
     parser.add_argument("--planner", choices=("planner-sft", "planner-rl"), default="planner-sft")
     parser.add_argument("--planner-steps", type=int, help="override the checkpoint's flow steps for an experiment")
     parser.add_argument("--planner-image-pixels", type=int,
@@ -188,8 +263,8 @@ def main():
     parser.add_argument("--frame", help="directory name under data/demo/perception")
     parser.add_argument("--bev-voxel-convolutions", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
-    parser.add_argument("--bev-coarse-grid", action="store_true",
-                        help="experimental 50x50 internal BEV grid")
+    parser.add_argument("--bev-coarse-grid", type=int, nargs="?", const=50, choices=(50, 100),
+                        help="experimental BEV grid (50 by default, 100 also halves the occupancy grid)")
     parser.add_argument("--bev-full-ref", type=Path, help="compiled BEV head for the fixed eight-camera demo")
     parser.add_argument("--bev-full-occ-ref", type=Path,
                         help="occupancy decoder paired with the fixed-frame 100x100 BEV ref")
@@ -214,15 +289,18 @@ def main():
         parser.error("warmup must be nonnegative, runs and threads must be positive")
     if args.task == "direct" and args.planner == "planner-rl":
         parser.error("the official RL planner is configured for reasoning")
-    if args.vlm_w8a16 and (args.task != "direct" or args.backbone != "rpu"):
-        parser.error("--vlm-w8a16 requires --task direct --backbone rpu")
+    if args.vlm_w8a16 and (args.backbone != "rpu" or (
+        args.task == "reasoning" and args.planner_projection_attention not in ("rpu-resident", "rpu-full")
+    )):
+        parser.error("--vlm-w8a16 requires an RPU backbone and rpu-resident or rpu-full for reasoning")
     if "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling) and args.task != "bev":
         parser.error("RPU BEV head operators require --task bev")
     if args.planner_projection_attention != "cpu" and args.task == "bev":
         parser.error("--planner-projection-attention requires direct or reasoning for RPU execution")
-    if (args.planner_projection_attention in ("rpu-resident", "rpu-full")
-            and (args.task != "direct" or args.backbone != "rpu")):
-        parser.error("Resident Planner modes require --task direct --backbone rpu")
+    if args.planner_projection_attention in ("rpu-resident", "rpu-full") and args.backbone != "rpu":
+        parser.error("Resident Planner modes require --backbone rpu")
+    if args.planner_projection_attention == "rpu-full" and args.planner != "planner-sft":
+        parser.error("The full-device Planner requires the planner-sft weights")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
     bev_components = (args.bev_map_ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref)
     if args.bev_full_occ_ref and not args.bev_full_ref:
@@ -244,6 +322,8 @@ def main():
             parser.error("--bev-full-ref requires the released eight-camera frame metadata")
     if args.bev_voxel_encoder_ref and args.bev_coarse_grid:
         parser.error("--bev-voxel-encoder-ref requires the original 200x200 grid")
+    if args.bev_coarse_grid == 100 and occupancy_path:
+        parser.error("the 100x100 occupancy grid requires the native occupancy decoder")
     if args.bev_coarse_grid and args.task != "bev":
         parser.error("--bev-coarse-grid requires --task bev")
     if args.planner_steps is not None and (args.task == "bev" or args.planner_steps < 1):
@@ -287,6 +367,12 @@ def main():
 
     torch.set_num_threads(args.threads)
     max_seq_len = 8192
+    if args.task == "reasoning" and args.backbone == "rpu" and args.planner_projection_attention != "cpu":
+        from rpu_backend.graph import GraphRuntimePolicy
+
+        # Vision, prefill and decode stay live alongside Planner attention and projection.
+        if not GraphRuntimePolicy.from_environment(graph_arena_count=5).prepare_arenas():
+            raise RuntimeError("Qwen-Drive reasoning requires RPU graph arenas before weight upload")
     backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len,
                              vlm_w8a16=args.vlm_w8a16)
     planner = None
@@ -302,7 +388,12 @@ def main():
                 p for p in sorted(root.iterdir()) if (p / "frame.json").is_file())
             frame = PerceptionFrame(frame_path)
             tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
-            inputs, metadata = PerceptionProcessor(tokenizer)(frame)
+            processor = PerceptionProcessor(tokenizer)
+            inputs, metadata = (_camera_inputs(processor, frame) if args.backbone == "rpu"
+                                else processor(frame))
+            if args.backbone == "rpu":
+                text = backbone.model.language_model._rpu_qwen3_5
+                torch.ops.rpu.qwen3_5_set_fast_replay(text.handle, True)
             cache = (Qwen3_5Cache.from_model(backbone, max_seq_len)
                      if args.backbone == "rpu" else None)
             feature_times = []
@@ -322,7 +413,13 @@ def main():
             head = load_bev_head(args.checkpoint, voxel_convolutions=args.bev_voxel_convolutions,
                                  deformable_sampling=args.bev_deformable_sampling)
             if args.bev_coarse_grid:
-                _use_coarse_bev_grid(head.bev_modeling)
+                _use_coarse_bev_grid(head.bev_modeling, stride=200 // args.bev_coarse_grid)
+                if args.bev_coarse_grid == 100:
+                    _use_half_resolution_occupancy(head.bev_modeling.head.transformer)
+                    if args.bev_voxel_convolutions == "rpu" and not adaptor_ref:
+                        from rpu_backend.api.qwen_drive_bev import prepare_bev_upsampling
+
+                        prepare_bev_upsampling(head.bev_modeling)
 
             if full_ref:
                 head.bev_modeling.forward = _bev_ref_head(executor, full_ref, full_occ_ref)
@@ -378,6 +475,9 @@ def main():
             from qwen_drive.benchmarks import read_scene_file
             from qwen_drive.images import ImageArchive
 
+            if args.planner_projection_attention == "rpu-resident":
+                text = backbone.model.language_model._rpu_qwen3_5
+                torch.ops.rpu.qwen3_5_set_fast_replay(text.handle, True)
             planner = load_planner(args.checkpoint, args.planner, backbone=backbone,
                                    backbone_device=args.backbone, max_seq_len=max_seq_len,
                                    projection_attention_device=args.planner_projection_attention)
@@ -396,6 +496,8 @@ def main():
                 if args.planner_image_pixels is not None:
                     driving_scene = _limit_planner_image_pixels(
                         driving_scene, processor, args.planner_image_pixels)
+                if args.backbone == "rpu":
+                    return _camera_inputs(processor, driving_scene, reasoning=args.task == "reasoning")
                 return processor(driving_scene, with_reasoning=args.task == "reasoning")
 
             planner_head_times = []
@@ -450,6 +552,8 @@ def main():
             "shapes": {key: list(value.shape) for key, value in output.items()
                        if isinstance(value, np.ndarray)},
         }
+        if args.vlm_w8a16:
+            report["vlm_block_precision"] = "w8a16"
         if args.task == "bev":
             if full_ref:
                 report["bev_full_ref"] = True
@@ -472,8 +576,6 @@ def main():
         else:
             report["projection_attention"] = args.planner_projection_attention
             report["planner_steps"] = args.planner_steps or planner.config.num_inference_steps
-            if args.vlm_w8a16:
-                report["vlm_block_precision"] = "w8a16"
             if args.planner_image_pixels is not None:
                 report["planner_image_pixels"] = args.planner_image_pixels
             stage_timings.extend(latency_timing(planner_head_times[args.warmup:],

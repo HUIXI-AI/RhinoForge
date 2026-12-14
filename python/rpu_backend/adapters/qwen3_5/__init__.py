@@ -74,6 +74,7 @@ from .text import (  # noqa: F401
 from .vision import (
     _prepare_qwen3_5_multimodal_spm,
     _resolve_vision_install_options,
+    _visual_run_starts,
     install_qwen3_5_vision_for_rpu,
     fuse_visual_embeds,
 )
@@ -1087,7 +1088,7 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
                          output_attentions=None, output_hidden_states=None,
                          return_dict=None, cache_position=None,
                          _drive_bev_features=False, _drive_planner_cache_only=False,
-                         _drive_device_prefill=False, **kw):
+                         _drive_device_prefill=False, _drive_device_logits=False, **kw):
     """Top forward for Qwen3_5ForConditionalGeneration (fusion-shaped).
 
     embed → optional vision fuse (direct merger DMA + 3D M-RoPE) → text
@@ -1139,14 +1140,15 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         not getattr(self.config, "_rpu_qwen_drive_vlm", False) or pixel_values is None
     ):
         raise ValueError("BEV feature extraction requires a Qwen-Drive image prefill")
-    if _drive_planner_cache_only and (
-        not getattr(self.config, "_rpu_qwen_drive_vlm", False) or pixel_values is None
-        or _drive_bev_features
-    ):
-        raise ValueError("Planner cache extraction requires a Qwen-Drive image prefill")
-    if _drive_device_prefill and (not _drive_planner_cache_only or input_ids is None
-                                  or inputs_embeds is not None):
-        raise ValueError("Device Planner prefill requires Qwen-Drive image and token inputs")
+    if _drive_planner_cache_only or _drive_device_prefill or _drive_device_logits:
+        if not getattr(self.config, "_rpu_qwen_drive_vlm", False) or _drive_bev_features:
+            raise ValueError("Planner execution requires a Qwen-Drive backbone")
+        if _drive_device_prefill and (pixel_values is None or input_ids is None):
+            raise ValueError("Device Planner prefill requires Qwen-Drive image and token inputs")
+        if pixel_values is None and (
+            input_ids is None or input_ids.shape != (1, 1) or not past_key_values.position
+        ):
+            raise ValueError("Planner cache append requires one token and a live scene cache")
     if pixel_values_videos is not None or video_grid_thw is not None:
         raise NotImplementedError(
             "Qwen3.5 device inference does not support video inputs.")
@@ -1221,10 +1223,26 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
     # 1. embed (CPU→device prep stays OUTSIDE any capture scope).
     caller_embeds = inputs_embeds is not None
     private_cpu_prefill = False
-    if _drive_device_prefill:
+    device_gather = _drive_device_prefill or (
+        (_drive_bev_features or (_drive_device_logits and pixel_values is not None))
+        and hasattr(torch.ops.rpu, "qwen_drive_gather_text"))
+    if device_gather:
+        # Reserve the GDN alignment tail before the merger writes the image rows.
+        ids = input_ids.to("cpu").contiguous()
+        padding = text_preflight_plan[0] - request_len
+        if padding:
+            ids = torch.nn.functional.pad(ids, (0, padding), value=self.config.image_token_id)
         hidden = torch.ops.rpu.qwen_drive_gather_text(
-            inner.embed_tokens.weight, input_ids.to("cpu").contiguous(), self.config.image_token_id,
+            inner.embed_tokens.weight, ids, self.config.image_token_id,
         )
+        if padding:
+            hidden[:, request_len:].zero_()
+    elif ((_drive_device_logits or _drive_planner_cache_only) and pixel_values is None
+            and inner.embed_tokens.weight.device.type == "rpu"
+            and hasattr(torch.ops.rpu, "qwen_drive_gather_text")):
+        # A decoded image marker is an ordinary token, never a hole for the merger.
+        hidden = torch.ops.rpu.qwen_drive_gather_text(
+            inner.embed_tokens.weight, input_ids.cpu().contiguous(), -1)
     elif caller_embeds:
         hidden = inputs_embeds.to(device="rpu", dtype=torch.float16).contiguous()
     else:
@@ -1259,7 +1277,7 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
             attention_mask=attention_mask,
             mm_token_type_ids=mm_token_type_ids,
             past_key_values=cache, _premerge_patches=premerge_patches,
-            **({"_require_device_fusion": True} if _drive_device_prefill else {}))
+            **({"_require_device_fusion": True} if device_gather else {}))
 
     # 3. text decoder (device): returns [B, real_len, hidden].
     out = run_qwen3_5_text(
@@ -1267,12 +1285,23 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         position_ids=position_ids,
         multimodal_prefill=pixel_values is not None,
         preflight_plan=text_preflight_plan,
+        **({"_drive_real_len": request_len} if device_gather else {}),
         _private_cpu_prefill=private_cpu_prefill)
     if _drive_planner_cache_only:
         if _drive_device_prefill:
             return cache, position_ids[:, -1:].contiguous()
         return cache
     if _drive_bev_features:
+        if (out.size(-1) == 2560 and hasattr(torch.ops.rpu, "qwen_drive_bev_norm")
+                and image_grid_thw.size(0) in (6, 8)
+                and image_grid_thw.tolist() == [[1, 32, 56]] * image_grid_thw.size(0)):
+            starts = _visual_run_starts(input_ids.cpu(), self.config.image_token_id,
+                                        [448] * image_grid_thw.size(0))
+            if starts is not None:
+                weight = 1 + inner._rpu_qwen3_5.drive_bev_norm_weight
+                tokens = torch.ops.rpu.qwen_drive_bev_norm(
+                    out[0], weight.to("rpu", dtype=torch.float16), None, starts, inner.config.rms_norm_eps)
+                return premerge_patches[0], tokens.cpu()
         image_mask = input_ids.to("cpu")[0] == self.config.image_token_id
         image_tokens = out[0].to("cpu")[image_mask]
         normalized = inner.norm._norm(image_tokens.float())
@@ -1292,8 +1321,10 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
     logits = torch.ops.rpu.linear_with_accumulation(
         flat, self._lm_head_w_rpu_keepalive, None, 1,
         topology.lm_head_tp if topology is not None else 8, state.linear_acc32)
-    logits = logits.reshape(*head_in.shape[:-1], logits.shape[-1]).to("cpu").to(torch.float32)
-    return Qwen3_5CausalLMOutputWithPast(
+    logits = logits.reshape(*head_in.shape[:-1], logits.shape[-1])
+    if not _drive_device_logits:
+        logits = logits.to("cpu").to(torch.float32)
+    output = Qwen3_5CausalLMOutputWithPast(
         loss=None,
         logits=logits,
         past_key_values=cache,
@@ -1301,6 +1332,9 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         attentions=None,
         rope_deltas=getattr(self.model, "rope_deltas", None),
     )
+    if _drive_device_prefill:
+        return output, position_ids[:, -1:].contiguous()
+    return output
 
 
 register_adapter("Qwen3_5ForConditionalGeneration", Qwen3_5Adapter)

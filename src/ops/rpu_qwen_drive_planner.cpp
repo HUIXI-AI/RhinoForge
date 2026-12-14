@@ -247,10 +247,27 @@ static at::Tensor qwen_drive_planner_resident_prefix(
     broadcast(scale, normalized, normalized, h, ValuOpType::MUL);
     broadcast(shift, normalized, normalized, h, ValuOpType::ADD);
   };
-  auto residual = [&](uint32_t scale) {
+  // RMSNorm removes the common residual scale. Keep both addends in the
+  // same units across the two high-gain blocks of the released expert.
+  auto attenuate = [&](uint32_t x, int shift) {
+    rpu_launch_eltwise_binary_scalar_spm_kernel(x, c10::Half(std::ldexp(1.f, -shift)), x,
+                                               m * h, ValuOpType::MUL, cores);
+  };
+  auto residual = [&](uint32_t scale, int64_t layer, bool ffn) {
     SpmAllocator::ScopedTemporary phase;
     const auto dense = absolute(allocate(m * h));
     rpu_launch_all_gather_spm_kernel(projected, dense, m, h / cores, 2, cores, rpu_resolve_all_gather_schedule(h / cores, 2));
+    if (layer == 25 && ffn) {
+      // The up and down projections already account for 14 + 7 bits.
+      attenuate(state, 10);
+      attenuate(state, 9);
+      attenuate(dense, 5);
+    } else if (layer > 25) {
+      attenuate(dense, 13);
+      attenuate(dense, 13);
+    } else if (layer >= 23) {
+      attenuate(dense, 7);
+    }
     rpu_launch_eltwise_binary_scalar_spm_kernel(scale, c10::Half(1), scale, h, ValuOpType::ADD, cores);
     broadcast(scale, dense, dense, h, ValuOpType::MUL);
     rpu_launch_eltwise_add_spm_kernel(state, dense, state, m * h);
@@ -309,7 +326,8 @@ static at::Tensor qwen_drive_planner_resident_prefix(
         rpu_launch_all_gather_spm_kernel(absolute(attention), merged, m, a, 2, cores, rpu_resolve_all_gather_schedule(a, 2));
         rpu_launch_linear_spm_to_spm_kernel(merged, weights[4 * layer + 1], projected, m, h, cores * a, 1, cores, 0);
       }
-      residual(affine + 4 * h);
+      if (layer == 23) attenuate(state, 7);
+      residual(affine + 4 * h, layer, false);
       {
         // Reuse the gate / up scratch once its local SwiGLU result is ready.
         SpmAllocator::ScopedTemporary phase;
@@ -325,13 +343,13 @@ static at::Tensor qwen_drive_planner_resident_prefix(
         rpu_launch_all_gather_spm_kernel(activated, intermediate, m, f, 2, cores, rpu_resolve_all_gather_schedule(f, 2));
         rpu_launch_linear_spm_to_spm_kernel(intermediate, weights[4 * layer + 3], projected, m, h, f * cores, 1, cores, 0);
       }
-      residual(affine + 10 * h);
+      residual(affine + 10 * h, layer, true);
     }
     if (full) {
       const auto normalized = absolute(allocate(m * h));
       const auto endpoint = absolute(allocate(m * 128));
       const auto update = absolute(allocate(m * 16));
-      const auto current = absolute(allocate(m * 16));
+
       rpu_launch_ddr_broadcast_spm_dma(*out_params, 0, h + 128, gamma, cores);
       rms(state, normalized, gamma, m, h);
       rpu_launch_linear_spm_to_spm_kernel(normalized, *out_weight, projected, m, 128, h, 1, cores, 0);
@@ -339,11 +357,16 @@ static at::Tensor qwen_drive_planner_resident_prefix(
                                       rpu_resolve_all_gather_schedule(16, 2));
       broadcast(gamma + 2 * h, endpoint, endpoint, 128, ValuOpType::ADD);
       rpu_launch_slice_spm_kernel(endpoint, update, {m, 128}, {m, 16}, {0, 0}, cores, true);
-      rpu_launch_ddr_broadcast_spm_dma(*waypoints, 0, m * 16, current, cores);
-      rpu_launch_eltwise_sub_spm_kernel(update, current, update, m * 16);
-      rpu_launch_eltwise_binary_scalar_spm_kernel(update, c10::Half(gain), update, m * 16,
-                                                 ValuOpType::MUL, cores);
-      rpu_launch_eltwise_add_spm_kernel(current, update, update, m * 16);
+      // The final Euler step is the endpoint. Subtracting the current point
+      // and adding it back in FP16 loses small displacements near the origin.
+      if (c10::Half(gain) != c10::Half(1)) {
+        const auto current = absolute(allocate(m * 16));
+        rpu_launch_ddr_broadcast_spm_dma(*waypoints, 0, m * 16, current, cores);
+        rpu_launch_eltwise_sub_spm_kernel(update, current, update, m * 16);
+        rpu_launch_eltwise_binary_scalar_spm_kernel(update, c10::Half(gain), update, m * 16,
+                                                   ValuOpType::MUL, cores);
+        rpu_launch_eltwise_add_spm_kernel(current, update, update, m * 16);
+      }
       rpu_launch_spm_copy_ddr_dma(update, output, 0, m * 16);
     } else {
       rpu_launch_spm_copy_ddr_dma(state, output, 0, m * h);

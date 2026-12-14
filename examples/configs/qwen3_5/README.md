@@ -59,35 +59,27 @@ BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占�
 规划默认生成一条轨迹，包含 50 个 `(x, y, heading)` 车体坐标系路点。
 规划的 `end_to_end_latency` 从原始场景开始，覆盖相机帧读取、解码和预处理、主干及轨迹生成。`total_latency` 单独记录预处理后的模型推理，`preprocessing_latency` 记录输入准备。BEV 分别计时，主干生成特征并释放模型后再加载感知头，以降低内存峰值。计时排除模型初始化和结果文件写入。
 
+两条规划路径的复测参数和对照方法见 [Qwen-Drive Planner 复测](../../../docs/qwen_drive_planner_latency.zh.md)。
+VQA、直接规划、推理后规划和 BEV 感知的实测结果及 CPU/RPU 分工见 [Qwen-Drive 四条推理路径板测](../../../docs/qwen_drive_inference_latency.zh.md)。
+
 支持相应算子的 RhinoForge 构建可通过以下开关评估任务头的 RPU 路径。
 
 - BEV 使用 `--bev-voxel-convolutions rpu --bev-deformable-sampling rpu`，在 RPU 执行体素与占用分支的 3D 卷积以及可变形注意力的双线性采样。体素汇聚、采样坐标计算、其余网络层和输出解析使用 CPU。
 - Planner 使用 `--planner-projection-attention rpu`，在 RPU 执行规划专家的线性层和联合注意力。支持原生共享 DDR 投影的构建会复用 50 路点投影缓冲区，将输入直接转换到共享内存，并由各 RPU 核写回自己的输出列。每次规划上传一次场景 K/V，随后仅更新路点 K/V 和查询。注意力使用 Graph 重放，各步的调制投影提前批量计算。CPU 执行 FP32 归一化、调制应用和轨迹积分。
-- Direct Planner 可用 `--backbone rpu --planner-projection-attention rpu-resident`，每个采样步把前 23 层的投影、归一化、旋转位置编码、注意力和前馈合并成一张 RPU 图。后 9 层继续使用支持大范围 FP32 中间值的路径。该模式需要一条 50 路点轨迹和 RPU 场景缓存，FP16 常驻计算会带来数值差异。
-- 性能测试可选 `--backbone rpu --planner-projection-attention rpu-full`，启用 VLM 的 RPU 文本查表、视觉合并和文本预填充图快速重放。Planner 的 32 层、输出投影和 Euler 更新均在 RPU 执行。该模式会改变 FP16 数值结果。帧解码、输入准备和最终轨迹格式转换由主机完成。
-- Direct Planner 可在上述性能配置中设置 `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1` 并追加 `--vlm-w8a16`。加载原始 checkpoint 时，视觉 block 的投影和文本主投影转换为逐输出通道 INT8 权重，激活保持 FP16。采样步数和相机分辨率沿用原配置。该路径用于性能评估，轨迹可能与 FP16 VLM 有差异。
+- 直接规划和推理后规划可用 `--backbone rpu --planner-projection-attention rpu-resident`，每个采样步把前 23 层的投影、归一化、旋转位置编码、注意力和前馈合并成一张 RPU 图。后 9 层继续使用支持大范围 FP32 中间值的路径。该模式需要一条 50 路点轨迹和 RPU 场景缓存，FP16 常驻计算会带来数值差异。
+- 直接规划和推理后规划均可选 `--planner planner-sft --backbone rpu --planner-projection-attention rpu-full`，启用 VLM 的 RPU 文本查表、视觉合并和文本预填充图快速重放。Planner 的 32 层、输出投影和 Euler 更新均在 RPU 执行。该模式会改变 FP16 数值结果。帧解码、输入准备和最终轨迹格式转换由主机完成。
+- 直接规划、推理后规划（`rpu-resident` 或 `rpu-full`）和 BEV 可在 RPU 主干上设置 `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1` 并追加 `--vlm-w8a16`。加载原始 checkpoint 时，视觉 block 和文本主投影转换为逐输出通道 INT8 权重，激活保持 FP16。采样步数和相机分辨率沿用原配置。该路径用于性能评估，推理文本、轨迹和感知结果可能与 FP16 主干有差异。
 
-启用这些开关后，报告中的任务头为 `cpu+rpu`。
+开启快速重放的 4B 主干在算子库含 `wall_qwen35_gdn_chunk_step8_h2c64d128` 时，可在兼容的预填充分块使用融合的 GDN 状态更新。缺少该算子时使用原分步实现。实测配置见 [四条路径当前耗时](../../../docs/qwen_drive_inference_latency.zh.md#当前耗时)。使用同一提交构建的原生库和 Python 包，确保规划头的权重缩放和残差缩放一致。
+
+推理后规划使用 `--task reasoning --planner planner-sft` 时，RPU 主干把推理内容和收尾标记追加到场景缓存，随后直接交给 RPU 规划头。收尾标记只更新缓存，跳过词表投影。报告将混合任务头标为 `cpu+rpu`，全设备规划头标为 `rpu`。`rpu-full` 的分段缩放只针对 `planner-sft`。
 
 编译器 `.ref` 的实验路径使用 `--ref-executor /absolute/path/to/rhino-execute`。
 在上述 BEV 命令追加 `--bev-map-ref /absolute/path/to/bev-map-reductions.ref`，由 R1 执行地图解码，报告增加 `map_decoder: ref`。
 在已安装同版本 `py_rrt_engine` 的环境中，BEV 特征金字塔、体素编码和占用分支可加 `--ref-resident`，在同一进程保留 `.ref` 和输入输出缓冲区。报告单独记录 `ref_load_ms`。
 Planner 使用模型配置的推理步数，可用 `--planner-steps 1` 单独测一次流匹配更新。`head_latency` 从场景缓存就绪计时到路点生成。
-R1 `10.10.66.69` 用 8 个 CPU 线程和官方 Direct 演示的 3385-token 场景缓存实测 10 步，预热 2 次后的 5 次 Planner 耗时为 3.793–3.834 秒。结果与同输入的 CPU FP32 轨迹平均相差约 1.50 毫米，计时包含场景缓存打包与上传。
 
-同一板卡、同一官方 Direct 样例使用原画质 12 张相机图和 10 步采样，完整端到端中位耗时从 6.91 秒降至 6.61 秒。RPU 规划入口并行处理各相机帧，预处理中位耗时从 365 毫秒降至 135 毫秒，轨迹与优化前逐元素一致。两次测试均预热 2 次、实测 5 次。
-
-在此配置下，共享 DDR 投影的同进程交替测试中，线性投影中位耗时从 2.96 秒降至 1.59 秒，规划头从 4.65 秒降至 3.22 秒，完整端到端从 6.56 秒降至 5.14 秒。每种路径预热 2 次、实测 5 次，轨迹逐位一致。
-
-直接规划进一步复用视觉语言主干的 RPU 场景缓存，按投影将输入传输、矩阵乘法和输出写回合并成一次提交，并直接写入注意力缓冲区。在同一板卡和原画质 10 步配置下，标准入口完整端到端中位耗时为 4.33 秒（预热 2 次、实测 5 次）。两个不同场景交替执行时，有效缓存行和输出轨迹均逐位一致。
-
-复用规划头旋转位置编码和逐元素运算的临时张量，仅对超出投影幅值上限的输入计算逐行缩放后，标准入口完整端到端中位耗时为 4.14 秒，5 次实测为 4.13–4.15 秒。Planner 中位耗时为 2.30 秒，两个场景的 50 个路点与修改前逐位一致。
-
-8 核主干用一次多核提交替代逐核的 Gated DeltaNet 切片，官方样例的文本预填充内核提交数从 63,825 降至 42,657。标准入口完整端到端中位耗时为 4.13 秒，5 次实测为 4.07–4.18 秒。两个场景的 8 层有效 K/V 缓存和轨迹均与修改前逐位一致。
-
-直接复用 RPU 场景缓存时，路点 V 写入和注意力结果回读省去比例为 1 的缩放，仍检查超出 FP16 安全范围的路点值。同进程交替测试中，联合注意力从 527 毫秒降到 497 毫秒，规划头从 2.316 秒降到 2.288 秒。两个场景的轨迹逐位一致。在同一 R1 板卡和原画质 10 步配置下，标准入口完整端到端中位耗时为 4.048 秒，5 次实测为 4.038–4.065 秒。
-
-Direct Planner 的低延迟实验可在上述轨迹命令中追加 `--planner-image-pixels 24576 --planner-steps 1`。该配置保留全部相机帧，控制每帧像素数，并将流匹配减为一步。R1 `10.10.66.69` 上四个官方场景的热态模型推理为 869–893 毫秒，计时从预处理后的输入开始。和各自原画质 10 步轨迹相比，最大路点位置偏差为 4.36 米。原画质和模型配置的步数仍为默认值。
+`--planner-image-pixels` 和 `--planner-steps` 会改变直接规划工作量和输出，复测时保留默认的原画质相机帧和 10 步采样。
 
 BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，在 RPU 连续执行占用体素细化和分类。该产物固定接收 `[1, 16, 16, 200, 200]` 的融合体素。
 若只替换占用分类，可用 `--bev-occ-ref /absolute/path/to/bev-occ-640000.ref`。
@@ -95,12 +87,13 @@ BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，�
 `--bev-voxel-encoder-ref /absolute/path/to/bev-uvtr.ref` 在 RPU 编码 200×200 网格的体素，两项均需加 `--ref-resident`。
 `--bev-coarse-grid` 将内部网格由 200×200 降为 50×50，保留官方输出尺寸，用于低分辨率延迟实验。该选项会改变 BEV 输出。
 
+原生 BEV 与双 REF 对照时，在 BEV 命令中使用 `--backbone rpu --frame 4d0d1ccbb1035a90 --bev-coarse-grid 100 --bev-voxel-convolutions rpu --bev-deformable-sampling rpu`。此配置将 BEV 和占用解码内部网格都设为 100×100，按深度与类别把占用分数双线性放大到 200×200，再选取类别。特征金字塔的 2×2 转置卷积使用 RPU 线性投影和主机重排，体素卷积和双线性采样使用原生 RPU 算子。其余模块仍有 CPU 运算。
+
 固定八相机 BEV 头使用 `--bev-full-ref`、`--ref-resident` 和 `--frame 4d0d1ccbb1035a90`。REF 内嵌演示帧的投影几何和可见性表。RPU 从两组主干特征计算检测、占用及地图分数，CPU 将分数解码成任务输出。
 
+100×100 整图测速用 `--bev-full-ref /absolute/path/to/bev-fast-100-100-shared-o2.ref`，省略 `--bev-full-occ-ref`。单 REF 包含占用解码，实测非背景体素大幅减少，仅用于性能实验。
+
 100×100 内部栅格的快速实验同时指定 `--bev-full-ref /absolute/path/to/bev-fast-100-100-front-o2.ref` 和 `--bev-full-occ-ref /absolute/path/to/bev-occ-100-decoder-o0.ref`。前一个 REF 生成检测、地图分数和占用特征，后一个 REF 将占用特征解码为 200×200×16 栅格的分类分数。内部栅格变化会改变模型输出，实验沿用公开的输出尺寸。
-
-该组合在 R1 `10.10.66.124` 的两次预热后的五次实测为 656.2–657.0 毫秒，包含两个 REF 的执行及占用特征交接。测试从已准备好的主干特征开始，驱动时限为默认的 1000 毫秒。
-
 
 <a id="选择配置"></a>
 

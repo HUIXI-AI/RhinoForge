@@ -126,7 +126,7 @@ def test_position_preparation_refreshes_dirty_alias_without_temporary_upload(
                    and node.name == "_rpu_vision_forward")
     loop = next(node for node in ast.walk(forward)
                 if isinstance(node, ast.For)
-                and ast.unparse(node.iter) == "enumerate(planned_groups)")
+                and ast.unparse(node.iter) == "group_indices")
     start = next(i for i, node in enumerate(loop.body)
                  if isinstance(node, ast.Assign)
                  and ast.unparse(node.targets[0]) == "pos_idx_cpu")
@@ -430,6 +430,43 @@ def test_vision_candidate_still_fails_before_create_without_opt_in(monkeypatch):
     create.assert_not_called()
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_bev_captures_patches_and_excludes_gdn_padding_from_positions(monkeypatch, direct):
+    patches = torch.arange(8, dtype=torch.float16).reshape(4, 2)
+    visual = MagicMock(dtype=torch.float16, _rpu_vision_has_merger=direct)
+    visual.config = types.SimpleNamespace(spatial_merge_size=2, hidden_size=2)
+    visual.merger.norm = torch.nn.Identity()
+
+    def merge(_pixels, **kwargs):
+        kwargs["_rpu_premerge"].copy_(patches)
+        kwargs["_rpu_fusion_target"][:, 1] = 7
+
+    visual.side_effect = merge
+    fusion = MagicMock(visual=visual)
+    fusion.get_image_features.return_value = types.SimpleNamespace(
+        last_hidden_state=patches, pooler_output=[torch.full((1, 2), 7.)])
+    fusion.compute_3d_position_ids.return_value = torch.zeros(3, 1, 3)
+    model = types.SimpleNamespace(model=fusion, config=types.SimpleNamespace(image_token_id=9))
+    monkeypatch.setattr(_vision, "_install_lazy_qwen3_5_vision", MagicMock())
+    monkeypatch.setattr(_vision, "_publish_qwen3_5_vision_mrope_delta", MagicMock())
+    original = torch.Tensor.to
+
+    def to_host(tensor, *args, **kwargs):
+        if kwargs.get("device") == "rpu":
+            kwargs["device"] = "cpu"
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to_host)
+    captured = []
+    hidden, _ = _vision.fuse_visual_embeds(
+        model, torch.zeros(1, 5, 2), torch.tensor([[1, 9, 2]]), patches, torch.tensor([[1, 2, 2]]),
+        mm_token_type_ids=torch.tensor([[0, 1, 0]]), _premerge_patches=captured, _require_device_fusion=True)
+    assert fusion.compute_3d_position_ids.call_args.kwargs["inputs_embeds"].shape == (1, 3, 2)
+    assert hidden[0, :, 0].tolist() == [0, 7, 0, 0, 0]
+    torch.testing.assert_close(captured[0], patches.float())
+    assert fusion.get_image_features.called != direct
+
+
 def test_fuse_rejects_invalid_inputs_before_lazy_install(monkeypatch):
     install = MagicMock(side_effect=AssertionError("must reject before install"))
     monkeypatch.setattr(_vision, "install_qwen3_5_vision_for_rpu", install)
@@ -543,7 +580,7 @@ def test_vision_a6_dry_resolver_is_declared_registered_and_consumed():
     forward_source = ast.unparse(forward)
     planning = forward_source.index("planned_groups = tuple(")
     embedding = forward_source.index("embed_packed =")
-    dispatch = forward_source.index("in enumerate(planned_groups)")
+    dispatch = forward_source.index("for i in group_indices:")
     assert planning < embedding < dispatch
     assert forward_source.count("_plan_qwen3_5_vision_group(") == 1
 

@@ -6,15 +6,24 @@ import torch
 from rpu_backend.api.cache import RPUCache
 from rpu_backend.api import qwen_drive_bev
 from rpu_backend.api.qwen_drive import (
-    _encode_planner_images, _encode_voxels_cpu, _planner_cache, _voxel_pool_cpu, infer_bev_features,
+    _encode_planner_images, _encode_voxels_cpu, _planner_cache, _reasoning_token, _voxel_pool_cpu,
+    infer_bev_features,
 )
 from rpu_backend.api.qwen_drive_bev import BEVConv3dOnRPU, _bilinear_neighbors
 from rpu_backend.api.qwen_drive_planner import (
     _PlannerLinear, _pack_attention_cache, _prepare_attention_cache, _unpack_cache_block,
-    _write_cache_blocks,
+    _pack_resident_ffn, _write_cache_blocks,
 )
 from rpu_backend.api.qwen3_5_cache import Qwen3_5Cache
 from rpu_backend.runtime.weights import transform_linear_weight
+
+
+def test_reasoning_minimum_masks_both_endings_without_mutating_logits():
+    logits = torch.tensor([[[1., 4., 1., 3.]]], dtype=torch.float16)
+    assert _reasoning_token(logits, [1, 3], True) == 0
+    assert _reasoning_token(logits, [1, 3], False) == 1
+    assert _reasoning_token(logits, [0, 3], True) == 1
+    assert torch.isfinite(logits).all()
 
 
 @pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_linear_host"),
@@ -274,6 +283,32 @@ def test_bev_convolution_retains_depth_neighbors_across_slices():
         torch.testing.assert_close(_encode_voxels_cpu(volume, layers), layers(volume))
 
 
+def test_bev_half_resolution_restores_scores_before_class_selection():
+    from examples.runners.qwen_drive import _use_half_resolution_occupancy
+
+    transformer = SimpleNamespace(occ_voxel_size=(0.4, 0.4, 6.4), nuplan_occ_voxel_size=(0.5, 0.5, 0.5),
+                                  occ_pred_head=torch.nn.Identity())
+    _use_half_resolution_occupancy(transformer)
+    assert transformer.occ_voxel_size == (0.8, 0.8, 6.4)
+    assert transformer.nuplan_occ_voxel_size == (1, 1, 0.5)
+    scores = torch.randn(1, 100, 100, 2, 3)
+    actual = transformer.occ_pred_head(scores)
+    assert actual.shape == (1, 200, 200, 2, 3)
+    expected = torch.nn.functional.interpolate(scores[..., 1, 2].unsqueeze(1), size=(200, 200),
+                                               mode="bilinear", align_corners=False)
+    torch.testing.assert_close(actual[..., 1, 2], expected[:, 0])
+
+
+def test_bev_upsampling_preserves_transposed_convolution_layout(monkeypatch):
+    from rpu_backend.api import qwen_drive_planner
+
+    monkeypatch.setattr(qwen_drive_planner, "_PlannerLinear", lambda linear: linear)
+    layer = torch.nn.ConvTranspose2d(16, 8, 2, stride=2)
+    inputs = torch.randn(2, 16, 3, 5)
+    with torch.inference_mode():
+        torch.testing.assert_close(qwen_drive_bev._BEVUpsample(layer)(inputs), layer(inputs))
+
+
 def test_bev_bilinear_neighbors_preserve_zero_padding_and_axis_order():
     image = torch.arange(15, dtype=torch.float32).reshape(1, 1, 3, 5)
     grid = torch.tensor([[[[-1.0, -1.0], [0.25, -0.4]], [[1.1, 0.9], [3.0, -2.0]]]])
@@ -292,7 +327,8 @@ def test_bev_sampling_dispatch_works_in_inference_mode(monkeypatch):
         assert torch.nn.functional.grid_sample(features, grid, align_corners=False) is expected
 
 
-def test_rpu_bev_convolution_preserves_strided_tile_edges(monkeypatch):
+@pytest.mark.parametrize("height,width", [(35, 67), (50, 50)])
+def test_rpu_bev_convolution_preserves_strided_tile_edges(monkeypatch, height, width):
     tensor_to = torch.Tensor.to
 
     def host_transfer(tensor, *args, **kwargs):
@@ -313,7 +349,7 @@ def test_rpu_bev_convolution_preserves_strided_tile_edges(monkeypatch):
     monkeypatch.setattr(torch.ops.rpu, "conv2d_mc_nhwc", host_conv, raising=False)
     monkeypatch.setattr(torch.ops.rpu, "release_conv2d_spm_cache", lambda: None, raising=False)
     conv = torch.nn.Conv3d(16, 32, 3, stride=(1, 2, 2), padding=1, bias=False).eval()
-    volume = torch.randn(1, 16, 16, 35, 67)
+    volume = torch.randn(1, 16, 16, height, width)
     with torch.inference_mode():
         actual = BEVConv3dOnRPU(conv)(volume)
         torch.testing.assert_close(actual, conv(volume), atol=0.002, rtol=0.002)
@@ -343,3 +379,63 @@ def test_planner_packed_suffix_matches_full_attention_cache(prefix_rows):
     suffix = _pack_attention_cache(key[:, boundary:], value[:, boundary:], scale)
     torch.testing.assert_close(torch.cat((prefix[0], suffix[0]), dim=1), expected_k, rtol=0, atol=0)
     torch.testing.assert_close(torch.cat((prefix[1], suffix[1]), dim=1), expected_v, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_top1"), reason="requires RPU tile reduction")
+def test_drive_top1_chooses_first_across_tiles():
+    logits = torch.full((1, 248320), -4., dtype=torch.float16)
+    for index in (248319, 15520, 15519, 15, 0):
+        logits[0, index] = 2
+        assert torch.ops.rpu.qwen_drive_top1(logits.to("rpu")).item() == index
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_patchify"), reason="requires RPU camera layout")
+def test_drive_patchify_matches_temporal_and_spatial_order():
+    images, expected = [], []
+    grids = [14, 14, 18, 32, 32, 56]
+    rng = torch.Generator().manual_seed(42)
+    for h, w in zip(grids[::2], grids[1::2]):
+        image = torch.randint(256, (3, h * 16, w * 16), generator=rng).float()
+        images.append(image.flatten())
+        rgb = (image / 255 - 0.5) * 2
+        patches = rgb[:, None].expand(-1, 2, -1, -1).reshape(3, 2, h // 2, 2, 16, w // 2, 2, 16)
+        expected.append(patches.permute(2, 5, 3, 6, 0, 1, 4, 7).reshape(-1, 1536))
+    planes = torch.cat(images).half().to("rpu")
+    actual = torch.ops.rpu.qwen_drive_patchify(planes, grids)
+    torch.testing.assert_close(actual.cpu(), torch.cat(expected).half(), atol=0.0005, rtol=0)
+    with pytest.raises(RuntimeError, match="camera grids"):
+        torch.ops.rpu.qwen_drive_patchify(planes, grids[:2])
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_bev_norm"), reason="requires RPU camera feature taps")
+def test_drive_bev_norm_preserves_camera_grid_and_skips_prompt_rows():
+    norm = torch.ops.rpu.qwen_drive_bev_norm
+    rng = torch.Generator().manual_seed(42)
+    for width in (1024, 2560):
+        x = torch.randn(1792, width, generator=rng).half()
+        weight = torch.ones(width, dtype=torch.float16)
+        if width == 1024:
+            bias = torch.zeros_like(weight).to("rpu")
+            starts = [0, 896]
+            y = torch.nn.functional.layer_norm(x.float(), (width,), eps=1e-6)
+            y = y.view(16, 28, 2, 2, width).transpose(1, 2).reshape(-1, width)
+        else:
+            bias = None
+            starts = [2, 451]
+            y = torch.nn.functional.rms_norm(torch.cat([x[i:i+448] for i in starts]).float(),
+                                             (width,), eps=1e-6)
+        result = norm(x.to("rpu"), weight.to("rpu"), bias, starts, 1e-6)
+        torch.testing.assert_close(result.cpu().float(), y, atol=0.008, rtol=0.003)
+
+
+def test_planner_rescales_only_linear_swiglu_branch_in_block_26():
+    logical = torch.arange(16, dtype=torch.float16).repeat_interleave(448)[:, None].expand(-1, 1024)
+    weight = transform_linear_weight(logical.contiguous(), 1)
+    down = torch.ones(4, dtype=torch.float16)
+    for index in (24, 25, 26):
+        packed, reduced = _pack_resident_ffn(weight, down, index)
+        paired = packed.view(56, 64, 8, 16, 16).permute(2, 0, 3, 1, 4)
+        torch.testing.assert_close(paired[:, 0, 0, 0, 0], torch.arange(8).half(), rtol=0, atol=0)
+        expected = torch.arange(8, 16).half() * (2.0 ** -14 if index == 25 else 1)
+        torch.testing.assert_close(paired[:, 28, 0, 0, 0], expected, rtol=0, atol=0)
+        assert (reduced == (2.0 ** -7 if index == 25 else 1)).all()

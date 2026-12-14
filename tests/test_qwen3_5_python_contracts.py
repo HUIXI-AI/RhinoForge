@@ -538,6 +538,7 @@ def _load_forward(*, run=None, fuse=None, preflight=None, prepare=None):
             lambda _model, _cache, real_len, **_kw: (real_len, 0, None)
         ),
         "run_qwen3_5_text": run or (lambda *a, **kw: None),
+        "_ordinary_decode_embedding_cpu": lambda _model, embed, ids, _position: embed(ids),
         "fuse_visual_embeds": fuse or (lambda *a, **kw: None),
         "_prepare_qwen3_5_multimodal_spm": prepare or (lambda *a, **kw: False),
         "execution_serialized": lambda fn: fn,
@@ -605,6 +606,56 @@ def _forward_self():
 def test_qwen3_5_forward_rejects_unsupported_contracts(kwargs, error, match):
     with pytest.raises(error, match=match):
         _load_forward()(_forward_self(), **kwargs)
+
+
+def test_qwen_drive_prefill_reserves_padding_without_advancing_the_anchor(monkeypatch):
+    model = _forward_self()
+    model.config = types.SimpleNamespace(_rpu_qwen_drive_vlm=True, image_token_id=9)
+    model.model.embed_tokens = torch.nn.Embedding(10, 4)
+    cache = _ForwardCache()
+    ids = torch.tensor([[1, 9, 2]])
+
+    def gather(weight, tokens, image_token):
+        assert tokens.tolist() == [[1, 9, 2, 9, 9]]
+        return weight[tokens]
+
+    def fuse(_model, hidden, tokens, *_args, **kwargs):
+        assert kwargs["_require_device_fusion"] and torch.equal(tokens, ids)
+        hidden[:, 1] = 7
+        return hidden, torch.arange(3).expand(3, -1)
+
+    def run(_model, hidden, _cache, **kwargs):
+        assert kwargs["_drive_real_len"] == 3
+        assert hidden.shape == (1, 5, 4)
+        assert (hidden[:, 1] == 7).all() and not hidden[:, 3:].any()
+
+    monkeypatch.setattr(torch.ops.rpu, "qwen_drive_gather_text", gather, raising=False)
+    forward = _load_forward(run=run, fuse=fuse, preflight=lambda *a, **k: (5, 0, None))
+    _, anchor = forward(model, input_ids=ids, past_key_values=cache, pixel_values=torch.ones(4, 4),
+                        image_grid_thw=torch.tensor([[1, 2, 2]]), mm_token_type_ids=ids.eq(9),
+                        _drive_device_prefill=True, _drive_planner_cache_only=True)
+    assert anchor.tolist() == [[2], [2], [2]]
+
+
+def test_qwen_drive_closing_token_advances_live_cache_without_vocab_projection():
+    model = _forward_self()
+    model.config = types.SimpleNamespace(_rpu_qwen_drive_vlm=True)
+    model.model.embed_tokens = torch.nn.Embedding(8, 4)
+    cache = _ForwardCache()
+
+    def append(_model, hidden, kv, **_kwargs):
+        kv.position += hidden.shape[1]
+
+    forward = _load_forward(run=append)
+    kwargs = dict(past_key_values=cache, _drive_planner_cache_only=True)
+    with pytest.raises(ValueError, match="live scene cache"):
+        forward(model, input_ids=torch.tensor([[1]]), **kwargs)
+    cache.position = 3416
+    with pytest.raises(ValueError, match="one token"):
+        forward(model, input_ids=torch.tensor([[1, 2]]), **kwargs)
+    for token in (1, 2):
+        assert forward(model, input_ids=torch.tensor([[token]]), **kwargs) is cache
+    assert cache.position == 3418
 
 
 def test_qwen3_5_forward_stages_cpu_inputs_embeds_before_fused_text():

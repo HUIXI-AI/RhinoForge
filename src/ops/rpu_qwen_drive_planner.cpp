@@ -72,9 +72,10 @@ static at::Tensor qwen_drive_planner_device_mlp(
   constexpr int64_t h = 1024, cores = 8, tile_rows = 16;
   TORCH_CHECK(!RpuKernelGraph::has_active() && input.dim() == 2 &&
                   input.size(0) > 0 && input.size(0) <= 50 && input.size(1) > 0 &&
-                  input.size(1) <= 7168 && input.size(1) % 16 == 0,
+                  input.size(1) <= 7168 &&
+                  (input.size(1) % 16 == 0 || (input.size(0) == 1 && input.size(1) == 8)),
               "Device Planner MLP input shape is unsupported");
-  const auto rows = input.size(0), width = input.size(1);
+  const auto rows = input.size(0), width = (input.size(1) + 15) / 16 * 16;
   for (const auto& tensor : {input, first, second, first_bias, second_bias}) {
     TORCH_CHECK(tensor.device().type() == at::kPrivateUse1 && tensor.device() == input.device() &&
                     tensor.is_contiguous() && tensor.scalar_type() == at::kHalf,
@@ -108,7 +109,10 @@ static at::Tensor qwen_drive_planner_device_mlp(
     rpu_launch_ddr_broadcast_spm_dma(second_bias, 0, h, bias1, cores);
     for (int64_t begin = 0; begin < rows; begin += tile) {
       const auto n = std::min(tile, rows - begin);
-      rpu_launch_ddr_broadcast_spm_dma(input, begin * width, n * width, input_spm, cores);
+      // A single ego row can be padded directly in the projection graph.
+      if (input.size(1) != width)
+        rpu_launch_fill_spm_kernel(input_spm, width, c10::Half(0), cores);
+      rpu_launch_ddr_broadcast_spm_dma(input, begin * width, n * input.size(1), input_spm, cores);
       project(input_spm, first, bias0, n, width);
       rpu_launch_eltwise_unary_spm_kernel(hidden_spm, hidden_spm, n * h, ValuOpType::SILU);
       project(hidden_spm, second, bias1, n, h);
@@ -389,4 +393,48 @@ TORCH_LIBRARY_FRAGMENT(rpu, m) {
         TORCH_FN(qwen_drive_planner_device_condition));
   m.def("qwen_drive_planner_resident_prefix(Tensor input, Tensor[] weights, Tensor parameters, Tensor modulation, Tensor cos, Tensor sin, Tensor(a!)[] keys, Tensor(b!)[] values, int prefix, float epsilon, Tensor? out_weight=None, Tensor? out_params=None, Tensor? waypoints=None, float gain=0., int step=0) -> Tensor",
         TORCH_FN(qwen_drive_planner_resident_prefix));
+}
+
+static at::Tensor drive_waypoint_queries(at::TensorList parts) {
+  // Five cores each arrange ten complete waypoint rows.
+  constexpr int cores = 5, rows = 10, h = 1024, count = 7 * rows * h;
+  TORCH_CHECK(!RpuKernelGraph::has_active() && parts.size() == 7, "Expected seven query parts");
+  for (int i = 0; i < 7; ++i) {
+    const auto& x = parts[i];
+    const int n = (i == 0 || i == 1 || i == 4) ? 50 : 1;
+    TORCH_CHECK(x.device().type() == at::kPrivateUse1 && x.device() == parts[0].device() &&
+                x.scalar_type() == at::kHalf && x.is_contiguous() && x.numel() == n * h,
+                "Invalid Planner waypoint query component ", i);
+  }
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  SpmAllocator::ScopedTemporary scratch;
+  const auto a = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(count * 2));
+  const auto b = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(count * 2));
+  auto output = at::empty({1, 50, 7 * h}, parts[0].options());
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    graph.keep_alive(output);
+    for (int i = 0; i < 7; ++i) {
+      const auto& x = parts[i];
+      graph.keep_alive(x);
+      const auto dst = a + i * rows * h * 2;
+      if (x.numel() == h) {
+        rpu_launch_ddr_broadcast_spm_dma(x, 0, h, b, cores);
+        rpu_launch_tile_spm_kernel(b, dst, 1, 1, h, 1, rows, 1, cores);
+      } else {
+        rpu_launch_ddr_scatter_spm_dma(x, 0, rows * h, rows * h * 2, dst, cores);
+      }
+    }
+    rpu_launch_permute4d_0213_spm_kernel(a, b, 1, 7, rows, h, cores);
+    rpu_launch_spm_scatter_ddr_dma(b, output, 0, count, count * 2, cores);
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  return output;
+}
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+  m.def("qwen_drive_waypoint_queries(Tensor[] parts) -> Tensor", TORCH_FN(drive_waypoint_queries));
 }

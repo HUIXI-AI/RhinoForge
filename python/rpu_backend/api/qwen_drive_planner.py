@@ -36,7 +36,7 @@ class _PlannerLinear(torch.nn.Module):
     def forward(self, inputs):
         if inputs.device.type == "rpu" and inputs.dtype == torch.float16 and self.device_activations:
             rows = inputs.reshape(-1, inputs.shape[-1])
-            if self.input_padding:
+            if self.input_padding and rows.size(1) != self.packed.size(1):
                 rows = F.pad(rows, (0, self.input_padding))
             output = torch.ops.rpu.linear_with_accumulation(
                 rows.contiguous(), self.packed, self.device_bias, self.partition, 8, True,
@@ -345,6 +345,10 @@ class _PlannerResidentPrefix:
             self.condition_biases = torch.stack([
                 layer.adaln_modulation[1].bias.half() for layer in expert.layers
             ]).to("rpu")
+            classes = expert.config.nav_command_classes
+            # Last row is the upstream all-zero command for invalid indices.
+            self.nav_rows = self._device(F.pad(torch.eye(classes), (0, -classes % 16, 0, 1)))
+            self.time_rows = None
             time = expert.time_embed
             half = time.dim // 2
             self.time_freqs = self._device(torch.exp(torch.arange(half) * (-math.log(10000) / (half - 1))))
@@ -368,7 +372,7 @@ class _PlannerResidentPrefix:
     def _device_mlp(module, inputs):
         first, _, second = module
         rows = inputs.reshape(-1, inputs.size(-1))
-        if first.input_padding:
+        if first.input_padding and rows.size(1) != first.packed.size(1) and rows.shape != (1, 8):
             rows = F.pad(rows, (0, first.input_padding))
         output = torch.ops.rpu.qwen_drive_planner_device_mlp(
             rows.contiguous(), first.packed, second.packed, first.device_bias, second.device_bias,
@@ -404,24 +408,25 @@ class _PlannerResidentPrefix:
 
     def sample_full(self, expert, cache, anchor, history, velocity, acceleration, nav, ego,
                     noise, steps, min_remaining):
-        from qwen_drive.planning_expert import _one_hot
-
         if len(cache) != expert.config.num_kv_sources or any(
             not isinstance(prefix, _PlannerDevicePrefix) for prefix in cache
         ) or noise.shape != (1, 50, 3) or not 0 < steps <= 32:
             raise ValueError("Full-device Direct Planner requires one 50-point sample and RPU scene caches")
-        nav = self._device(_one_hot(nav, expert.config.nav_command_classes, torch.float32))
+        command = int(nav.item())
+        if not 0 <= command < expert.config.nav_command_classes:
+            command = expert.config.nav_command_classes
+        nav = self.nav_rows[command:command + 1]
         pose = self._device_mlp(expert.history_encoder,
-                                torch.cat((self._device(history.flatten(1)), nav), dim=-1))
+                                torch.cat((self._device(history.flatten(1)),
+                                           nav[:, :expert.config.nav_command_classes]), dim=-1))
         velocity = self._device_mlp(expert.history_velocity_encoder, self._device(velocity.flatten(1)))
         acceleration = self._device_mlp(expert.history_acceleration_encoder, self._device(acceleration.flatten(1)))
-        fixed = (pose.unsqueeze(1).expand(1, 50, -1),
-                 self._device(expert.waypoint_embed.weight).unsqueeze(0),
-                 velocity.unsqueeze(1).expand(1, 50, -1),
-                 acceleration.unsqueeze(1).expand(1, 50, -1))
-        angles = self._device(torch.arange(steps, dtype=torch.float32)
-                              .mul(expert.time_embed.scale / steps).unsqueeze(1)) * self.time_freqs
-        times = self._device_mlp(expert.time_mlp, torch.cat((angles.sin(), angles.cos()), dim=-1))
+        fixed = (pose, self._device(expert.waypoint_embed.weight), velocity, acceleration)
+        if self.time_rows is None or self.time_rows.size(0) != steps:
+            angles = self._device(torch.arange(steps, dtype=torch.float32)
+                                  .mul(expert.time_embed.scale / steps).unsqueeze(1)) * self.time_freqs
+            self.time_rows = self._device_mlp(expert.time_mlp, torch.cat((angles.sin(), angles.cos()), dim=-1))
+        times = self.time_rows
         # Broadcast singleton rows in add. Materializing expanded RPU views
         # can read stale rows when the allocator reuses a conditioning buffer.
         nav_condition = self._device_mlp(expert.nav_mlp, nav)
@@ -438,10 +443,12 @@ class _PlannerResidentPrefix:
             point = waypoints[:, :3].contiguous().view(1, 50, 3)
             angles = point.view(150, 1).expand(-1, self.fourier_freqs.numel()).contiguous() * self.fourier_freqs
             features = torch.cat((angles.sin(), angles.cos()), dim=-1).view(1, 50, -1)
-            time = times[step:step + 1].unsqueeze(1).expand(1, 50, -1)
-            hidden = self._device_mlp(expert.query_fusion, torch.cat((
-                expert.trajectory_proj(point), self._device_mlp(expert.fourier_encoder.net, features), time, *fixed,
-            ), dim=-1))
+            # The trajectory projection already has zero weights in columns 3..15.
+            trajectory = expert.trajectory_proj(waypoints.unsqueeze(0))
+            queries = torch.ops.rpu.qwen_drive_waypoint_queries([
+                trajectory, self._device_mlp(expert.fourier_encoder.net, features), times[step], *fixed,
+            ])
+            hidden = self._device_mlp(expert.query_fusion, queries)
             gain = (1.0 / steps) / max(1.0 - step / steps, min_remaining)
             waypoints = torch.ops.rpu.qwen_drive_planner_resident_prefix(
                 hidden.reshape(50, 1024), self.weights, self.parameters, modulations,

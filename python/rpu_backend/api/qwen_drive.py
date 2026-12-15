@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial, wraps
 from pathlib import Path
 from threading import RLock
+from typing import NamedTuple
 
 import torch
 
@@ -23,6 +24,10 @@ def _reasoning_token(logits, endings, suppress):
     token = int(_drive_greedy(logits[:, -1]).item())
     if suppress and token in endings:
         # Only materialize a masked row when the best token would stop too early.
+        if logits.device.type == "rpu" and logits.dtype == torch.float16 and logits.size(-1) == 248320:
+            mask = torch.zeros((1, logits.size(-1)), dtype=logits.dtype)
+            mask[0, endings] = -torch.inf
+            return int(_drive_greedy(logits[:, -1] + mask.to(logits.device)).item())
         row = logits[0, -1].to(device="cpu", dtype=torch.float32, copy=True)
         row[endings] = -torch.inf
         token = int(row.argmax())
@@ -57,9 +62,16 @@ def load_backbone(checkpoint, device, max_seq_len, *, vlm_w8a16=False):
     return load_drive_vlm(checkpoint, config, torch.float32, local_files_only=True)
 
 
+class _DevicePixels(NamedTuple):
+    # Upstream plan_from_inputs moves every top-level tensor to the expert's CPU device.
+    pixels: torch.Tensor
+
+
 def _vision_inputs(inputs, config, device):
     ids = inputs["input_ids"]
     patches = inputs["pixel_values"]
+    if isinstance(patches, _DevicePixels):
+        patches = patches.pixels
     return {
         "input_ids": ids,
         "pixel_values": patches.to("rpu", dtype=torch.float16) if device == "rpu" else patches,
@@ -113,7 +125,7 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         raise RuntimeError("The RhinoForge build lacks native Qwen-Drive Planner attention")
     if full and not all(hasattr(torch.ops.rpu, name) for name in (
         "qwen_drive_planner_device_condition", "qwen_drive_planner_device_mlp",
-        "qwen_drive_planner_trajectory_units",
+        "qwen_drive_planner_trajectory_units", "qwen_drive_waypoint_queries",
         "qwen_drive_gather_text", "qwen3_5_set_fast_replay",
     )):
         raise RuntimeError("The RhinoForge build lacks the full-device Qwen-Drive kernels")
@@ -199,9 +211,12 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
             return self._scene_cache(output.past_key_values), anchor
 
         @wraps(QwenDriveForPlanning.plan_from_inputs)
-        def plan_from_inputs(self, *args, **kwargs):
+        def plan_from_inputs(self, inputs, *args, **kwargs):
             with self._rpu_request_lock:
-                return super().plan_from_inputs(*args, **kwargs)
+                pixels = inputs.get("pixel_values")
+                if backbone_device == "rpu" and torch.is_tensor(pixels) and pixels.device.type == "rpu":
+                    inputs = dict(inputs, pixel_values=_DevicePixels(pixels))
+                return super().plan_from_inputs(inputs, *args, **kwargs)
 
         def _plan_from_cache(self, scene_cache, anchor, inputs, num_samples, num_steps, seed):
             if not full:
@@ -351,8 +366,14 @@ def load_bev_head(checkpoint, *, voxel_convolutions="cpu", deformable_sampling="
     return model
 
 
+def _finite_features(x):
+    # Both extrema propagate NaNs. Avoid materializing a camera-sized boolean mask.
+    lo, hi = x.aminmax()
+    return torch.isfinite(lo) and torch.isfinite(hi)
+
+
 @torch.inference_mode()
-def extract_bev_features(backbone, inputs, metadata, *, cache=None):
+def extract_bev_features(backbone, inputs, metadata, *, cache=None, keep_half=False):
     """Return the two normalized camera grids consumed by the released BEV head."""
     from qwen_drive_perception import QwenDrivePerception
 
@@ -378,10 +399,12 @@ def extract_bev_features(backbone, inputs, metadata, *, cache=None):
         cache._reset_for_full_prefill()
         patches, tokens = backbone(**_vision_inputs(inputs, backbone.config, "rpu"),
                                   past_key_values=cache, _drive_bev_features=True)
-    vit = (patches[-count:].float() if patches.ndim == 4
+    vit = (patches[-count:] if patches.ndim == 4
            else torch.stack(QwenDrivePerception._premerge_grids(patches, grid)[-count:]))
+    if not keep_half:
+        vit = vit.float()
     llm = tokens[-count * 448:].reshape(count, 16, 28, -1)
-    if not torch.isfinite(vit).all() or not torch.isfinite(llm).all():
+    if not _finite_features(vit) or not _finite_features(llm):
         raise ValueError("Qwen-Drive BEV backbone produced nonfinite camera features")
     return vit, llm
 
@@ -390,15 +413,18 @@ def extract_bev_features(backbone, inputs, metadata, *, cache=None):
 def infer_bev_features(head, vit, llm, metadata):
     """Run the CPU BEV head on prepared post-normalization camera features."""
     bev = head.bev_modeling
-    if getattr(head, "_drive_deformable_sampling", "cpu") == "rpu":
+    if getattr(getattr(bev, "forward", None), "_drive_half_inputs", False) and vit.dtype == llm.dtype == torch.float16:
+        outputs = bev(vit, llm, [metadata])
+    elif getattr(head, "_drive_deformable_sampling", "cpu") == "rpu":
         from .qwen_drive_bev import BEVSamplingOnRPU
 
         with BEVSamplingOnRPU():
             outputs = bev(vit.float(), llm.float(), [metadata])
     else:
         outputs = bev(vit.float(), llm.float(), [metadata])
-    if any(not torch.isfinite(value).all() for value in outputs.values() if torch.is_tensor(value)):
+    if any(not _finite_features(value) for value in outputs.values() if torch.is_tensor(value)):
         raise ValueError("Qwen-Drive BEV head produced nonfinite scores")
     detection = bev.head.get_bboxes(outputs, [metadata])[0]
-    return {**detection, "occ": bev.head.get_occ(outputs, [metadata])[0].byte().numpy(),
-            "map": bev.head.get_map_seg(outputs, [metadata])[0].byte().numpy()}
+    # Softmax preserves class order. Reduce scores directly on their native axes.
+    return {**detection, "occ": outputs["occ_pred"][0].max(-1).indices.byte().numpy(),
+            "map": outputs["seg_preds"][0].max(0).indices.byte().numpy()}

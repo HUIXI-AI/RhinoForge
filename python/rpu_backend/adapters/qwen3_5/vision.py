@@ -3079,17 +3079,29 @@ def fuse_visual_embeds(model, hidden, input_ids, pixel_values, image_grid_thw,
     # ----- 3. 3D position_ids via compute_3d_position_ids (get_rope_index) ----
     # Image input is admitted only at cache position 0, so this takes the
     # get_rope_index path and stashes fusion.rope_deltas for decode.
-    position_ids = fusion.compute_3d_position_ids(
-        input_ids=input_ids_cpu,
-        inputs_embeds=hidden[:, :input_ids_cpu.size(1)] if _require_device_fusion else hidden,
-        image_grid_thw=image_grid_thw.detach().cpu(),
-        video_grid_thw=None,
-        attention_mask=attention_mask.to("cpu") if attention_mask is not None else None,
-        past_key_values=past_key_values,
-        mm_token_type_ids=mm_token_type_ids.to("cpu"),
-    )  # [3, batch, seq]
-    # batch=1 ⇒ [3, seq] token-indexed T/H/W for the prefill partial M-RoPE.
-    position_ids = position_ids[:, 0, :].contiguous()
+    grid_cpu = image_grid_thw.detach().cpu()
+    types_cpu = mm_token_type_ids.to("cpu")
+    # The Drive prefix has no padding. Positions depend on modality runs and
+    # grid sizes, so a new frame can reuse them without retaining image data.
+    reuse = (_require_device_fusion and attention_mask is None
+             and getattr(model.config, "_rpu_qwen_drive_vlm", False)
+             and (past_key_values is None or past_key_values.get_seq_length() == 0))
+    cached = getattr(fusion, "_drive_positions", None) if reuse else None
+    if (cached is not None and cached[0] == input_ids_cpu.dtype
+            and torch.equal(grid_cpu, cached[1]) and torch.equal(types_cpu, cached[2])):
+        position_ids, fusion.rope_deltas = cached[3].clone(), cached[4].clone()
+    else:
+        position_ids = fusion.compute_3d_position_ids(
+            input_ids=input_ids_cpu,
+            inputs_embeds=hidden[:, :input_ids_cpu.size(1)] if _require_device_fusion else hidden,
+            image_grid_thw=grid_cpu, video_grid_thw=None,
+            attention_mask=attention_mask.to("cpu") if attention_mask is not None else None,
+            past_key_values=past_key_values, mm_token_type_ids=types_cpu,
+        )
+        position_ids = position_ids[:, 0, :].contiguous()
+        if reuse and fusion.rope_deltas is not None:
+            fusion._drive_positions = (input_ids_cpu.dtype, grid_cpu.clone(), types_cpu.clone(),
+                                       position_ids.clone(), fusion.rope_deltas.clone())
 
     # W2: push the decode M-RoPE offset (HF rope_deltas, set by compute_3d_position_ids)
     # to the C++ text model. DECODE after this image indexes the static cos_ at

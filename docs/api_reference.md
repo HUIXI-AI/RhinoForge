@@ -274,7 +274,12 @@ device text embedding, device vision fusion, and retained text-prefill Graphs.
 It runs the 32-layer Planner, feature projections, coordinate transforms and Euler
 updates on the device. This profile uses FP16 activations throughout the Planner.
 Use the same build for Python and the native runtime so that the SwiGLU weights
-and residual scaling agree. For controlled planning and BEV performance evaluation,
+and residual scaling agree. The full path also requires the native
+`qwen_drive_waypoint_queries` operator. For BEV, `extract_bev_features(..., keep_half=True)`
+preserves FP16 camera grids when available. The resident REF example uses this
+only with an engine exposing `process_fp16`. It uses `process_from_output` for
+direct occupancy handoff when available and otherwise passes host arrays.
+For controlled planning and BEV performance evaluation,
 `load_backbone(..., device="rpu", vlm_w8a16=True)` packs the original checkpoint's
 Vision block and text projection weights into per-channel INT8 during loading.
 It retains FP16 activations and requires `QWEN3_5_QUANT_ALLOW_UNCERTIFIED=1`.

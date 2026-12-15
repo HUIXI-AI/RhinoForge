@@ -23,9 +23,11 @@ class _ResidentRefExecutor:
         self.float32 = RHINO_DTYPE_F32
         self.load_ms = 0.0
 
-    def run(self, ref, arrays, output_shapes):
+    def run(self, ref, arrays, output_shapes, *, source=None):
         import numpy as np
 
+        half_inputs = (hasattr(self.engine_type, "process_fp16")
+                       and all(a.dtype == np.float16 for a in arrays))
         if ref not in self.engines:
             start = perf_counter()
             engine = self.engine_type()
@@ -33,7 +35,7 @@ class _ResidentRefExecutor:
             if not engine.init(str(ref)):
                 raise RuntimeError(f"failed to load {ref}")
             expected = [(tuple(info.shape), info.dtype, info.mem_size) for info in engine.input_infos]
-            if expected != [(array.shape, self.float32, array.nbytes) for array in arrays]:
+            if expected != [(a.shape, self.float32, a.size * 4 if half_inputs else a.nbytes) for a in arrays]:
                 raise ValueError(f"{ref.name} input tensors do not match its compiled profile")
             if engine.output_num != len(output_shapes):
                 raise ValueError(f"{ref.name} output count does not match its compiled profile")
@@ -45,7 +47,15 @@ class _ResidentRefExecutor:
                     raise ValueError(f"{ref.name} output {i} does not match its compiled profile")
             self.load_ms += (perf_counter() - start) * 1000
         engine = self.engines[ref]
-        if engine.process(arrays) != 0:
+        if source is not None and hasattr(engine, "process_from_output"):
+            # Both engines are resident. The source buffer stays live until the next frame.
+            producer, index = source
+            status = engine.process_from_output(self.engines[producer], index)
+        elif half_inputs:
+            status = engine.process_fp16(arrays)
+        else:
+            status = engine.process(arrays)
+        if status != 0:
             raise RuntimeError(f"{ref.name} failed during resident execution")
         outputs = [engine.get_output(i).reshape(shape) for i, shape in enumerate(output_shapes)]
         if any(not np.isfinite(output).all() for output in outputs):
@@ -106,11 +116,12 @@ def _bev_ref_head(executor, ref, occ_ref):
         if occ_ref:
             if not outputs[2].any():
                 raise RuntimeError(f"{ref.name} returned all-zero occupancy features")
-            outputs[2], = executor.run(occ_ref, [outputs[2]], (shapes[2],))
+            outputs[2], = executor.run(occ_ref, [outputs[2]], (shapes[2],), source=(ref, 2))
             if not outputs[2].any():
                 raise RuntimeError(f"{occ_ref.name} returned all-zero occupancy scores")
         return dict(zip(names, map(torch.from_numpy, outputs)))
 
+    forward._drive_half_inputs = hasattr(executor.engine_type, "process_fp16")
     return forward
 
 
@@ -228,9 +239,15 @@ def _camera_inputs(processor, scene, *, reasoning=None):
 
         # Camera calibration also reads each image for its original dimensions.
         scene = copy(scene)
+        def prepare(cam):
+            image = scene.image(cam)
+            return image, planes(image, processor.image_size)
+
         with ThreadPoolExecutor(max_workers=4) as workers:
-            images = dict(zip(scene.cam_order, workers.map(scene.image, scene.cam_order)))
-        scene.image = images.__getitem__
+            prepared = dict(zip(scene.cam_order, workers.map(prepare, scene.cam_order)))
+        by_image = {id(image): data for image, data in prepared.values()}
+        scene.image = lambda cam: prepared[cam][0]
+        compact._patchify = lambda image, size: by_image[id(image)]
     else:
         from rpu_backend.api.qwen_drive import _encode_planner_images
 
@@ -399,7 +416,10 @@ def main():
             feature_times = []
             for index in range(args.warmup + args.runs):
                 start = perf_counter()
-                vit, llm = extract_bev_features(backbone, inputs, metadata, cache=cache)
+                vit, llm = extract_bev_features(
+                    backbone, inputs, metadata, cache=cache,
+                    keep_half=bool(full_ref and hasattr(executor.engine_type, "process_fp16")),
+                )
                 if index >= args.warmup:
                     feature_times.append((perf_counter() - start) * 1000)
             stage_timings = latency_timing(feature_times, "prepared cameras through backbone",

@@ -11,8 +11,22 @@ def _encode_drive_vqa(checkpoint, images, prompt):
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     processor = AutoImageProcessor.from_pretrained(checkpoint, local_files_only=True, use_fast=False)
-    encoded = processor(images=images, size={"shortest_edge": 4096, "longest_edge": 921600},
-                        return_tensors="pt")
+    # Only bypass the processor when the released RGB profile needs no resize.
+    from PIL import Image
+    if (hasattr(torch.ops.rpu, "qwen_drive_patchify") and len(images) == 1
+            and isinstance(images[0], Image.Image) and images[0].mode == "RGB"
+            and images[0].size == (224, 224)
+            and (processor.patch_size, processor.temporal_patch_size, processor.merge_size) == (16, 2, 2)
+            and processor.do_normalize and processor.do_rescale and processor.rescale_factor == 1 / 255
+            and processor.image_mean == processor.image_std == [0.5] * 3):
+        from torchvision.transforms.functional import pil_to_tensor
+
+        pixels = pil_to_tensor(images[0]).flatten().to("rpu", dtype=torch.float16)
+        encoded = {"pixel_values": torch.ops.rpu.qwen_drive_patchify(pixels, [14, 14]),
+                   "image_grid_thw": torch.tensor([[1, 14, 14]])}
+    else:
+        encoded = processor(images=images, size={"shortest_edge": 4096, "longest_edge": 921600},
+                            return_tensors="pt")
     image_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
     vision_start = tokenizer.convert_tokens_to_ids("<|vision_start|>")
     vision_end = tokenizer.convert_tokens_to_ids("<|vision_end|>")

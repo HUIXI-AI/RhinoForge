@@ -439,3 +439,85 @@ def test_planner_rescales_only_linear_swiglu_branch_in_block_26():
         expected = torch.arange(8, 16).half() * (2.0 ** -14 if index == 25 else 1)
         torch.testing.assert_close(paired[:, 28, 0, 0, 0], expected, rtol=0, atol=0)
         assert (reduced == (2.0 ** -7 if index == 25 else 1)).all()
+
+
+def test_drive_bev_labels_follow_class_axes_and_first_tie():
+    occ = torch.tensor([[[[[1., 4., 4.], [1., 0., 0.]]]]])
+    seg = torch.tensor([[[[0., 1.]], [[2., 1.]], [[1., 1.]]]])
+
+    class BEV:
+        head = SimpleNamespace(get_bboxes=lambda *_: [{}])
+
+        def __call__(self, *_):
+            return {"occ_pred": occ, "seg_preds": seg}
+
+    result = infer_bev_features(SimpleNamespace(bev_modeling=BEV()), torch.zeros(1), torch.zeros(1), {})
+    assert result["occ"].tolist() == [[[1, 0]]]
+    assert result["map"].tolist() == [[1, 0]]
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+def test_drive_camera_finite_check(invalid):
+    from rpu_backend.api.qwen_drive import _finite_features
+
+    assert _finite_features(torch.tensor([0., -1., 2.]))
+    assert not _finite_features(torch.tensor([0., invalid, 2.]))
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_device_mlp"), reason="requires device MLP")
+def test_drive_ego_padding_and_packed_waypoints():
+    rng = torch.Generator().manual_seed(13)
+    first, second = [transform_linear_weight(
+        (torch.randn(1024, cols, generator=rng) * 0.02).half(), 1,
+    ).to("rpu") for cols in (16, 1024)]
+    bias = torch.zeros(1024, dtype=torch.float16).to("rpu")
+    x = torch.randn(1, 8, generator=rng).half()
+    mlp = torch.ops.rpu.qwen_drive_planner_device_mlp
+    actual = mlp(x.to("rpu"), first, second, bias, bias)
+    expected = mlp(torch.nn.functional.pad(x, (0, 8)).to("rpu"), first, second, bias, bias)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    project = _PlannerLinear(torch.nn.Linear(3, 1024), device_activations=True)
+    points = torch.randn(50, 3, generator=rng).half()
+    padded = torch.nn.functional.pad(points, (0, 13))
+    torch.testing.assert_close(project(points.to("rpu")).cpu(), project(padded.to("rpu")).cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_waypoint_queries"), reason="requires RPU query packing")
+def test_drive_query_packing_repeats_only_singleton_rows():
+    times = torch.randn(10, 1024).half()
+    device_times = times.to("rpu")
+    parts = [torch.randn(n, 1024).half() for n in (50, 50, 1, 1, 50, 1, 1)]
+    devices = [x.to("rpu") for x in parts]
+    for step in (0, 9):
+        parts[2] = times[step]
+        devices[2] = device_times[step]
+        expected = torch.cat([x.expand(50, 1024) for x in parts], dim=-1).unsqueeze(0)
+        actual = torch.ops.rpu.qwen_drive_waypoint_queries(devices)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="component"):
+        torch.ops.rpu.qwen_drive_waypoint_queries(devices[::-1])
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_drive_ref_handoff_respects_binding_capability(tmp_path, direct):
+    import numpy as np
+    from examples.runners.qwen_drive import _ResidentRefExecutor
+
+    calls = []
+    producer, decoder = tmp_path / "front.ref", tmp_path / "decoder.ref"
+    data = np.ones(4, dtype=np.float32)
+    front = object()
+    engine = SimpleNamespace(process=lambda xs: calls.append(xs[0]) or 0, get_output=lambda i: data)
+    if direct:
+        engine.process_from_output = lambda parent, i: calls.append((parent, i)) or 0
+    executor = _ResidentRefExecutor.__new__(_ResidentRefExecutor)
+    executor.engines = {producer: front, decoder: engine}
+    executor.engine_type = type(engine)
+    result, = executor.run(decoder, [data], [(4,)], source=(producer, 2))
+    assert len(calls) == 1
+    if direct:
+        assert calls[0] == (front, 2)
+    else:
+        assert calls[0] is data
+    np.testing.assert_array_equal(result, data)

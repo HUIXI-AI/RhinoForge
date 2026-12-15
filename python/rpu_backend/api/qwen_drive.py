@@ -94,7 +94,7 @@ def _encode_planner_images(processor, scene):
     config = processor.config
     budgets = [config.current_image_pixels if index % per_view == per_view - 1
                else config.history_image_pixels for index in range(len(frames))]
-    with ThreadPoolExecutor(max_workers=4) as workers:
+    with ThreadPoolExecutor(max_workers=8) as workers:
         patches, sizes = zip(*workers.map(processor._patchify, frames, budgets))
     return (torch.cat(patches), torch.tensor([(1, height, width) for height, width in sizes]),
             [height * width // processor.merge_size**2 for height, width in sizes])

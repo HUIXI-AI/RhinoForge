@@ -2103,8 +2103,10 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
     int64_t local_inter = is_ / num_cores();
 
     // KV_FIRST Phase 2。Phase 1(emit_kv_first_body) 已做 LN/QKV/rope/存 Q，并把全量 KV 插满。
-    // 这里：重读 input(残差用) + 载回本 chunk 的 rope 后 Q + SDPA(读全量 KV) + MLP。
-    if (!ctx().input_in_spm) {
+    // 内层的残差已在固定的 DDR 双缓冲中，规约时直接读取，省去第二次全核广播。
+    const bool ddr_residual = layer_idx > 0 && !ctx().input_in_spm &&
+        !carry_qkv && is_drive_current_frame();
+    if (!ctx().input_in_spm && !ddr_residual) {
         emit_layer_input_dma(layer_idx, chunk);
     }
 
@@ -2212,9 +2214,15 @@ void Qwen3_5VisionModel::build_layer_subgraph(int layer_idx, const ChunkInfo& ch
             FmbRouteFamily::ALL_REDUCE,
             QWEN35_VISION_ATTN_ALL_REDUCE_SITE,
             qwen35_vision_ring_route(seq_len, h, num_cores()), chunk.idx);
-        rpu_launch_all_reduce_sum_residual_kernel(
-            addr(0, "oproj"), addr(0, "residual1"), addr(0, "input_norm"),
-            seq_len, h, tp, num_cores());
+        if (ddr_residual) {
+            rpu_launch_all_reduce_sum_residual_ddr_kernel(
+                addr(0, "oproj"), stable_layer_input_ddr_ptr(layer_idx, chunk),
+                addr(0, "input_norm"), seq_len, h, tp, num_cores());
+        } else {
+            rpu_launch_all_reduce_sum_residual_kernel(
+                addr(0, "oproj"), addr(0, "residual1"), addr(0, "input_norm"),
+                seq_len, h, tp, num_cores());
+        }
         rpu_launch_layernorm_spm_kernel(
             addr(0, "input_norm"), addr(0, "oproj"),
             layer_addr(layer_idx, 0, "ln2_gamma"), layer_addr(layer_idx, 0, "ln2_beta"),
@@ -2615,6 +2623,14 @@ void Qwen3_5VisionModel::consume_g05_high_precision_merger_activation(
     ctx().consume_physical_route(
         FmbRouteFamily::GRAPH_SCHEDULE, G05_VISION_HIGH_MERGER_ACTIVATION_SITE,
         1, 0, g05_high_precision_merger_arguments(rows), invocation);
+}
+
+bool Qwen3_5VisionModel::is_drive_current_frame() const {
+    return g05_w8a16_ && !linear_acc32_ && !high_precision_ &&
+        !z2_bound_ && !get_debug_export() && !current_compact_step0_ &&
+        current_temporal_num_frames_ == 1 && current_camera_batch_count_ == 1 &&
+        current_output_patches_ == 2200 && hidden_size() == 1024 &&
+        out_hidden_size_ == 2560 && attention_tp_ == 8 && num_cores() == 8;
 }
 
 int64_t Qwen3_5VisionModel::qkv_spm_profile_rows() const {
@@ -3407,11 +3423,16 @@ Qwen3_5VisionModel::physical_manifest_for_candidate(
                                int64_t insert_position, int64_t rows,
                                int num_cores, int64_t num_heads,
                                int64_t flags = QWEN35_VISION_KV_REASON_DDR_REQUIRED) {
+        // 当前帧尾块的对齐部分可用 V16，仅余下的行需要 V2。
+        uint32_t capabilities = QWEN35_VISION_KV_CAPABILITIES;
+        if (site_id == QWEN35_VISION_KV_SITE && is_drive_current_frame()) {
+            capabilities |= KV_INSERT_CAP_HYBRID2;
+        }
         const KvInsertSegmentPlan kv_plan =
             resolve_kvinsert_plan_auto(
                 site_id, manifest.graph_lifecycle,
                 insert_position, rows, rows, num_cores, num_heads,
-                head_dim(), QWEN35_VISION_KV_CAPABILITIES);
+                head_dim(), capabilities);
         const KvInsertRouteArguments arguments =
             rpu_kvinsert_route_arguments(
                 kv_plan, num_cores, num_heads, head_dim());

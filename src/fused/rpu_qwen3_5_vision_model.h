@@ -353,6 +353,7 @@ private:
     bool g05_qkv_spm_available_ = false;
     bool g05_qkv_linear_available_ = false;
     bool g05_w8a16_ = false;
+    bool is_drive_current_frame() const;
     int64_t qkv_spm_profile_rows() const;
     bool use_qkv_spm_layout(const LayoutContext& layout) const;
     bool qkv_spm_schedule(const FmbThreeStageChunkPlan& plan) const;

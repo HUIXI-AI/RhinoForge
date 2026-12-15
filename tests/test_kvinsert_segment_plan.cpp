@@ -204,6 +204,16 @@ int main() {
                    tampered, 8, 8, 128);
            }),
            "non-canonical descriptor arguments fail closed");
+    const auto drive_tail = rpu_resolve_kvinsert_segment_plan_auto(
+        1472, 728, 728, 8, 16, 64,
+        KV_INSERT_CAP_V2 | KV_INSERT_CAP_V16 | KV_INSERT_CAP_NON8_TP_V16 |
+            KV_INSERT_CAP_HYBRID2);
+    EXPECT(drive_tail.route() == KvInsertRoute::HYBRID2 &&
+               drive_tail.segment(0).rows == 720 &&
+               drive_tail.segment(1).position == 2192 &&
+               drive_tail.segment(1).token_offset == 720 &&
+               drive_tail.segment(1).rows == 8,
+           "Qwen-Drive current frame keeps the aligned KV prefix on V16");
     const auto auto_hybrid3 = rpu_resolve_kvinsert_segment_plan_auto(
         225, 51, 51, 8, 8, 128, all_caps);
     EXPECT(auto_hybrid3.route() == KvInsertRoute::HYBRID3 &&

@@ -46,7 +46,9 @@ export QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED=1
 
 python -m examples.runners.qwen_drive \
   --checkpoint "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B" \
-  --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task bev --backbone rpu --output bev.npz
+  --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task bev --backbone rpu --threads 8 \
+  --frame 4d0d1ccbb1035a90 --ref-resident --bev-full-ref /absolute/path/to/bev-fast-100-100-o2-tile0.ref \
+  --output bev.npz
 
 python -m examples.runners.qwen_drive \
   --checkpoint "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B" \
@@ -54,7 +56,7 @@ python -m examples.runners.qwen_drive \
 ```
 
 `--backbone cpu` 运行 FP32 主机参考，`--task reasoning` 先生成推理文本再规划。
-BEV 任务头默认以 FP32 在 CPU 执行。规划任务默认沿用主干设备，可用 `--planner-projection-attention cpu` 单独切换任务头做 FP32 对照。RPU 主干沿用受控视觉路径。
+去掉示例中的 `--ref-resident` 和 `--bev-full-ref` 及其路径后，BEV 任务头以 FP32 在 CPU 执行。规划任务默认沿用主干设备，可用 `--planner-projection-attention cpu` 单独切换任务头做 FP32 对照。RPU 主干沿用受控视觉路径。
 BEV 按官方六路或八路相机布局及 896×512 输入生成 3D 框、占用栅格和地图分割。
 规划默认生成一条轨迹，包含 50 个 `(x, y, heading)` 车体坐标系路点。
 规划的 `end_to_end_latency` 从原始场景开始，覆盖相机帧读取、解码和预处理、主干及轨迹生成。`total_latency` 单独记录预处理后的模型推理，`preprocessing_latency` 记录输入准备。BEV 分别计时，主干生成特征并释放模型后再加载感知头，以降低内存峰值。计时排除模型初始化和结果文件写入。
@@ -87,13 +89,11 @@ BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，�
 `--bev-voxel-encoder-ref /absolute/path/to/bev-uvtr.ref` 在 RPU 编码 200×200 网格的体素，两项均需加 `--ref-resident`。
 `--bev-coarse-grid` 将内部网格由 200×200 降为 50×50，保留官方输出尺寸，用于低分辨率延迟实验。该选项会改变 BEV 输出。
 
-原生 BEV 与双 REF 对照时，在 BEV 命令中使用 `--backbone rpu --frame 4d0d1ccbb1035a90 --bev-coarse-grid 100 --bev-voxel-convolutions rpu --bev-deformable-sampling rpu`。此配置将 BEV 和占用解码内部网格都设为 100×100，按深度与类别把占用分数双线性放大到 200×200，再选取类别。特征金字塔的 2×2 转置卷积使用 RPU 线性投影和主机重排，体素卷积和双线性采样使用原生 RPU 算子。其余模块仍有 CPU 运算。
+原生 BEV 与单 REF 对照时，去掉两个 REF 相关参数，使用 `--backbone rpu --frame 4d0d1ccbb1035a90 --bev-coarse-grid 100 --bev-voxel-convolutions rpu --bev-deformable-sampling rpu`。此配置将 BEV 和占用解码内部网格都设为 100×100，按深度与类别把占用分数双线性放大到 200×200，再选取类别。特征金字塔的 2×2 转置卷积使用 RPU 线性投影和主机重排，体素卷积和双线性采样使用原生 RPU 算子。其余模块仍有 CPU 运算。
 
-固定八相机 BEV 头使用 `--bev-full-ref`、`--ref-resident` 和 `--frame 4d0d1ccbb1035a90`。REF 内嵌演示帧的投影几何和可见性表。RPU 从两组主干特征计算检测、占用及地图分数，CPU 将分数解码成任务输出。
+固定八相机 BEV 头使用单个 `bev-fast-100-100-o2-tile0.ref`，运行时需安装匹配的 `py_rrt_engine`。文件位于当前目录时可省略 `--bev-full-ref` 后的路径。旧命令需移除 `--bev-full-occ-ref` 及其路径，并替换原前段文件。请核对文件 SHA-256 为 `fd9c5d60f29c9c3d23f64d57835a3538d8c1afabd52c5f08ffcc9e698f069ba0`。
 
-100×100 整图测速用 `--bev-full-ref /absolute/path/to/bev-fast-100-100-shared-o2.ref`，省略 `--bev-full-occ-ref`。单 REF 包含占用解码，实测非背景体素大幅减少，仅用于性能实验。
-
-100×100 内部栅格的快速实验同时指定 `--bev-full-ref /absolute/path/to/bev-fast-100-100-front-o2.ref` 和 `--bev-full-occ-ref /absolute/path/to/bev-occ-100-decoder-o0.ref`。前一个 REF 生成检测、地图分数和占用特征，后一个 REF 将占用特征解码为 200×200×16 栅格的分类分数。内部栅格变化会改变模型输出，实验沿用公开的输出尺寸。
+该 REF 使用 100×100 内部网格，内嵌帧 `4d0d1ccbb1035a90` 的标定和可见性表。RPU 一次返回检测分类、框回归、200×200×16 占用栅格分数和 200×400 地图分数。CPU 负责检测框解码和选取标签。其他帧需要重新导出匹配的几何信息。
 
 <a id="选择配置"></a>
 

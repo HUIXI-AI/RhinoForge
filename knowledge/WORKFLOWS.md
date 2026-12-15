@@ -158,9 +158,9 @@ and fixed-seed trajectory parity with CPU FP32. [Qwen-Drive task runner](../exam
 
 For `planner-sft` with `rpu-full`, compare all 50 waypoints with `rpu-resident`
 across repeated requests. Check the generated token IDs for reasoning and the
-order of camera grids for BEV. Compare the same first REF output through both
-handoff modes when testing a binding with `process_from_output`. Record whether
-the engine accepts FP16 camera inputs. See [R1 measurements](../docs/qwen_drive_inference_latency.zh.md).
+order of camera grids for BEV. For the fixed eight-camera frame, verify one
+resident `bev-fast-100-100-o2-tile0.ref` call per frame, four finite nonzero
+outputs and occupancy foreground agreement with the same-grid reference. See [R1 measurements](../docs/qwen_drive_inference_latency.zh.md).
 
 For the VLM performance comparison, use the same source checkpoint, raw camera
 frames and sampling steps. Compare the FP16 and optional W8A16 projection

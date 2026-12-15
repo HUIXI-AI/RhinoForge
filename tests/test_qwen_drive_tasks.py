@@ -499,25 +499,31 @@ def test_drive_query_packing_repeats_only_singleton_rows():
         torch.ops.rpu.qwen_drive_waypoint_queries(devices[::-1])
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_drive_ref_handoff_respects_binding_capability(tmp_path, direct):
+def test_drive_single_bev_ref_returns_all_tasks_in_one_call():
     import numpy as np
-    from examples.runners.qwen_drive import _ResidentRefExecutor
+    from examples.runners.qwen_drive import _BEV_FULL_REF, _bev_ref_head
 
     calls = []
-    producer, decoder = tmp_path / "front.ref", tmp_path / "decoder.ref"
-    data = np.ones(4, dtype=np.float32)
-    front = object()
-    engine = SimpleNamespace(process=lambda xs: calls.append(xs[0]) or 0, get_output=lambda i: data)
-    if direct:
-        engine.process_from_output = lambda parent, i: calls.append((parent, i)) or 0
-    executor = _ResidentRefExecutor.__new__(_ResidentRefExecutor)
-    executor.engines = {producer: front, decoder: engine}
-    executor.engine_type = type(engine)
-    result, = executor.run(decoder, [data], [(4,)], source=(producer, 2))
-    assert len(calls) == 1
-    if direct:
-        assert calls[0] == (front, 2)
-    else:
-        assert calls[0] is data
-    np.testing.assert_array_equal(result, data)
+
+    def run(ref, arrays, shapes):
+        calls.append(ref)
+        assert len(arrays) == 2
+        assert shapes == ((6, 1, 900, 7), (6, 1, 900, 10), (1, 200, 200, 16, 10), (1, 6, 200, 400))
+        return [np.array([i], dtype=np.float32) for i in (1, 2, 3, 4)]
+
+    forward = _bev_ref_head(SimpleNamespace(engine_type=object, run=run), _BEV_FULL_REF)
+    output = forward(torch.ones(1), torch.ones(1), {})
+    assert calls == [_BEV_FULL_REF]
+    assert {k: v.item() for k, v in output.items()} == {
+        "all_cls_scores": 1, "all_bbox_preds": 2, "occ_pred": 3, "seg_preds": 4,
+    }
+
+
+def test_drive_single_bev_ref_rejects_empty_occupancy():
+    import numpy as np
+    from examples.runners.qwen_drive import _BEV_FULL_REF, _bev_ref_head
+
+    outputs = [np.ones(1), np.ones(1), np.zeros(1), np.ones(1)]
+    executor = SimpleNamespace(engine_type=object, run=lambda *args: outputs)
+    with pytest.raises(RuntimeError, match="all-zero occ_pred"):
+        _bev_ref_head(executor, _BEV_FULL_REF)(torch.ones(1), torch.ones(1), {})

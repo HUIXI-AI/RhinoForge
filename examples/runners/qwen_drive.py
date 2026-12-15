@@ -14,6 +14,9 @@ from time import perf_counter
 from examples.common.results import latency_timing
 
 
+_BEV_FULL_REF = Path("bev-fast-100-100-o2-tile0.ref")
+
+
 class _ResidentRefExecutor:
     def __init__(self):
         from py_rrt_engine import RHINO_DTYPE_F32, RhinoInferenceEngine
@@ -23,7 +26,7 @@ class _ResidentRefExecutor:
         self.float32 = RHINO_DTYPE_F32
         self.load_ms = 0.0
 
-    def run(self, ref, arrays, output_shapes, *, source=None):
+    def run(self, ref, arrays, output_shapes):
         import numpy as np
 
         half_inputs = (hasattr(self.engine_type, "process_fp16")
@@ -47,11 +50,7 @@ class _ResidentRefExecutor:
                     raise ValueError(f"{ref.name} output {i} does not match its compiled profile")
             self.load_ms += (perf_counter() - start) * 1000
         engine = self.engines[ref]
-        if source is not None and hasattr(engine, "process_from_output"):
-            # Both engines are resident. The source buffer stays live until the next frame.
-            producer, index = source
-            status = engine.process_from_output(self.engines[producer], index)
-        elif half_inputs:
+        if half_inputs:
             status = engine.process_fp16(arrays)
         else:
             status = engine.process(arrays)
@@ -101,24 +100,18 @@ def _run_ref_cli(executor, ref, arrays, output_shape):
         return np.fromfile(directory / "output.bin", dtype=np.float32).reshape(output_shape)
 
 
-def _bev_ref_head(executor, ref, occ_ref):
+def _bev_ref_head(executor, ref):
     import torch
 
     names = ("all_cls_scores", "all_bbox_preds", "occ_pred", "seg_preds")
     shapes = ((6, 1, 900, 7), (6, 1, 900, 10), (1, 200, 200, 16, 10), (1, 6, 200, 400))
-    front_shapes = (*shapes[:2], (1, 16, 16, 100, 100), shapes[3]) if occ_ref else shapes
 
     def forward(vit, llm, _metadata):
         arrays = [tensor.detach().contiguous().numpy() for tensor in (vit, llm)]
-        outputs = executor.run(ref, arrays, front_shapes)
-        if not any(output.any() for output in outputs):
-            raise RuntimeError(f"{ref.name} returned all-zero BEV outputs")
-        if occ_ref:
-            if not outputs[2].any():
-                raise RuntimeError(f"{ref.name} returned all-zero occupancy features")
-            outputs[2], = executor.run(occ_ref, [outputs[2]], (shapes[2],), source=(ref, 2))
-            if not outputs[2].any():
-                raise RuntimeError(f"{occ_ref.name} returned all-zero occupancy scores")
+        outputs = executor.run(ref, arrays, shapes)
+        for name, output in zip(names, outputs):
+            if not output.any():
+                raise RuntimeError(f"{ref.name} returned all-zero {name}")
         return dict(zip(names, map(torch.from_numpy, outputs)))
 
     forward._drive_half_inputs = hasattr(executor.engine_type, "process_fp16")
@@ -282,9 +275,8 @@ def main():
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-coarse-grid", type=int, nargs="?", const=50, choices=(50, 100),
                         help="experimental BEV grid (50 by default, 100 also halves the occupancy grid)")
-    parser.add_argument("--bev-full-ref", type=Path, help="compiled BEV head for the fixed eight-camera demo")
-    parser.add_argument("--bev-full-occ-ref", type=Path,
-                        help="occupancy decoder paired with the fixed-frame 100x100 BEV ref")
+    parser.add_argument("--bev-full-ref", type=Path, nargs="?", const=_BEV_FULL_REF,
+                        help=f"single BEV head for the fixed eight-camera demo (default file: {_BEV_FULL_REF})")
     parser.add_argument("--bev-adaptor-ref", type=Path, help="compiled eight-camera BEV feature pyramid")
     parser.add_argument("--bev-voxel-encoder-ref", type=Path, help="compiled BEV voxel encoder for the 200x200 grid")
     parser.add_argument("--bev-map-ref", type=Path, help="compiled BEV map decoder for the released profile")
@@ -320,8 +312,6 @@ def main():
         parser.error("The full-device Planner requires the planner-sft weights")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
     bev_components = (args.bev_map_ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref)
-    if args.bev_full_occ_ref and not args.bev_full_ref:
-        parser.error("--bev-full-occ-ref requires --bev-full-ref")
     if (args.bev_full_ref or any(bev_components)) and args.task != "bev":
         parser.error("BEV refs require --task bev")
     if (args.bev_full_ref or args.bev_adaptor_ref or args.bev_voxel_encoder_ref) and not args.ref_resident:
@@ -348,8 +338,7 @@ def main():
     if args.planner_image_pixels is not None and (args.task != "direct" or args.planner_image_pixels < 1):
         parser.error("--planner-image-pixels requires Direct Planner and a positive budget")
     ref = args.bev_map_ref
-    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref,
-                 args.bev_full_ref, args.bev_full_occ_ref):
+    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref, args.bev_full_ref):
         if path and not path.is_file():
             parser.error(f"ref file does not exist: {path}")
     ref = ref.resolve() if ref else None
@@ -357,7 +346,6 @@ def main():
     adaptor_ref = args.bev_adaptor_ref.resolve() if args.bev_adaptor_ref else None
     voxel_ref = args.bev_voxel_encoder_ref.resolve() if args.bev_voxel_encoder_ref else None
     full_ref = args.bev_full_ref.resolve() if args.bev_full_ref else None
-    full_occ_ref = args.bev_full_occ_ref.resolve() if args.bev_full_occ_ref else None
     resident_ref = occ_ref or adaptor_ref or voxel_ref or full_ref
     use_ref = ref or resident_ref
     if args.ref_resident and not resident_ref:
@@ -442,7 +430,7 @@ def main():
                         prepare_bev_upsampling(head.bev_modeling)
 
             if full_ref:
-                head.bev_modeling.forward = _bev_ref_head(executor, full_ref, full_occ_ref)
+                head.bev_modeling.forward = _bev_ref_head(executor, full_ref)
             if adaptor_ref:
                 def adapt_bev(features):
                     if tuple(features.shape) != (8, 2560, 16, 28):
@@ -577,7 +565,8 @@ def main():
         if args.task == "bev":
             if full_ref:
                 report["bev_full_ref"] = True
-                if full_occ_ref:
+                report["bev_ref_file"] = full_ref.name
+                if full_ref.name == _BEV_FULL_REF.name:
                     report["bev_grid"] = [100, 100]
             else:
                 report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
@@ -589,7 +578,7 @@ def main():
                 report["voxel_encoder"] = "ref"
             if args.bev_map_ref:
                 report["map_decoder"] = "ref"
-            if args.bev_occ_decoder_ref or full_occ_ref:
+            if args.bev_occ_decoder_ref or full_ref:
                 report["occ_decoder"] = "ref"
             elif occ_ref:
                 report["occ_classifier"] = "ref"

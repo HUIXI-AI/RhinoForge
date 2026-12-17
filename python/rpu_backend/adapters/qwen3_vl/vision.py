@@ -2099,6 +2099,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
     # GR's synchronous assembler consumes private native slots before another
     # Vision request can overwrite them. Public outputs keep their snapshots.
     _merged_consumer = kwargs.pop("_rpu_merged_consumer", None)
+    premerge_consumer = kwargs.pop("_rpu_premerge_consumer", None)
     if _merged_consumer is not None and not callable(_merged_consumer):
         raise TypeError("Qwen3-VL internal merged consumer must be callable")
     if _merged_consumer is not None and _prefix_scatter_consume_only:
@@ -2135,6 +2136,10 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
         raise RuntimeError("reduced-core Vision keeps patch embedding and mergers on CPU")
 
     grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.device.type != "cpu" else grid_thw
+    wevisone_fused = getattr(self, "_rpu_vision_wevisone_fused", False)
+    if wevisone_fused and grid_thw_cpu.tolist() not in (
+            [[1, 28, 28]], [[1, 20, 28]]):
+        raise ValueError("WeVisOne-VL fused Vision requires a single 448x448 or 448x320 image")
     grid_hw_max = int(grid_thw_cpu[:, 1:].max().item()) if grid_thw_cpu.numel() else 0
     if grid_hw_max > self._rpu_vision_max_hw:
         raise ValueError(
@@ -2457,7 +2462,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
             )
         _dispatched_descriptors.append(tuple(planned_stage_descriptor))
 
-        if _adaptive_merger and not _merged_only:
+        if (_adaptive_merger or wevisone_fused) and not _merged_only:
             # Public ordinary Vision continues returning raw [N,H] hidden,
             # including when native post_fn additionally produces pooler/DS.
             if _pack_merged:
@@ -2474,6 +2479,18 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
                 packed_raw.narrow(0, offset, g_patches).copy_(out_3d.squeeze(0))
             else:
                 last_hidden_per_image.append(out_3d.squeeze(0).clone())
+        if not _group_fused_merger or premerge_consumer is not None:
+            snapshots_i = torch.ops.rpu.qwen3vl_vision_pop_deepstack_snapshots(handle)
+            if len(snapshots_i) != n_deepstack:
+                raise RuntimeError(
+                    f"group@{first_idx}: deepstack snapshot count "
+                    f"{len(snapshots_i)} != {n_deepstack}"
+                )
+            if premerge_consumer is not None:
+                premerge_consumer([
+                    value.detach().cpu().clone()
+                    for value in (*snapshots_i, out_3d.squeeze(0))
+                ])
         if _group_fused_merger:
             if not _prefix_scatter_consume_only:
                 # ONE pop returns ALL in-graph merged outputs from their STABLE slots (fixed DMA →
@@ -2535,12 +2552,6 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
         else:
             if not _adaptive_merger:
                 last_hidden_per_image.append(out_3d.squeeze(0).clone())  # [g_patches, hidden] (clone: P4)
-            snapshots_i = torch.ops.rpu.qwen3vl_vision_pop_deepstack_snapshots(handle)
-            if len(snapshots_i) != n_deepstack:
-                raise RuntimeError(
-                    f"group@{first_idx}: deepstack snapshot count "
-                    f"{len(snapshots_i)} != {n_deepstack}"
-                )
             if _adaptive_merger:
                 merged_per_image.append(_merger_forward_on_device(
                     self.merger, last_hidden_per_image[-1].detach().cpu().float(),
@@ -2586,7 +2597,7 @@ def _rpu_vision_forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tenso
         # Raw snapshots own their storage before another group reuses the slot.
         last_hidden = (None if _merged_only else packed_raw if _pack_merged else
                        (last_hidden_per_image[0] if len(last_hidden_per_image) == 1
-                        else torch.cat(last_hidden_per_image, dim=0)) if _adaptive_merger
+                        else torch.cat(last_hidden_per_image, dim=0)) if _adaptive_merger or wevisone_fused
                        else merged)  # Legacy composite consumers ignore raw hidden.
     else:
         # Each group already owns a fresh snapshot before its native slot is reused.

@@ -2873,7 +2873,8 @@ at::Tensor rpu_causal_decoder_forward(
     int64_t planned_chunk_size = 0,
     // Versioned full input/QKV/compute schedule selected by A6. Empty keeps
     // legacy callers; non-empty is mutually exclusive with the scalar pin.
-    at::IntArrayRef planned_stage_descriptor = {});
+    at::IntArrayRef planned_stage_descriptor = {},
+    bool return_pre_norm = false);
 
 // ── Qwen3.5 hybrid-attention fused model ─────────────────────────────────────
 // Heterogeneous per-layer dispatch (full attention vs Gated-DeltaNet seam) keyed

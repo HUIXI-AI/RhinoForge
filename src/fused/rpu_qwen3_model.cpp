@@ -3072,7 +3072,8 @@ at::Tensor rpu_causal_decoder_forward(
     int64_t batch_slot,
     bool allow_batch_decode,
     int64_t planned_chunk_size,
-    at::IntArrayRef planned_stage_descriptor)
+    at::IntArrayRef planned_stage_descriptor,
+    bool return_pre_norm)
 {
     // TensorList → std::vector<at::Tensor> (shallow copy of refcounted tensors)
     std::vector<at::Tensor> k_caches(k_caches_list.begin(), k_caches_list.end());
@@ -3082,7 +3083,7 @@ at::Tensor rpu_causal_decoder_forward(
         hidden_states, k_caches, v_caches, attention_mask, position, is_causal,
         position_ids, deepstack_dense_visual_embeds, rope_cos_il, rope_sin_il,
         cos_sin_offset, batch_slot, allow_batch_decode, planned_chunk_size,
-        planned_stage_descriptor);
+        planned_stage_descriptor, /*kv_only_entry=*/false, return_pre_norm);
 }
 
 void rpu_causal_decoder_prefill_kv_only(

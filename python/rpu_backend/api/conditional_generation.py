@@ -96,7 +96,7 @@ class RPUModelForConditionalGeneration:
                     "vision": (
                         "chunk_size", "padding_rows", "padding_budget", "linear_acc32",
                         "gelu_erf_ultra",
-                        "fast_replay",
+                        "fast_replay", "rpu_mergers",
                     ),
                 },
             )

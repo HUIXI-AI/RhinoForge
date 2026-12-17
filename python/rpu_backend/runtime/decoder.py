@@ -1060,6 +1060,7 @@ def _run_causal_decoder_forward(
     batch_slot=0,
     _validated_all_ones_attention_mask=None,
     _cache_only=False,
+    _return_pre_norm=False,
     **kwargs,
 ):
     """Shared device forward runner for the all-layers-once causal-decoder kernel.
@@ -1355,6 +1356,7 @@ def _run_causal_decoder_forward(
         batch_decode_enabled,           # explicit per-model capability; Qwen3 only
         0,                              # descriptor is the sole plan authority
         planned_stage_descriptor,       # complete A6 physical winner
+        **({"return_pre_norm": True} if _return_pre_norm else {}),
     )
 
     if planned_chunk_size:

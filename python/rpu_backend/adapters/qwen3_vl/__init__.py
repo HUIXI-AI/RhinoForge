@@ -122,6 +122,8 @@ _SUPPORTED_TEXT_DETAILS = {
     (2560, 9728, 36, 8): (32, 128),
     _QWEN3_VL_8B_TEXT_PROFILE: (32, 128),
 }
+_WEVISONE_VOCAB = 152680
+_WEVISONE_HEAD_WIDTH = 152704
 _MROPE_STABLE_SLOT_LIMIT = 128
 _QWEN3_VL_8B_TEXT_SEMANTICS = (
     "qwen3_vl_text", "silu", 1e-6, 151936, False, True,
@@ -186,7 +188,7 @@ _QWEN3_VL_EXECUTION_COMPONENTS = {
         ),
     },
     _QWEN3_VL_VISION_COMPONENT: {
-        "vision": ("chunk_size", "linear_acc32"),
+        "vision": ("chunk_size", "linear_acc32", "rpu_mergers"),
     },
 }
 _QWEN3_VL_EXECUTION_SUPPORTED = {
@@ -195,7 +197,7 @@ _QWEN3_VL_EXECUTION_SUPPORTED = {
         "chunk_size", "padding_rows", "padding_budget", "linear_acc32",
         "fast_replay",
     ),
-    "vision": ("chunk_size", "linear_acc32"),
+    "vision": ("chunk_size", "linear_acc32", "rpu_mergers"),
 }
 
 
@@ -643,6 +645,25 @@ def _check_profile(config) -> None:
         )
 
 
+    if getattr(text_cfg, "vocab_size", None) == _WEVISONE_VOCAB:
+        rope = (getattr(text_cfg, "rope_parameters", None)
+                or getattr(text_cfg, "rope_scaling", None) or {})
+        if (profile != (2048, 6144, 28, 8)
+                or getattr(config, "architectures", None) != ["Qwen3VLForConditionalGeneration"]
+                or getattr(config, "tie_word_embeddings", None) is not False
+                or getattr(text_cfg, "tie_word_embeddings", None) is not False
+                or _qwen3_vl_has_quant_metadata(config)
+                or (text_cfg.model_type, text_cfg.hidden_act, text_cfg.rms_norm_eps,
+                    text_cfg.attention_bias, text_cfg.use_cache) != (
+                        "qwen3_vl_text", "silu", 1e-6, False, True)
+                or (rope.get("rope_type"), rope.get("rope_theta"),
+                    rope.get("mrope_interleaved"), tuple(rope.get("mrope_section", ())))
+                    != ("default", 5_000_000, True, (24, 20, 20))):
+            raise UnsupportedModelError(
+                "WeVisOne-VL requires the dense untied FP16 Qwen3-VL 2B profile."
+            )
+
+
 def _qwen3_vl_core_topology(config, execution_config):
     cores = execution_core_count(execution_config)
     if cores == 8:
@@ -869,6 +890,11 @@ def _qwen3_vl_text_scale_lists(text_model):
     )
 
 
+def _pad_wevisone_lm_head(weight):
+    # Keep the logical vocabulary in the HF config and the embedding table.
+    return torch.nn.functional.pad(weight, (0, 0, 0, _WEVISONE_HEAD_WIDTH - _WEVISONE_VOCAB))
+
+
 def _apply_prefill_lm_head(model, hidden, slice_indices):
     """Preserve requested-position logits at the existing eager head boundary."""
     head_input = hidden[:, slice_indices, :]
@@ -884,6 +910,30 @@ def _apply_prefill_lm_head(model, hidden, slice_indices):
     return torch.ops.rpu.linear_with_accumulation(
         head_input.contiguous(), weight, getattr(head, "bias", None), 1, cores,
         getattr(text, "_rpu_execution", {}).get("prefill", {}).get("linear_acc32", False), scale,
+    )
+
+
+def _qwen3_vl_logits(model, raw, slice_indices):
+    text = model.config.text_config
+    vocab_size = text.vocab_size
+    hidden_dim = text.hidden_size
+    width = raw.size(-1)
+    model._rpu_last_decode_hidden = None
+    if width == vocab_size + hidden_dim:
+        # W4 exact reranking consumes the final normalized hidden state.
+        model._rpu_last_decode_hidden = raw[..., vocab_size:].clone()
+        return raw[..., :vocab_size]
+    if width == vocab_size:
+        return raw
+    if vocab_size == _WEVISONE_VOCAB and width == _WEVISONE_HEAD_WIDTH:
+        return raw[..., :vocab_size].clone()
+    if width == hidden_dim:
+        logits = _apply_prefill_lm_head(model, raw, slice_indices)
+        return logits[..., :vocab_size] if vocab_size == _WEVISONE_VOCAB else logits
+    raise RuntimeError(
+        f"Qwen3VL device forward: unexpected raw last-dim {width}, "
+        f"expected hidden_size={hidden_dim}, vocab_size={vocab_size}, or "
+        f"vocab_size+hidden_size={vocab_size + hidden_dim}"
     )
 
 
@@ -1209,6 +1259,15 @@ class Qwen3VLAdapter:
             and config.text_config.hidden_size in (4096, 5120)
         )
         _qwen3_vl_core_topology(config, _root)
+        vision_stage = vision_execution.get("vision", {})
+        if vision_stage.get("rpu_mergers", False):
+            if (getattr(config.text_config, "vocab_size", None) != _WEVISONE_VOCAB
+                    or vision_stage.get("chunk_size", "auto") != "auto"
+                    or vision_stage.get("linear_acc32", False)):
+                raise UnsupportedModelError(
+                    "vision.rpu_mergers requires WeVisOne-VL FP16 Vision with "
+                    "auto chunking and ACC16."
+                )
         requested = text_execution.get("prefill", {}).get(
             "chunk_size", "auto"
         )
@@ -1477,6 +1536,9 @@ class Qwen3VLAdapter:
             execution_config,
             entry_point="Qwen3VLAdapter.validate_execution_reconfigure",
         )
+        if bool(vision_execution.get("vision", {}).get("rpu_mergers", False)) != bool(
+                self._vision_execution.get("vision", {}).get("rpu_mergers", False)):
+            raise ValueError("Qwen3-VL vision.rpu_mergers is immutable after installation")
         if self._linear_acc32_policy is not None:
             defaults = self._linear_acc32_defaults
             requested = {
@@ -1835,6 +1897,17 @@ class Qwen3VLAdapter:
             )
             text_model = self.model.model.language_model
             vision_model = self.model.model.visual
+            is_wevisone = getattr(text_cfg, "vocab_size", None) == _WEVISONE_VOCAB
+            if is_wevisone:
+                head = self.model.lm_head
+                embedding = text_model.embed_tokens.weight
+                if (head.weight.shape != (_WEVISONE_VOCAB, text_cfg.hidden_size)
+                        or head.weight.shape != embedding.shape or head.bias is not None
+                        or head.weight.dtype != torch.float16 or embedding.dtype != torch.float16
+                        or head.weight.data_ptr() == embedding.data_ptr()):
+                    raise UnsupportedModelError(
+                        "WeVisOne-VL requires separate FP16 embedding and lm_head weights."
+                    )
             (
                 lm_head_w4a16,
                 lm_head_exact_candidates,
@@ -1984,6 +2057,8 @@ class Qwen3VLAdapter:
                 if runtime_align_quantized else
                 self.model.lm_head.weight.data.to(torch.float16).contiguous()
             )
+            if is_wevisone:
+                lm_head_cpu = _pad_wevisone_lm_head(lm_head_cpu)
             lm_head_w4_packed = None
             lm_head_w4_scale = None
             if lm_head_exact_candidates:
@@ -2110,6 +2185,13 @@ class Qwen3VLAdapter:
                 vision_model._rpu_vision_handle, vision_linear_acc32)
             vision_model._rpu_vision_linear_acc32 = vision_linear_acc32
             torch.ops.rpu.causal_decoder_set_linear_acc32(handle, text_linear_acc32)
+            if is_wevisone and self._vision_execution.get("vision", {}).get("rpu_mergers", False):
+                enable_qwen3_vl_vision_merger_on_device(vision_model)
+                register_qwen3vl_vision_fused_merger(vision_model)
+                vision_handle = vision_model._rpu_vision_handle
+                torch.ops.rpu.qwen3vl_vision_set_fast_replay(vision_handle, True)
+                torch.ops.rpu.qwen3vl_vision_set_preload_replay_skip(vision_handle, True)
+                vision_model._rpu_vision_wevisone_fused = True
             if not is_graph_blocked_32b_w8a16:
                 # Text fast replay is an explicit cold opt-in. It is bounded
                 # in native code to initial B1 causal prefill with an owner
@@ -2369,6 +2451,8 @@ def _qwen3_vl_text_graph_signature(
     position: int,
     planned_chunk_size: int,
     plan_result=None,
+    *,
+    return_pre_norm=False,
 ):
     """Key text decode by layout, while allowing position-stable replay."""
     dyn_dims = [
@@ -2393,7 +2477,7 @@ def _qwen3_vl_text_graph_signature(
     if plan_result is not None:
         dyn_dims.extend(plan_result.graph_key_words())
     return rpu_backend.graph.GraphSignature(
-        op_id="qwen3vl_text",
+        op_id="qwen3vl_text_pre_norm" if return_pre_norm else "qwen3vl_text",
         shapes=[
             int(logical_len),
             int(execution_len),
@@ -2460,6 +2544,7 @@ def _rpu_qwen3vl_forward(
     output_attentions: bool | None = None,
     output_hidden_states: bool | None = None,
     return_dict: bool | None = None,
+    rpu_wevisone_features: bool = False,
     **kwargs,
 ):
     """device-dispatching forward for Qwen3VLForConditionalGeneration.
@@ -2471,6 +2556,9 @@ def _rpu_qwen3vl_forward(
         apply lm_head.
       - decode / text-only → zero keepalive views for DeepStack, plain text
         decoder, apply lm_head.
+
+    The WeVisOne feature prefill returns owned CPU tensors for pre-norm text
+    and pre-merge vision instead of projecting logits.
     """
     from transformers.models.qwen3_vl.modeling_qwen3_vl import (
         Qwen3VLCausalLMOutputWithPast,
@@ -2593,6 +2681,22 @@ def _rpu_qwen3vl_forward(
     text_model = self.model.language_model
     vision_model = self.model.visual
     text_cfg = self.config.text_config
+    premerge_features = []
+    if type(rpu_wevisone_features) is not bool:
+        raise TypeError("rpu_wevisone_features must be a bool")
+    if rpu_wevisone_features:
+        if (text_cfg.vocab_size != _WEVISONE_VOCAB or input_ids is None
+                or input_ids.size(1) <= 1 or past_key_values.position != 0
+                or pixel_values is None or image_grid_thw is None
+                or tuple(image_grid_thw.shape) != (1, 3)
+                or int(image_grid_thw[0, 0]) != 1
+                or getattr(text_model, "_rpu_text_fast_replay", False)
+                or getattr(vision_model, "_rpu_vision_chunked_merger_fp16", False)
+                or getattr(vision_model, "_rpu_vision_fused_merger_w8a16", False)):
+            raise UnsupportedModelError(
+                "WeVisOne-VL features require single-image initial FP16 prefill "
+                "without text fast replay or adaptive Vision mergers."
+            )
     topology = getattr(text_model, "_rpu_decoder_topology", None)
     if topology is not None:
         if _qwen3_vl_core_topology(self.config, self._rpu_execution) != topology:
@@ -2626,6 +2730,8 @@ def _rpu_qwen3vl_forward(
         grid_in = image_grid_thw
         visual_token_id = self.config.image_token_id
     elif pixel_values_videos is not None:
+        if getattr(vision_model, "_rpu_vision_wevisone_fused", False):
+            raise ValueError("WeVisOne-VL fused Vision requires a still image")
         if video_grid_thw is None:
             raise ValueError(
                 "Qwen3VL device forward: video_grid_thw must accompany pixel_values_videos."
@@ -2642,11 +2748,11 @@ def _rpu_qwen3vl_forward(
             vision_kwargs = ({"_rpu_keep_merged_fp16": True}
                              if getattr(vision_model, "_rpu_vision_merger_on_device", False)
                              else {})
+            if rpu_wevisone_features:
+                vision_kwargs["_rpu_premerge_consumer"] = premerge_features.extend
             if (getattr(vision_model, "_rpu_vision_chunked_merger_fp16", False)
                     or getattr(vision_model, "_rpu_vision_fused_merger_w8a16", False)):
-                # Adaptive mergers already return fresh CPU snapshots. This
-                # consumer needs only pooler/DS; shared Vision decides whether
-                # the actual fused group can omit its unused raw snapshot.
+                # The consumer needs only pooler/DS, so a fused group can omit its raw snapshot.
                 pooler, deepstack_features = vision_model(
                     pix_in, grid_thw=grid_in, **vision_kwargs,
                     _rpu_merged_consumer=lambda merged, ds: (merged, ds))
@@ -3260,6 +3366,7 @@ def _rpu_qwen3vl_forward(
         int(past_key_values.position),
         int(planned_chunk_size or 0),
         prefill_plan_result if prefill_plan_result is not None else decode_plan_result,
+        **({"return_pre_norm": True} if rpu_wevisone_features else {}),
     )
     with text_graph_cache.capture(sig):
         raw, pkv = _run_causal_decoder_forward(
@@ -3280,6 +3387,7 @@ def _rpu_qwen3vl_forward(
             rope_cos_il=rope_cos_il,
             rope_sin_il=rope_sin_il,
             decode_descriptor=decode_descriptor,
+            **({"_return_pre_norm": True} if rpu_wevisone_features else {}),
         )
 
     # The shared runner publishes the result of this successful native call.
@@ -3387,37 +3495,19 @@ def _rpu_qwen3vl_forward(
         execution_receipt["graph_mode"] = receipt_graph_mode
     vars(text_model)["_rpu_last_execution_plan"] = execution_receipt
 
-    vocab_size = self.config.text_config.vocab_size
-    hidden_dim = self.config.text_config.hidden_size
+    if rpu_wevisone_features:
+        if raw.size(-1) != hidden_size or len(premerge_features) != 4:
+            raise RuntimeError("WeVisOne-VL did not return all requested backbone features.")
+        return raw.detach().cpu().clone(), premerge_features
+
     if isinstance(logits_to_keep, int):
         slice_indices = slice(-logits_to_keep, None) if logits_to_keep else slice(None)
     else:
         slice_indices = logits_to_keep
 
-    if raw.size(-1) == vocab_size + hidden_dim:
-        # Approximate W4 logits plus final normalized hidden state. The
-        # explicit exact-rerank helper recomputes only the best two rows with
-        # the retained raw FP16 weight.
-        self._rpu_last_decode_hidden = raw[..., vocab_size:].clone()
-        logits = raw[..., :vocab_size]
-    elif raw.size(-1) == vocab_size:
-        # Decode-fused lm_head — C++ already produced [B, 1, vocab] logits.
-        self._rpu_last_decode_hidden = None
-        logits = raw
-    elif raw.size(-1) == hidden_dim:
-        # Prefill (or non-fused decode) — apply Python-side lm_head.
-        self._rpu_last_decode_hidden = None
-        logits = _apply_prefill_lm_head(self, raw, slice_indices)
-    else:
-        raise RuntimeError(
-            f"Qwen3VL device forward: unexpected raw last-dim {raw.size(-1)}, "
-            f"expected hidden_size={hidden_dim}, vocab_size={vocab_size}, or "
-            f"vocab_size+hidden_size={vocab_size + hidden_dim}"
-        )
-
     return Qwen3VLCausalLMOutputWithPast(
         loss=None,
-        logits=logits,
+        logits=_qwen3_vl_logits(self, raw, slice_indices),
         past_key_values=pkv,
         hidden_states=None,
         attentions=None,

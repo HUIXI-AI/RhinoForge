@@ -408,6 +408,17 @@ void exact_8b_cases(){
  }
 }
 int main(){
+ {
+  Fixture f;ordinary_fixture(f,28,at::kHalf,false);RpuKernelGraph g;
+  f.m.vocab_size_=152704;f.m.lm_head_w_=metadata(at::kHalf,{152704,2048});
+  auto run=[&](int position){assert(f.begin(g,position));
+   if(!f.m.try_checked_layer_body_replay()){preload(g);++g.ordinary;populate_ordinary(g,f.m,false);}
+   f.m.finish_qwen3vl_decode_replay();f.m.cancel_qwen3vl_decode_replay();
+   g.mode=RpuKernelGraph::State::REPLAYING;g.topology=9001;
+  };
+  run(239);run(240);assert(g.ordinary==1&&g.skips==1);
+  f.m.lm_head_w_=metadata(at::kHalf,{152680,2048});assert(!f.begin(g,241));
+ }
  tts_cases();tts_fused_head_cases();
  for(auto flag:{&Model::decoder_mixed_precision_,&Model::wall_prefill_staged_mlp_,
                  &Model::wall_prefill_mixed_requested_,&Model::wall_prefill_staged_requested_}){

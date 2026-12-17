@@ -2594,13 +2594,13 @@ public:
         TORCH_CHECK(!return_pre_norm ||
                         (vocab_size_ == 152704 && has_mrope_ && num_cores() == 8 &&
                          num_layers() == 28 && hidden_size() == 2048 &&
-                         layer_weights_.front().q_w.scalar_type() == at::kHalf &&
+                         (layer_weights_.front().q_w.scalar_type() == at::kHalf || wevisone_text_w8()) &&
                          !batch_decode_request && is_causal && position == 0 &&
                          seq_len_in > 1 && !fuse_prefill_last_lm_head_ &&
                          !fast_replay_skip_layer_loop_ &&
                          !qwen3vl_multiview_text_composite_dispatch_ &&
                          !qwen3vl_pooler_z1_dispatch_),
-                    "pre-norm output requires ordinary WeVisOne-VL TP8 FP16 prefill");
+                    "pre-norm output requires ordinary WeVisOne-VL TP8 FP16 or text W8 prefill");
         const bool previous_pre_norm = return_pre_norm_;
         return_pre_norm_ = return_pre_norm;
         auto restore_pre_norm = c10::make_scope_exit(
@@ -4491,8 +4491,15 @@ protected:
     }
 
 
+    bool wevisone_text_w8() const {
+        return vocab_size_ == 152704 && num_layers() == 28 &&
+            qwen3vl_ordinary_resident_prefill_profile_ &&
+            layer_weights_.front().q_w.scalar_type() == at::kChar &&
+            lm_head_w_.defined() && lm_head_w_.scalar_type() == at::kHalf;
+    }
+
     bool qwen3vl_decode_gemv(int64_t physical_len) const {
-        return (qwen3vl_4b_w8_profile_ || qwen3vl_fp16_decode_profile_) &&
+        return (qwen3vl_4b_w8_profile_ || qwen3vl_fp16_decode_profile_ || wevisone_text_w8()) &&
             physical_len == 1 &&
             !linear_acc32_ && !decoder_mixed_precision_ && !adarms_ &&
             planning_mode_ == CausalDecoderPlanningMode::ORDINARY;

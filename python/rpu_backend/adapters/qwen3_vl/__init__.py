@@ -890,6 +890,17 @@ def _qwen3_vl_text_scale_lists(text_model):
     )
 
 
+def _quantize_wevisone_text(text_model):
+    from rpu_backend.quant._common import quantize_linear_per_channel
+
+    for layer in text_model.layers:
+        for name in _QWEN3_VL_TEXT_PROJECTIONS:
+            projection = layer.get_submodule(name)
+            weight, scale = quantize_linear_per_channel(projection.weight)
+            projection.weight = nn.Parameter(weight, requires_grad=False)
+            projection.register_buffer("weight_scale", scale)
+
+
 def _pad_wevisone_lm_head(weight):
     # Keep the logical vocabulary in the HF config and the embedding table.
     return torch.nn.functional.pad(weight, (0, 0, 0, _WEVISONE_HEAD_WIDTH - _WEVISONE_VOCAB))
@@ -1784,7 +1795,7 @@ class Qwen3VLAdapter:
                 )
         return staged_plan
 
-    def to_rpu(self):
+    def to_rpu(self, *, wevisone_text_w8=False):
         """Run the full device enablement sequence. Idempotent for the same model.
 
         Order (intentional — see findings F31 P1):
@@ -1800,9 +1811,13 @@ class Qwen3VLAdapter:
         """
         from rpu_backend.api._execution import _require_execution_process_safe
         _require_execution_process_safe()
+        if type(wevisone_text_w8) is not bool:
+            raise TypeError("wevisone_text_w8 must be a bool")
         if self._closed:
             raise RPUBackendError("Qwen3-VL prior swizzle attempt or close ended this instance; reload from_pretrained.")
         if self._rpu_is_ready or getattr(self.model, "_rpu_swizzled", False):
+            if wevisone_text_w8 and not getattr(self.model, "_wevisone_text_w8", False):
+                raise RPUBackendError("WeVisOne text precision must be selected before swizzle")
             if not _qwen3_vl_runtime_complete(self.model):
                 raise RPUBackendError(
                     "Qwen3VLAdapter.to_rpu(): model is marked swizzled but its "
@@ -1898,6 +1913,12 @@ class Qwen3VLAdapter:
             text_model = self.model.model.language_model
             vision_model = self.model.model.visual
             is_wevisone = getattr(text_cfg, "vocab_size", None) == _WEVISONE_VOCAB
+            if wevisone_text_w8 and (
+                not is_wevisone or self._topology is not None
+                or not _qwen3_vl_text_projection_weights_are_fp16(text_model)
+                or self._text_execution.get("prefill", {}).get("linear_acc32", False)
+            ):
+                raise UnsupportedModelError("WeVisOne text W8 requires original FP16 TP8 weights and ACC16")
             if is_wevisone:
                 head = self.model.lm_head
                 embedding = text_model.embed_tokens.weight
@@ -1987,7 +2008,13 @@ class Qwen3VLAdapter:
             mutation_started = True
 
             # ---------- Step A: stream text decoder layers ------------------
-            if runtime_quant:
+            if wevisone_text_w8:
+                from rpu_backend.quant.load import _move_materialized_decoder_for_rpu
+
+                _quantize_wevisone_text(text_model)
+                _move_materialized_decoder_for_rpu(self.model, dtype=torch.int8)
+                self.model._wevisone_text_w8 = True
+            elif runtime_quant:
                 from rpu_backend.quant.load_qwen3_vl_runtime import _move_materialized_runtime_decoder_for_rpu
 
                 _move_materialized_runtime_decoder_for_rpu(self.model)
@@ -2147,7 +2174,7 @@ class Qwen3VLAdapter:
                 **({"topology": topology} if topology is not None else {}),
                 scale_lists=(
                     _qwen3_vl_text_scale_lists(text_model)
-                    if is_graph_blocked_32b_w8a16 or text_w8_2b or text_awq or delivery_w8_text or runtime_align_quantized else None
+                    if is_graph_blocked_32b_w8a16 or text_w8_2b or wevisone_text_w8 or text_awq or delivery_w8_text or runtime_align_quantized else None
                 ),
             )
             _take_component_retirement(self, text_model, "_rpu_decoder_handle_finalizer")

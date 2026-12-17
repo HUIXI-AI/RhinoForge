@@ -86,7 +86,8 @@ public:
  bool has_qk_norm_=true,has_mrope_=true;
  CausalDecoderPlanningMode planning_mode_=CausalDecoderPlanningMode::ORDINARY;
  int layers=36,h=2560,intermediate=9728,qheads=32;
- bool qwen3vl_decode_gemv(int rows)const{return (qwen3vl_fp16_decode_profile_||qwen3vl_4b_w8_profile_)&&!linear_acc32_&&rows==1;}
+ /* WEVISONE_W8 */
+ bool qwen3vl_decode_gemv(int rows)const{return (qwen3vl_fp16_decode_profile_||qwen3vl_4b_w8_profile_||wevisone_text_w8())&&!linear_acc32_&&rows==1;}
  bool admit=true,partial_mrope_active_=false,qwen3vl_4b_decode_gateup_fused_=true,qwen3vl_4b_packed_qkv_weights_=true;
  bool fuse_lm_head_=true,reuse_lm_head_output_=false,use_silu_=true,nvfp4_=false,has_qkv_bias_=false;
  bool qwen3_spm_kv_by_mha_enabled_=true,equal_two_prefill_=false,adarms_mutable_=false,adarms_unroll_=false;
@@ -252,7 +253,7 @@ void populate_ordinary(RpuKernelGraph&g,const Model&m,bool fused){
  const auto names=rpu_pl_tiling::autotile_kernel_names();std::string lin,head;
  for(const auto&n:names)if(v3::linear_name(n,p,true)){head=n;break;}
  for(const auto&n:names)if(v3::linear_name(n,p,false)){lin=n;break;}
- if(p.gemv)lin="llama_gemv";assert(!head.empty()&&!lin.empty());
+ if(p.gemv)lin=p.wevisone_w8?"llama_gemv_wint8":"llama_gemv";assert(!head.empty()&&!lin.empty());
  auto add=[&](const std::string&n){Node node;node.kind=GraphNodeKind::Kernel;node.kernel.kernel_idx=19+g.nodes.size()*7;node.kernel.kernel_name=n;g.nodes.push_back(node);};
  for(int l=0;l<m.layers;++l){
   add("llama_rms_norm");add(lin);add(lin);add(lin);
@@ -408,8 +409,9 @@ void exact_8b_cases(){
  }
 }
 int main(){
- {
-  Fixture f;ordinary_fixture(f,28,at::kHalf,false);RpuKernelGraph g;
+ for(auto dtype:{at::kHalf,at::kChar}){
+  Fixture f;ordinary_fixture(f,28,dtype,false);RpuKernelGraph g;
+  f.m.lm_head_w_scale_=Tensor{};
   f.m.vocab_size_=152704;f.m.lm_head_w_=metadata(at::kHalf,{152704,2048});
   auto run=[&](int position){assert(f.begin(g,position));
    if(!f.m.try_checked_layer_body_replay()){preload(g);++g.ordinary;populate_ordinary(g,f.m,false);}
@@ -660,7 +662,9 @@ def test_actual_decode_owner_recipe_and_invalidation(tmp_path):
     header = (ROOT / "src/fused/rpu_qwen3_model.h").read_text()
     admission = re.search(r"        const int64_t seq_len_in = hidden_states.size\(1\);.*?(?=        detail::validate_fmb_planning_shape)", header, re.S)
     assert admission is not None
-    cpp.write_text(HARNESS.replace("/* TTS_FORWARD_ADMISSION */", admission.group()) + source + CASES)
+    wevisone = header[header.index("    bool wevisone_text_w8()"):header.index("    bool qwen3vl_decode_gemv(")]
+    harness = HARNESS.replace("/* WEVISONE_W8 */", wevisone)
+    cpp.write_text(harness.replace("/* TTS_FORWARD_ADMISSION */", admission.group()) + source + CASES)
     torch_root = Path(torch.__file__).resolve().parent
     exe = tmp_path / "checked_replay"
     subprocess.run([

@@ -14,7 +14,7 @@ from time import perf_counter
 from examples.common.results import latency_timing
 
 
-_BEV_FULL_REF = Path("bev-fast-100-100-o2-tile0.ref")
+_BEV_FULL_REF = Path("bev-whole-reductions-o2-20261218rc1.ref")
 
 
 class _ResidentRefExecutor:
@@ -601,8 +601,7 @@ def main():
                 report["bev_ref_file"] = full_ref.name
                 if args.bev_dynamic_ref:
                     report["bev_geometry_ms"] = geometry_ms
-                if args.bev_dynamic_ref or full_ref.name == _BEV_FULL_REF.name:
-                    report["bev_grid"] = [100, 100]
+                report["bev_grid"] = [100, 100] if args.bev_dynamic_ref else [200, 200]
             else:
                 report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
                 report["voxel_convolutions"] = args.bev_voxel_convolutions

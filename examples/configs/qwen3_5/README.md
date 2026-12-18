@@ -47,7 +47,7 @@ export QWEN3_5_VISION_ALLOW_NUMERIC_BLOCKED=1
 python -m examples.runners.qwen_drive \
   --checkpoint "$RPU_MODEL_CACHE/Qwen-Drive-1.0-4B" \
   --demo-root "$QWEN_DRIVE_SOURCE/data/demo" --task bev --backbone rpu --threads 8 \
-  --frame 4d0d1ccbb1035a90 --ref-resident --bev-full-ref /absolute/path/to/bev-fast-100-100-o2-tile0.ref \
+  --frame 4d0d1ccbb1035a90 --ref-resident --bev-full-ref /absolute/path/to/bev-whole-reductions-o2-20261218rc1.ref \
   --output bev.npz
 
 python -m examples.runners.qwen_drive \
@@ -91,9 +91,9 @@ BEV 可追加 `--bev-occ-decoder-ref /absolute/path/to/bev-occ-decoder.ref`，�
 
 原生 BEV 与单 REF 对照时，去掉两个 REF 相关参数，使用 `--backbone rpu --frame 4d0d1ccbb1035a90 --bev-coarse-grid 100 --bev-voxel-convolutions rpu --bev-deformable-sampling rpu`。此配置将 BEV 和占用解码内部网格都设为 100×100，按深度与类别把占用分数双线性放大到 200×200，再选取类别。特征金字塔的 2×2 转置卷积使用 RPU 线性投影和主机重排，体素卷积和双线性采样使用原生 RPU 算子。其余模块仍有 CPU 运算。
 
-固定八相机 BEV 头使用单个 `bev-fast-100-100-o2-tile0.ref`，运行时需安装匹配的 `py_rrt_engine`。文件位于当前目录时可省略 `--bev-full-ref` 后的路径。旧命令需移除 `--bev-full-occ-ref` 及其路径，并替换原前段文件。请核对文件 SHA-256 为 `fd9c5d60f29c9c3d23f64d57835a3538d8c1afabd52c5f08ffcc9e698f069ba0`。
+固定八相机 BEV 头使用单个 `bev-whole-reductions-o2-20261218rc1.ref`，运行时需安装匹配的 `py_rrt_engine`。该 REF 保留原始 200×200 BEV 网格，在 RPU 一次返回检测、占用和地图分数。文件位于当前目录时可省略 `--bev-full-ref` 后的路径。请核对文件 SHA-256 为 `d9a2885842354c50978719ef6d61f19870a95ea3784aeb75a690568744dc7c85`。
 
-该 REF 使用 100×100 内部网格，内嵌帧 `4d0d1ccbb1035a90` 的标定和可见性表。RPU 一次返回检测分类、框回归、200×200×16 占用栅格分数和 200×400 地图分数。CPU 负责检测框解码和选取标签。固定版本会同时校验 `frame.json` 和 `calib.npz`。
+该 REF 使用原始 200×200 内部网格，内嵌帧 `4d0d1ccbb1035a90` 的标定和可见性表。RPU 一次返回检测分类、框回归、200×200×16 占用栅格分数和 200×400 地图分数。CPU 负责检测框解码和选取标签。固定版本会同时校验 `frame.json` 和 `calib.npz`。
 
 对于标定变化的 nuPlan 八相机样例，保留 `--ref-resident`，将 `--bev-full-ref` 和路径换为 `--bev-dynamic-ref /absolute/path/to/dyn-shared.ref`，并指定对应的 `--frame`。动态版使用两份 FP16 特征和七张几何表，不能与固定版文件混用。几何表按标定复用，首次生成耗时单列为 `bev_geometry_ms`。详见[转换和编译步骤](../../../docs/qwen_drive_optimization_plan.zh.md#dynamic-bev)。
 

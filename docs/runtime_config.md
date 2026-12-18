@@ -92,6 +92,7 @@ For the eight-core FP16 WeVisOne-VL-2B profile, pass
 `rpu_execution={"vision": {"rpu_mergers": True}}` at load time to fuse Vision
 feature mergers and enable Vision graph replay. This profile uses automatic
 chunking and ACC16 and accepts one still image of 448×448 or 448×320 per request.
+See [WeVisOne-VL-2B precision options and R1 decode timings](../examples/wevisone_vl/README.md) (Chinese).
 
 Omitting `model.num_cores` selects eight. For admitted reduced-core dense Qwen3, Qwen3-VL and Qwen3.5 profiles, a budget of four uses four attention/MLP/head cores; a budget of six uses four attention/head cores and six MLP cores. Their image tower uses four. Construct caches through the model's cache factory so storage matches the selected topology. Supported sizes and quantized variants are listed in each [configuration guide](../examples/configs/CONFIGURATIONS.md).
 

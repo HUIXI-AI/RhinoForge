@@ -79,6 +79,7 @@ Qwen3-VL 另接受冷态布尔值 `prefill.fast_replay`，不接受 `vision.fast
 和量化示例模板显式设为 `true`。专用 profile 策略及原生 owner/Graph 检查仍具最终决定权。配置在安装权重前绑定；改变后应关闭模型、重新加载。
 
 WeVisOne-VL-2B 的 FP16 八核配置可在加载时通过 `rpu_execution={"vision": {"rpu_mergers": True}}` 开启视觉特征融合与视觉图重放。该配置使用自动分块和 ACC16，支持每次输入一张 448×448 或 448×320 的静态图像。
+参见 [WeVisOne-VL-2B 各精度的 R1 解码耗时与参数](../examples/wevisone_vl/README.md)。
 
 `model.num_cores` 省略时为八核。获准使用缩核的 dense Qwen3、Qwen3-VL、Qwen3.5 配置，四核档的 attention/MLP/head 均使用四核；六核档的 attention/head 使用四核、MLP 使用六核，图像塔使用四核。通过模型的 cache factory 创建缓存，以匹配已选拓扑。具体模型大小与量化变体见[配置指南](../examples/configs/CONFIGURATIONS.md)。
 

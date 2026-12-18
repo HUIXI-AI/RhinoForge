@@ -46,4 +46,6 @@ python examples/run.py --config /tmp/pi05.toml
 
 LingBot [exact-Z2](configs/lingbot/legacy/exact_z2/README.md)、各模型的 `legacy/` 和 RhinoVLA 独立验证配置，使用各自页面列出的资产和输入。它们也列在[公开配置索引](configs/CONFIGURATIONS.md)中。
 
+Qwen3.5-9B 普通解码的 R1 实验结果、性能分析和公开文本对照配置见[普通解码板测](experimental/qwen35_r1_ordinary_decode/README.md)。
+
 版本升级见[升级指南](../docs/upgrading_1_2.zh.md)；语音 API 见[Qwen3 ASR/TTS](../docs/qwen3_audio.zh.md)。

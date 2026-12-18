@@ -1,0 +1,941 @@
+--- a/src/fused/rpu_qwen3_5_model.cpp
++++ b/src/fused/rpu_qwen3_5_model.cpp
+@@ -41,0 +42,5 @@
++#include <torch/library.h>
++
++std::pair<int, int> rpu_m1_swap_w4_tile(int tile_n, int tile_k);
++bool rpu_m1_swap_packed_gdn_l2(bool enabled);
++bool rpu_m1_swap_gdn_decay_preload(bool enabled);
+@@ -755,0 +761,10 @@
++    if (m1_gdn_preload_enabled_) hash = detail::layout_mix(hash, 7215717);
++    if (m1_gdn_conv_enabled_) hash = detail::layout_mix(hash, 6121790);
++    if (m1_gdn_residency_ != M1GdnResidency::Off)
++        hash = detail::layout_mix(hash, 506381400 + static_cast<int>(m1_gdn_residency_));
++    if (m1_gdn_front_enabled_) hash = detail::layout_mix(hash, 45213799);
++    if (m1_mlp_mode_ || m1_unique_kv_enabled_ || m1_gdn_ba_enabled_) {
++        hash = detail::layout_mix(hash, m1_mlp_mode_);
++        hash = detail::layout_mix(hash, m1_unique_kv_enabled_);
++        hash = detail::layout_mix(hash, m1_gdn_ba_enabled_);
++    }
+@@ -3777,0 +3793,336 @@
++
++namespace {
++thread_local bool m1_ttft_keep_prefill_plan = false;
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_m1_keep_prefill_plan(bool enabled) -> ()", [](bool enabled) {
++        TORCH_CHECK(!RpuKernelGraph::has_active(),
++                    "Prefill plan mode must be selected outside capture");
++        m1_ttft_keep_prefill_plan = enabled;
++    });
++}
++
++void Qwen3_5Model::set_m1_head_probe(const at::Tensor& weight,
++                                      const at::Tensor& scales,
++                                      const at::Tensor& logits) {
++    if (weight.numel() == 0) {
++        if (!m1_head_scale_.defined()) return;
++        decode_head_w_ = at::Tensor();
++        m1_head_scale_ = at::Tensor();
++        decode_head_out_ = at::Tensor();
++        invalidate_model_state(!m1_ttft_keep_prefill_plan);
++        return;
++    }
++    constexpr int64_t vocab = 248320;
++    constexpr int64_t cores = 8;
++    TORCH_CHECK(!RpuKernelGraph::has_active() && !action_mode_ && !z2_bound_ &&
++                    num_cores() == cores && hidden_size() == 4096 &&
++                    weight.scalar_type() == at::kByte && weight.sizes() == at::IntArrayRef({vocab, 2048}) &&
++                    weight.is_contiguous() && scales.dim() == 2 && scales.size(0) == 128 &&
++                    scales.scalar_type() == at::kHalf && scales.is_contiguous() &&
++                    logits.dim() == 2 && logits.size(0) == 1 && logits.size(1) == vocab &&
++                    logits.scalar_type() == at::kHalf && logits.is_contiguous() &&
++                    logits.device().type() == c10::DeviceType::PrivateUse1 &&
++                    weight.device() == logits.device() && scales.device() == logits.device(),
++                "The experimental head requires TP8 W4 G128 M1 decode");
++    decode_head_w_ = weight;
++    m1_head_scale_ = scales;
++    decode_head_out_ = logits;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++void Qwen3_5Model::emit_m1_head_probe() {
++    constexpr int64_t vocab = 248320;
++    constexpr int64_t cores = 8;
++    constexpr int64_t local = vocab / cores;
++    auto& graph = RpuKernelGraph::active();
++    graph.keep_alive(m1_head_scale_);
++    SpmAllocator::ScopedTemporary allocation;
++    const auto output_spm = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(local * DWIDTH));
++    // residual1 is the final normalized row just produced by this graph.
++    // The output SPM is scratch within this execution and the caller owns the
++    // stable DDR logits tensor for the lifetime of the experimental signature.
++    rpu_launch_linear_spm_to_spm_acc16_kernel(
++        addr(0, "residual1"), decode_head_w_, output_spm, 1, vocab, hidden_size(),
++        1, cores, 0, m1_head_scale_, 0, 0, false);
++    rpu_launch_spm_scatter_ddr_dma(output_spm, decode_head_out_.data_ptr<c10::Half>(),
++                                 local, local * DWIDTH, cores);
++}
++
++
++void Qwen3_5Model::set_m1_mlp_probe(int64_t mode) {
++    TORCH_CHECK(mode >= 0 && mode <= 3 && !RpuKernelGraph::has_active(),
++                "M1 SwiGLU configuration must occur outside graph capture");
++    if (mode == m1_mlp_mode_) return;
++    if (mode != 0) {
++        TORCH_CHECK(!action_mode_ && !z2_bound_ && !linear_acc32_ &&
++                        use_silu_ && num_cores() == 8 && mlp_tp() == 8 &&
++                        hidden_size() == 4096 && intermediate_size() == 12288 &&
++                        num_layers() == 32 && layer_weights_.size() == 32 &&
++                        KernelCache::instance().has_loaded(KernelId::QWEN3VL_SILU_MUL_EXACT_STRIDED),
++                    "M1 SwiGLU probe requires the 9B TP8 W4 profile and the strided REF kernel");
++    }
++    if (mode >= 2 && m1_mlp_packed_.empty()) {
++        std::vector<std::array<at::Tensor, 2>> packed;
++        packed.reserve(layer_weights_.size());
++        for (const auto& layer : layer_weights_) {
++            const auto& gate = layer.gate_w;
++            const auto& up = layer.up_w;
++            const auto& gate_scale = layer.gate_ws;
++            const auto& up_scale = layer.up_ws;
++            TORCH_CHECK(gate.sizes() == at::IntArrayRef({12288, 2048}) &&
++                            up.sizes() == gate.sizes() && gate.scalar_type() == at::kByte &&
++                            up.scalar_type() == at::kByte && gate.is_contiguous() && up.is_contiguous() &&
++                            gate_scale.sizes() == at::IntArrayRef({128, 3072}) &&
++                            up_scale.sizes() == gate_scale.sizes() && gate_scale.is_contiguous() &&
++                            up_scale.is_contiguous() && gate_scale.scalar_type() == at::kHalf &&
++                            up_scale.scalar_type() == at::kHalf &&
++                            (!layer.gate_negative_zero.defined() || !layer.gate_negative_zero.numel()) &&
++                            (!layer.up_negative_zero.defined() || !layer.up_negative_zero.numel()),
++                        "M1 Gate/Up packing requires identical signed N32K32 G128 geometry");
++            // Packed codes are [localN/32, K/32, TP, 16, 2, 16].
++            // Scales are [K/G/4, localN/64, TP, 4, 64].
++            // Concatenating the respective physical N-block axes preserves all codes and scales.
++            auto weight = at::cat({gate.cpu().view({48, 128, 8, 16, 2, 16}),
++                                  up.cpu().view({48, 128, 8, 16, 2, 16})}, 0)
++                              .view({24576, 2048}).to(gate.options());
++            auto scale = at::cat({gate_scale.cpu().view({8, 24, 8, 4, 64}),
++                                 up_scale.cpu().view({8, 24, 8, 4, 64})}, 1)
++                             .view({128, 6144}).to(gate_scale.options());
++            packed.push_back({std::move(weight), std::move(scale)});
++        }
++        m1_mlp_packed_ = std::move(packed);
++    }
++    m1_mlp_mode_ = mode;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++bool Qwen3_5Model::use_m1_mlp_probe(int64_t rows, int64_t batch) const {
++    return m1_mlp_mode_ != 0 && rows == 1 && batch == 1 && !action_mode_ && !z2_bound_;
++}
++
++
++void Qwen3_5Model::set_m1_unique_kv(bool enabled) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "M1 K/V setup belongs outside the decode graph");
++    if (enabled == m1_unique_kv_enabled_) return;
++    if (enabled && m1_unique_kv_.empty()) {
++        TORCH_CHECK(!action_mode_ && !z2_bound_ && !linear_acc32_ &&
++                        num_cores() == 8 && attn_tp() == 8 && num_kv_heads() == 8 &&
++                        num_q_heads() == 16 && hidden_size() == 4096 && head_dim() == 256 &&
++                        num_layers() == 32 && layer_weights_.size() == 32,
++                    "M1 compact projection needs expanded GQA 9B TP8");
++        const auto even = at::arange(0, 8, 2, at::TensorOptions().dtype(at::kLong));
++        const auto odd = at::arange(1, 8, 2, at::TensorOptions().dtype(at::kLong));
++        std::vector<std::array<at::Tensor, 2>> packed(layer_weights_.size());
++        for (size_t layer = 0; layer < layer_weights_.size(); ++layer) {
++            if (!layer_is_full_[layer]) continue;
++            const auto& lw = layer_weights_[layer];
++            std::vector<at::Tensor> codes, scales;
++            for (const auto& [w, s] : {std::pair{lw.k_w, lw.k_ws}, std::pair{lw.v_w, lw.v_ws}}) {
++                TORCH_CHECK(w.sizes() == at::IntArrayRef({2048, 2048}) &&
++                                s.sizes() == at::IntArrayRef({128, 512}) &&
++                                w.scalar_type() == at::kByte && s.scalar_type() == at::kHalf &&
++                                w.is_contiguous() && s.is_contiguous() &&
++                                w.device().type() == at::kPrivateUse1 && s.device() == w.device(),
++                            "K/V projection needs signed W4 G128 TP8 packing");
++                const auto raw_codes = w.cpu().view({8, 128, 8, 16, 2, 16});
++                const auto raw_scales = s.cpu().view({8, 4, 8, 4, 64});
++                auto c = raw_codes.index_select(2, even);
++                auto sc = raw_scales.index_select(2, even);
++                TORCH_CHECK(c.equal(raw_codes.index_select(2, odd)) &&
++                                sc.equal(raw_scales.index_select(2, odd)),
++                            "Expected each neighboring TP core pair to own identical K/V weights");
++                codes.push_back(std::move(c));
++                scales.push_back(std::move(sc));
++            }
++            packed[layer] = {at::cat(codes, 2).view({2048, 2048}).to(lw.k_w.options()),
++                             at::cat(scales, 2).view({128, 512}).to(lw.k_ws.options())};
++        }
++        m1_unique_kv_ = std::move(packed);
++    }
++    m1_unique_kv_enabled_ = enabled;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++bool Qwen3_5Model::use_m1_unique_kv(int64_t rows, int64_t batch) const {
++    return m1_unique_kv_enabled_ && rows == 1 && batch == 1 && !action_mode_ && !z2_bound_;
++}
++
++
++void Qwen3_5Model::set_m1_gdn_ba(bool enabled) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "M1 GDN setup belongs outside decode graph capture");
++    if (enabled == m1_gdn_ba_enabled_) return;
++    if (enabled && m1_gdn_ba_.empty()) {
++        TORCH_CHECK(!action_mode_ && !z2_bound_ && !linear_acc32_ &&
++                        num_cores() == 8 && gdn_tp() == 8 && gdn_nvh_ == 32 &&
++                        hidden_size() == 4096 && num_layers() == 32 && layer_weights_.size() == 32,
++                    "M1 GDN A/B packing needs 32 value heads and TP8 W4");
++        std::vector<std::array<at::Tensor, 2>> packed(layer_weights_.size());
++        for (size_t layer = 0; layer < layer_weights_.size(); ++layer) {
++            if (layer_is_full_[layer]) continue;
++            const auto& lw = layer_weights_[layer];
++            const auto& b = lw.gdn_b_bg_w;
++            const auto& a = lw.gdn_a_bg_w;
++            const auto& bs = lw.gdn_b_bg_ws;
++            const auto& as = lw.gdn_a_bg_ws;
++            TORCH_CHECK(a.sizes() == at::IntArrayRef({256, 2048}) && b.sizes() == a.sizes() &&
++                            as.sizes() == at::IntArrayRef({128, 128}) && bs.sizes() == as.sizes() &&
++                            a.scalar_type() == at::kByte && b.scalar_type() == at::kByte &&
++                            as.scalar_type() == at::kHalf && bs.scalar_type() == at::kHalf,
++                        "M1 GDN A/B packing requires the physical G128 layout");
++            auto codes = b.cpu().view({1, 128, 8, 16, 2, 16});
++            auto scales = bs.cpu().view({8, 1, 8, 4, 64});
++            // Keep b in columns 0..3 and write a in columns 16..19. Both half
++            // vectors start at aligned SPM addresses for the existing GDN kernels.
++            codes.select(4, 1).narrow(3, 0, 4).copy_(
++                a.cpu().view({1, 128, 8, 16, 2, 16}).select(4, 0).narrow(3, 0, 4));
++            scales.narrow(4, 16, 4).copy_(as.cpu().view({8, 1, 8, 4, 64}).narrow(4, 0, 4));
++            packed[layer] = {codes.view({256, 2048}).to(b.options()),
++                             scales.view({128, 128}).to(bs.options())};
++        }
++        m1_gdn_ba_ = std::move(packed);
++    }
++    m1_gdn_ba_enabled_ = enabled;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++
++void Qwen3_5Model::set_m1_fold_q(bool enabled) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "Set M1 attention folding outside graph capture");
++    if (enabled == m1_fold_q_enabled_) return;
++    TORCH_CHECK(!enabled || (!action_mode_ && !z2_bound_ && num_layers() == 32 &&
++                    hidden_size() == 4096 && num_cores() == 8 && attn_tp() == 8 &&
++                    num_q_heads() == 16 && num_kv_heads() == 8 && head_dim() == 256 &&
++                    sdpa_kernel_ == SdpaKernelType::FLASH_ATTN_SPM),
++                "M1 attention folding requires the Qwen3.5-9B TP8 FP16-KV layout");
++    m1_fold_q_enabled_ = enabled;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_fold_q(int handle, bool enabled) -> ()",
++          [](int64_t handle, bool enabled) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_fold_q")->set_m1_fold_q(enabled);
++          });
++}
++
++
++void Qwen3_5Model::set_m1_gdn_front(bool enabled) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "Set M1 GDN projections outside graph capture");
++    if (enabled == m1_gdn_front_enabled_) return;
++    if (enabled && m1_gdn_front_.empty()) {
++        TORCH_CHECK(!action_mode_ && !z2_bound_ && !linear_acc32_ && num_layers() == 32 &&
++                        hidden_size() == 4096 && num_cores() == 8 && gdn_tp() == 8 &&
++                        gdn_nvh_ == 32 && gdn_dk_ == 128 && gdn_dv_ == 128,
++                    "Packed GDN front requires the Qwen3.5-9B TP8 W4 layout");
++        std::vector<std::array<at::Tensor, 4>> packed(layer_weights_.size());
++        for (size_t layer = 0; layer < layer_weights_.size(); ++layer) {
++            if (layer_is_full_[layer]) continue;
++            const auto& l = layer_weights_[layer];
++            auto pair = [](const at::Tensor& w0, const at::Tensor& w1,
++                           const at::Tensor& s0, const at::Tensor& s1, int64_t n) {
++                for (const auto* w : {&w0, &w1}) {
++                    TORCH_CHECK(w->sizes() == at::IntArrayRef({n, 2048}) && w->is_contiguous() &&
++                                    w->scalar_type() == at::kByte && w->device().type() == at::kPrivateUse1,
++                                "Unexpected W4 GDN projection storage");
++                }
++                for (const auto* s : {&s0, &s1}) {
++                    TORCH_CHECK(s->sizes() == at::IntArrayRef({128, n / 4}) && s->is_contiguous() &&
++                                    s->scalar_type() == at::kHalf && s->device().type() == at::kPrivateUse1,
++                                "Unexpected FP16 G128 GDN scale storage");
++                }
++                const auto code_shape = std::vector<int64_t>{n / 256, 128, 8, 16, 2, 16};
++                const auto scale_shape = std::vector<int64_t>{8, n / 512, 8, 4, 64};
++                auto w = at::cat({w0.cpu().view(code_shape), w1.cpu().view(code_shape)}, 0);
++                auto s = at::cat({s0.cpu().view(scale_shape), s1.cpu().view(scale_shape)}, 1);
++                return std::pair{w.view({2 * n, 2048}).to(w0.options()),
++                                 s.view({128, n / 2}).to(s0.options())};
++            };
++            auto qk = pair(l.gdn_q_w, l.gdn_k_w, l.gdn_q_ws, l.gdn_k_ws, 2048);
++            auto vz = pair(l.gdn_v_w, l.gdn_in_z_w, l.gdn_v_ws, l.gdn_in_z_ws, 4096);
++            packed[layer] = {std::move(qk.first), std::move(qk.second), std::move(vz.first), std::move(vz.second)};
++        }
++        m1_gdn_front_ = std::move(packed);
++    }
++    m1_gdn_front_enabled_ = enabled;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_gdn_front(int handle, bool enabled) -> ()",
++          [](int64_t handle, bool enabled) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_gdn_front")->set_m1_gdn_front(enabled);
++          });
++}
++
++void Qwen3_5Model::set_m1_gdn_conv(bool enabled) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "Set packed GDN convolution outside graph capture");
++    if (m1_gdn_conv_enabled_ == enabled) return;
++    if (enabled && m1_gdn_conv_.empty()) {
++        TORCH_CHECK(m1_gdn_front_enabled_ && gdn_kc_ == 4 && gdn_conv_dim_ == 8192 &&
++                        gdn_tp() == 8 && gdn_nvh_ == 32 && gdn_dv_ == 128 && gdn_dk_ == 128,
++                    "Packed GDN convolution requires 9B TP8");
++        std::vector<at::Tensor> layers(layer_weights_.size());
++        for (size_t i = 0; i < layers.size(); ++i) {
++            if (layer_is_full_[i]) continue;
++            const auto& l = layer_weights_[i];
++            auto host = [](const at::Tensor& w, int64_t n) {
++                TORCH_CHECK(w.numel() == 32 * n && w.scalar_type() == at::kHalf && w.is_contiguous(),
++                            "Invalid FP16 convolution weight");
++                return w.cpu().view({8, 4, n});
++            };
++            layers[i] = at::cat({host(l.gdn_conv_q_w, 256), host(l.gdn_conv_k_w, 256),
++                                 host(l.gdn_conv_v_w, 512)}, 2).to(l.gdn_conv_q_w.options());
++        }
++        m1_gdn_conv_ = std::move(layers);
++    }
++    m1_gdn_conv_enabled_ = enabled;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_gdn_conv(int handle, bool enabled) -> ()",
++          [](int64_t handle, bool enabled) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_gdn_conv")->set_m1_gdn_conv(enabled);
++          });
++}
++
++void Qwen3_5Model::set_m1_gdn_residency_phase(int phase) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "Set GDN residency outside capture");
++    TORCH_CHECK(phase >= 0 && phase <= 3, "Invalid GDN residency phase");
++    if (phase) {
++        TORCH_CHECK(!action_mode_ && !z2_bound_ && !linear_acc32_ && num_layers() == 32 &&
++                        hidden_size() == 4096 && num_cores() == 8 && gdn_tp() == 8 &&
++                        gdn_nvh_ == 32 && gdn_dk_ == 128 && gdn_dv_ == 128 &&
++                        gdn_conv_dim_ == 8192 && gdn_kc_ == 4,
++                    "GDN residency is limited to the TP8 one-row 9B benchmark");
++    } else {
++        m1_gdn_resident_base_ = 0;
++    }
++    m1_gdn_residency_ = static_cast<M1GdnResidency>(phase);
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_gdn_residency_phase(int handle, int phase) -> ()",
++          [](int64_t handle, int64_t phase) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_gdn_residency_phase")
++                  ->set_m1_gdn_residency_phase(phase);
++          });
++}
++
++void Qwen3_5Model::set_m1_gdn_preload(bool enabled) {
++    TORCH_CHECK(!RpuKernelGraph::has_active(), "Set GDN coefficient preload outside capture");
++    if (m1_gdn_preload_enabled_ == enabled) return;
++    TORCH_CHECK(!enabled || m1_gdn_conv_enabled_, "GDN coefficient preload requires packed GDN convolution");
++    m1_gdn_preload_enabled_ = enabled;
++    invalidate_model_state(!m1_ttft_keep_prefill_plan);
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_gdn_preload(int handle, bool enabled) -> ()",
++          [](int64_t handle, bool enabled) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_gdn_preload")->set_m1_gdn_preload(enabled);
++          });
++}
++
+@@ -4935 +5286,2 @@
+-        emit_decode_candidate_head(out);
++        if (m1_head_scale_.defined()) emit_m1_head_probe();
++        else emit_decode_candidate_head(out);
+@@ -7811,0 +8164 @@
++        DeferredDmaChannels m1_kv_transport;
+@@ -7822,0 +8176,15 @@
++        } else if (use_m1_unique_kv(seq_len, ctx().batch_size)) {
++            const auto& weight = m1_unique_kv_.at(layer_idx);
++            const uint32_t staging = addr(0, "m1_unique_kv");
++            launch_linear(chunk.idx, addr(0, "input_norm"), weight[0], staging,
++                          seq_len, nkv * hd, h, 1, tp, 0, weight[1]);
++            for (const auto& [site, destination, first] : {
++                     std::tuple{QWEN35_VLA_K_GROUP_BROADCAST_DMA_SITE, "k", 0},
++                     std::tuple{QWEN35_VLA_V_GROUP_BROADCAST_DMA_SITE, "v", 4}}) {
++                ctx().consume_physical_route(
++                    FmbRouteFamily::MUTABLE_DMA, site,
++                    qwen35_text_dma_route(Qwen35TextMutableDmaRoute::SPM_GROUP_BROADCAST),
++                    0, {1, 256, 4, 8, first}, chunk.idx);
++                rpu_launch_spm_group_broadcast_dma(staging, hd, addr(0, destination),
++                                                  4, static_cast<int>(tp), first, &m1_kv_transport);
++            }
+@@ -7843,0 +8212 @@
++        rpu_join_deferred_dma(m1_kv_transport);
+@@ -8188,0 +8558,5 @@
++            // For the noncausal one-token call the two local query heads
++            // have the same key horizon. The FP16 rows occupy the same addresses
++            // as [one token, two heads] and let the keeper share each K/V tile.
++            const bool fold_q = m1_fold_q_enabled_ && !action_mode_ && ctx().batch_size == 1 &&
++                                ctx().seq_len == 1 && sub_q == 1 && sub_kv >= 2 && mask_type == 0;
+@@ -8195 +8569 @@
+-                sub_q, nq, nkv, hd, sub_kv, tp, NUM_CORES);
++                fold_q ? 2 : sub_q, fold_q ? 8 : nq, nkv, hd, sub_kv, tp, NUM_CORES);
+@@ -8428,0 +8803,21 @@
++    const bool resident = decode && m1_gdn_residency_ != M1GdnResidency::Off;
++    const bool packed_conv = resident && m1_gdn_conv_enabled_;
++    TORCH_CHECK(!packed_conv || (m1_gdn_front_enabled_ && rep == 2),
++                "Packed GDN convolution requires packed QKV projections and GQA ratio 2");
++    const bool preloaded = packed_conv && m1_gdn_preload_enabled_;
++    const bool cold = m1_gdn_residency_ == M1GdnResidency::Load;
++    uint32_t state_slot = 0, conv_slot = 0, constants_slot = 0;
++    if (resident) {
++        const uint32_t base = addr(0, "m1_gdn_carry");
++        if (m1_gdn_residency_ == M1GdnResidency::Load)
++            m1_gdn_resident_base_ = base;
++        TORCH_CHECK(base != 0 && base == m1_gdn_resident_base_,
++                    "GDN resident SPM address changed between decode phases");
++        const auto slot = std::count(layer_is_full_.begin(),
++                                     layer_is_full_.begin() + layer_idx, false);
++        const auto state_bytes = Hc * Dk * Dv * DWIDTH;
++        const auto conv_bytes = Kc * lconv * DWIDTH;
++        state_slot = base + slot * (state_bytes + conv_bytes + (preloaded ? 768 : 0));
++        constants_slot = state_slot + state_bytes + conv_bytes;
++        conv_slot = state_slot + state_bytes;
++    }
+@@ -8429,0 +8825,4 @@
++        if (resident && std::string_view(n) == "gdn_state") return state_slot;
++        if (resident && std::string_view(n) == "gdn_cs") return conv_slot;
++        if (preloaded && std::string_view(n) == "gdn_normw") return constants_slot;
++        if (preloaded && std::string_view(n) == "gdn_dt") return constants_slot + 256;
+@@ -8456 +8855,5 @@
+-    const uint32_t z_out = decode ? D("gdn_z") : D("gdn_c_z");
++    const bool m1_front = decode && m1_gdn_front_enabled_;
++    const uint32_t qkvz = packed_conv ? D("m1_gdn_qkvz") : 0;
++    const uint32_t z_out = packed_conv ? qkvz + (2 * lkey + lval) * DWIDTH
++                                    : m1_front ? D("m1_gdn_vz") + lval * DWIDTH
++                                    : decode ? D("gdn_z") : D("gdn_c_z");
+@@ -8458 +8861,3 @@
+-    const uint32_t a_out = decode ? D("gdn_a") : D("gdn_c_a");
++    const bool packed_ba_decode = decode && m1_gdn_ba_enabled_;
++    const uint32_t a_out = packed_ba_decode ? b_out + 16 * DWIDTH
++                                          : decode ? D("gdn_a") : D("gdn_c_a");
+@@ -8461,2 +8866,3 @@
+-    rpu_launch_ddr_broadcast_spm_dma(lw.gdn_norm_w.data_ptr<c10::Half>(),    Dv,      D("gdn_normw"), nc);
+-    if (decode)
++    if (!preloaded || cold)
++        rpu_launch_ddr_broadcast_spm_dma(lw.gdn_norm_w.data_ptr<c10::Half>(),    Dv,      D("gdn_normw"), nc);
++    if (decode && !packed_ba_decode)
+@@ -8468 +8874,7 @@
+-        rpu_launch_ddr_scatter_spm_dma(lw.gdn_A_log.data_ptr<c10::Half>(), scalar_slots, scalar_slots * DWIDTH, D("gdn_Al"), nc);
++        if (!preloaded || cold)
++            rpu_launch_ddr_scatter_spm_dma(lw.gdn_A_log.data_ptr<c10::Half>(), scalar_slots, scalar_slots * DWIDTH, D("gdn_Al"), nc);
++        if (preloaded && cold) {
++            const uint32_t decay = constants_slot + 512;
++            rpu_launch_eltwise_unary_spm_kernel(D("gdn_Al"), decay, Hc, ValuOpType::EXP, false, nc);
++            rpu_launch_eltwise_binary_scalar_spm_kernel(decay, c10::Half(-1.0f), decay, Hc, ValuOpType::MUL, nc);
++        }
+@@ -8473,2 +8885,22 @@
+-    rpu_launch_ddr_scatter_spm_dma(lw.gdn_dt_bias.data_ptr<c10::Half>(), scalar_slots, scalar_slots * DWIDTH, D("gdn_dt"), nc);
+-    if (decode) {
++    if (!preloaded || cold)
++        rpu_launch_ddr_scatter_spm_dma(lw.gdn_dt_bias.data_ptr<c10::Half>(), scalar_slots, scalar_slots * DWIDTH, D("gdn_dt"), nc);
++
++    // Switch from path-major DDR carry to tap-major SPM only at the interval boundaries.
++    const auto conv_carry = [&](bool load) {
++        const uint64_t* live = &conv_state_live_addr_[layer_idx];
++        const int64_t stride = Kc * lconv * DWIDTH;
++        const uint32_t spm = D("gdn_cs");
++        for (int64_t tap = 0; tap < Kc; ++tap) {
++            for (const auto& part : {std::pair{int64_t{0}, lkey}, std::pair{lkey, lkey},
++                                     std::pair{2 * lkey, lval}}) {
++                const auto [prefix, width] = part;
++                const int64_t ddr_offset = (Kc * prefix + tap * width) * DWIDTH;
++                const uint32_t addr_spm = spm + (tap * lconv + prefix) * DWIDTH;
++                if (load) rpu_launch_ddr_scatter_spm_dma_mutable(
++                    live, ddr_offset, width, stride, addr_spm, nc);
++                else rpu_launch_spm_scatter_ddr_dma_mutable(
++                    addr_spm, live, ddr_offset, width, stride, nc);
++            }
++        }
++    };
++    if (decode && (!resident || m1_gdn_residency_ == M1GdnResidency::Load)) {
+@@ -8490 +8922,2 @@
+-        rpu_launch_ddr_scatter_spm_dma_mutable(
++        if (packed_conv) conv_carry(true);
++        else rpu_launch_ddr_scatter_spm_dma_mutable(
+@@ -8492,0 +8926,2 @@
++    } else if (decode) {
++        // Both state slots already contain the previous token's carry.
+@@ -8551,2 +8986,3 @@
+-    const uint32_t q_out = decode ? D("gdn_q") : packed_front ? packed_x : q_pad + qx;
+-    const uint32_t k_out = decode ? D("gdn_k")
++    const uint32_t q_out = packed_conv ? qkvz : m1_front ? D("m1_gdn_qk")
++                                    : decode ? D("gdn_q") : packed_front ? packed_x : q_pad + qx;
++    const uint32_t k_out = m1_front ? q_out + lkey * DWIDTH : decode ? D("gdn_k")
+@@ -8554 +8990,2 @@
+-    const uint32_t v_out = decode ? D("gdn_v")
++    const uint32_t v_out = packed_conv ? qkvz + 2 * lkey * DWIDTH
++                              : m1_front ? D("m1_gdn_vz") : decode ? D("gdn_v")
+@@ -8556 +8993,13 @@
+-    if (!packed_front) {
++    if (m1_front) {
++        const auto& w = m1_gdn_front_.at(layer_idx);
++        {
++            const auto old_tile = rpu_m1_swap_w4_tile(128, 256);
++            auto reset = c10::make_scope_exit([&] { rpu_m1_swap_w4_tile(old_tile.first, old_tile.second); });
++            launch_linear(chunk.idx, D("input_norm"), w[0], q_out, L, 2 * key_dim, hidden, 1, nc, 0, w[1]);
++        }
++        {
++            const auto old_tile = rpu_m1_swap_w4_tile(128, 384);
++            auto reset = c10::make_scope_exit([&] { rpu_m1_swap_w4_tile(old_tile.first, old_tile.second); });
++            launch_linear(chunk.idx, D("input_norm"), w[2], v_out, L, 2 * value_dim, hidden, 1, nc, 0, w[3]);
++        }
++    } else if (!packed_front) {
+@@ -8570,8 +9019,14 @@
+-    // A packed front also packs b|a into b's 16-wide core block: a sits at column Hc.
+-    launch_linear(chunk.idx,
+-                  D("input_norm"), packed_front ? vla_text_gdn_ba_[layer_idx] : lw.gdn_b_bg_w,
+-                  b_out, L, N_bg, hidden, 1, nc, 0, lw.gdn_b_bg_ws);
+-    if (!packed_front)
+-    launch_linear(chunk.idx,
+-                  D("input_norm"), lw.gdn_a_bg_w, a_out, L, N_bg, hidden,
+-                  1, nc, 0, lw.gdn_a_bg_ws);
++    if (packed_ba_decode) {
++        const auto& ba = m1_gdn_ba_.at(layer_idx);
++        launch_linear(chunk.idx, D("input_norm"), ba[0], b_out, L, 2 * N_bg,
++                      hidden, 1, nc, 0, ba[1]);
++    } else {
++        // A packed front also packs b|a into b's 16-wide core block: a sits at column Hc.
++        launch_linear(chunk.idx,
++                      D("input_norm"), packed_front ? vla_text_gdn_ba_[layer_idx] : lw.gdn_b_bg_w,
++                      b_out, L, N_bg, hidden, 1, nc, 0, lw.gdn_b_bg_ws);
++        if (!packed_front)
++        launch_linear(chunk.idx,
++                      D("input_norm"), lw.gdn_a_bg_w, a_out, L, N_bg, hidden,
++                      1, nc, 0, lw.gdn_a_bg_ws);
++    }
+@@ -8586,14 +9041,23 @@
+-        const uint32_t cs_q = D("gdn_cs");
+-        const uint32_t cs_k = D("gdn_cs") + (uint32_t)(Kc * lkey * 2);
+-        const uint32_t cs_v = D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2);
+-        rpu_launch_fla_conv1d_spm_kernel(cs_q, D("gdn_q"), lw.gdn_conv_q_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
+-        rpu_launch_fla_conv1d_spm_kernel(cs_k, D("gdn_k"), lw.gdn_conv_k_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
+-        rpu_launch_fla_conv1d_spm_kernel(cs_v, D("gdn_v"), lw.gdn_conv_v_w.data_ptr<c10::Half>(), 1, lval, Kc, nc);
+-        rpu_launch_eltwise_unary_spm_kernel(cs_q + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_qa"), lkey, ValuOpType::SILU, false, nc, unary_precision());
+-        rpu_launch_eltwise_unary_spm_kernel(cs_k + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_ka"), lkey, ValuOpType::SILU, false, nc, unary_precision());
+-        rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_va"), lval, ValuOpType::SILU, false, nc, unary_precision());
+-
+-        // 3) per-path q/k/v already separated by the proj (no fused split needed).
+-        const uint32_t a_q = D("gdn_qa");
+-        const uint32_t a_k = D("gdn_ka");
+-        const uint32_t a_v = D("gdn_va");
++        uint32_t a_q, a_k, a_v;
++        if (packed_conv) {
++            rpu_launch_fla_conv1d_spm_kernel(D("gdn_cs"), qkvz,
++                m1_gdn_conv_.at(layer_idx).data_ptr<c10::Half>(), 1, lconv, Kc, nc);
++            a_q = D("m1_conv_activations");
++            a_k = a_q + lkey * DWIDTH;
++            a_v = a_k + lkey * DWIDTH;
++            rpu_launch_eltwise_unary_spm_kernel(D("gdn_cs") + (Kc - 1) * lconv * DWIDTH,
++                a_q, lconv, ValuOpType::SILU, false, nc, unary_precision());
++        } else {
++            const uint32_t cs_q = D("gdn_cs");
++            const uint32_t cs_k = D("gdn_cs") + (uint32_t)(Kc * lkey * 2);
++            const uint32_t cs_v = D("gdn_cs") + (uint32_t)(Kc * 2 * lkey * 2);
++            rpu_launch_fla_conv1d_spm_kernel(cs_q, q_out, lw.gdn_conv_q_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
++            rpu_launch_fla_conv1d_spm_kernel(cs_k, k_out, lw.gdn_conv_k_w.data_ptr<c10::Half>(), 1, lkey, Kc, nc);
++            rpu_launch_fla_conv1d_spm_kernel(cs_v, v_out, lw.gdn_conv_v_w.data_ptr<c10::Half>(), 1, lval, Kc, nc);
++            rpu_launch_eltwise_unary_spm_kernel(cs_q + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_qa"), lkey, ValuOpType::SILU, false, nc, unary_precision());
++            rpu_launch_eltwise_unary_spm_kernel(cs_k + (uint32_t)((Kc - 1) * lkey * 2), D("gdn_ka"), lkey, ValuOpType::SILU, false, nc, unary_precision());
++            rpu_launch_eltwise_unary_spm_kernel(cs_v + (uint32_t)((Kc - 1) * lval * 2), D("gdn_va"), lval, ValuOpType::SILU, false, nc, unary_precision());
++            a_q = D("gdn_qa");
++            a_k = D("gdn_ka");
++            a_v = D("gdn_va");
++        }
+@@ -8606 +9070,5 @@
+-        if (rep > 1) {
++        if (packed_conv) {
++            rq = D("m1_conv_repeated_qk");
++            rk = rq + Hc * Dk * DWIDTH;
++            rpu_launch_tile_spm_kernel(a_q, rq, 2 * Hc_kv, 1, Dk, 1, rep, 1, nc);
++        } else if (rep > 1) {
+@@ -8614,0 +9083,4 @@
++        const bool prior_l2 = rpu_m1_swap_packed_gdn_l2(packed_conv);
++        auto restore_l2 = c10::make_scope_exit([&] { rpu_m1_swap_packed_gdn_l2(prior_l2); });
++        const bool prior_decay = rpu_m1_swap_gdn_decay_preload(preloaded);
++        auto restore_decay = c10::make_scope_exit([&] { rpu_m1_swap_gdn_decay_preload(prior_decay); });
+@@ -8618 +9090 @@
+-            D("gdn_Al"), D("gdn_a"), D("gdn_b"), D("gdn_dt"),
++            preloaded ? constants_slot + 512 : D("gdn_Al"), a_out, b_out, D("gdn_dt"),
+@@ -8620 +9092 @@
+-            Hc, Dk, Dv, nc);
++            Hc, Dk, Dv, nc, /*forge_mode=*/packed_ba_decode ? 1 : 0);
+@@ -9071 +9543 @@
+-    if (decode) {
++    if (decode && (!resident || m1_gdn_residency_ == M1GdnResidency::Save)) {
+@@ -9085 +9557,2 @@
+-        rpu_launch_spm_scatter_ddr_dma_mutable(D("gdn_cs"),    &conv_state_live_addr_[layer_idx], 0, Kc * lconv,    Kc * lconv * 2,    nc);
++        if (packed_conv) conv_carry(false);
++        else rpu_launch_spm_scatter_ddr_dma_mutable(D("gdn_cs"),    &conv_state_live_addr_[layer_idx], 0, Kc * lconv,    Kc * lconv * 2,    nc);
+@@ -9406,0 +9880,28 @@
++    } else if (use_m1_mlp_probe(seq_len, ctx().batch_size)) {
++        const uint32_t packed = addr(0, "gate_up");
++        if (m1_mlp_mode_ >= 2) {
++            const auto& weight = m1_mlp_packed_.at(layer_idx);
++            launch_linear(chunk.idx, mlp_input, weight[0], packed, seq_len,
++                          2 * intermediate_size(), h, 1, mlp_tp(), 0, weight[1]);
++        } else {
++            launch_linear(chunk.idx, mlp_input, lw.gate_w, packed, seq_len,
++                          intermediate_size(), h, 1, mlp_tp(), 0, gate_scale);
++            launch_linear(chunk.idx, mlp_input, lw.up_w, packed + mlp_elems * DWIDTH, seq_len,
++                          intermediate_size(), h, 1, mlp_tp(), 0, up_scale);
++        }
++        if (m1_mlp_mode_ == 3) {
++            ctx().consume_physical_route(
++                FmbRouteFamily::ACTIVATION, QWEN35_TEXT_MLP_SILU_SITE, 1, 0,
++                {1, mlp_elems, static_cast<int64_t>(ValuOpType::SILU)}, chunk.idx);
++            rpu_launch_eltwise_unary_spm_kernel(
++                packed, packed, mlp_elems, ValuOpType::SILU, false, mlp_tp(), unary_precision());
++            rpu_launch_eltwise_binary_spm_kernel(
++                packed, packed + mlp_elems * DWIDTH, product_buf, mlp_elems,
++                ValuOpType::MUL, c10::Half(1.0), mlp_tp());
++        } else {
++            ctx().consume_physical_route(
++                FmbRouteFamily::ACTIVATION, QWEN35_TEXT_MLP_SILU_SITE, 2, 0,
++                {seq_len, intermediate_size() / mlp_tp(), mlp_tp()}, chunk.idx);
++            rpu_launch_silu_mul_exact_strided_spm_kernel(
++                packed, product_buf, seq_len, intermediate_size() / mlp_tp(), mlp_tp());
++        }
+@@ -9708,0 +10210,2 @@
++    if (m1_unique_kv_enabled_)
++        decls.push_back({"m1_unique_kv", A(256 * DWIDTH), 22, 22, StorageClass::Temp, 0, nullptr});
+@@ -9719 +10222 @@
+-    if (vla_action_mode_ || vla_text_packed_mlp_)
++    if (vla_action_mode_ || vla_text_packed_mlp_ || m1_mlp_mode_ != 0)
+@@ -9998,0 +10502,16 @@
++            if (m1_gdn_residency_ != M1GdnResidency::Off) {
++                const auto layers = std::count(layer_is_full_.begin(), layer_is_full_.end(), false);
++                TORCH_CHECK(layers == 24, "Unexpected GDN carry layout");
++                const int64_t bytes = layers * ((Hc * Dk * Dv + Kc * lconv) * DWIDTH +
++                                                    (m1_gdn_preload_enabled_ ? 768 : 0));
++                decls.push_back({"m1_gdn_carry", bytes, 0, 31, StorageClass::Temp,
++                                 0, nullptr, BufferScope::LayerWide});
++            }
++            if (m1_gdn_conv_enabled_ && m1_gdn_residency_ != M1GdnResidency::Off) {
++                decls.push_back(B("m1_gdn_qkvz", 2 * lkey + 2 * lval));
++                decls.push_back(B("m1_conv_activations", lconv));
++                decls.push_back(B("m1_conv_repeated_qk", 2 * Hc * Dk));
++            } else if (m1_gdn_front_enabled_) {
++                decls.push_back(B("m1_gdn_qk", 2 * lkey));
++                decls.push_back(B("m1_gdn_vz", 2 * lval));
++            }
+@@ -11021 +11540 @@
+-        } else if (vla_action_mode_ || vla_text_packed_mlp_) {
++        } else if (vla_action_mode_ || vla_text_packed_mlp_ || (m1_mlp_mode_ != 3 && use_m1_mlp_probe(chunk.len, layout.batch_size))) {
+@@ -11039,0 +11559,10 @@
++        if (has_full_attention && use_m1_unique_kv(chunk.len, layout.batch_size)) {
++            for (const auto& [site, base] : {
++                     std::pair{QWEN35_VLA_K_GROUP_BROADCAST_DMA_SITE, int64_t{0}},
++                     std::pair{QWEN35_VLA_V_GROUP_BROADCAST_DMA_SITE, int64_t{4}}}) {
++                manifest.routes.push_back({
++                    site, FmbRouteFamily::MUTABLE_DMA,
++                    qwen35_text_dma_route(Qwen35TextMutableDmaRoute::SPM_GROUP_BROADCAST),
++                    0, {1, 256, 4, 8, base}, chunk.idx});
++            }
++        }
+@@ -11118,0 +11648,2 @@
++                if (m1_gdn_residency_ == M1GdnResidency::Off ||
++                    m1_gdn_residency_ == M1GdnResidency::Load)
+@@ -11127,0 +11659,2 @@
++                if (m1_gdn_residency_ == M1GdnResidency::Off ||
++                    m1_gdn_residency_ == M1GdnResidency::Save)
+@@ -13054,0 +13588,29 @@
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_head_probe(int handle, Tensor weight, Tensor scale, Tensor(a!) logits) -> ()",
++          [](int64_t handle, const at::Tensor& weight, const at::Tensor& scale, const at::Tensor& logits) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_head_probe")
++                  ->set_m1_head_probe(weight, scale, logits);
++          });
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_mlp_probe(int handle, int mode) -> ()",
++          [](int64_t handle, int64_t mode) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_mlp_probe")->set_m1_mlp_probe(mode);
++          });
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_unique_kv(int handle, bool enabled) -> ()",
++          [](int64_t handle, bool enabled) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_unique_kv")->set_m1_unique_kv(enabled);
++          });
++}
++
++TORCH_LIBRARY_FRAGMENT(rpu, m) {
++    m.def("qwen35_set_m1_gdn_ba(int handle, bool enabled) -> ()",
++          [](int64_t handle, bool enabled) {
++              rpu_qwen3_5_get_model(handle, "qwen35_set_m1_gdn_ba")->set_m1_gdn_ba(enabled);
++          });
+--- a/src/fused/rpu_qwen3_5_model.h
++++ b/src/fused/rpu_qwen3_5_model.h
+@@ -334,0 +335,9 @@
++    void set_m1_head_probe(const at::Tensor&, const at::Tensor&, const at::Tensor&);
++    void set_m1_mlp_probe(int64_t mode);
++    void set_m1_fold_q(bool enabled);
++    void set_m1_gdn_residency_phase(int phase);
++    void set_m1_gdn_conv(bool enabled);
++    void set_m1_gdn_preload(bool enabled);
++    void set_m1_gdn_front(bool enabled);
++    void set_m1_gdn_ba(bool enabled);
++    void set_m1_unique_kv(bool enabled);
+@@ -1391,0 +1401,28 @@
++
++    at::Tensor m1_head_scale_;
++    void emit_m1_head_probe();
++
++    int64_t m1_mlp_mode_ = 0;
++    std::vector<std::array<at::Tensor, 2>> m1_mlp_packed_;
++    bool use_m1_mlp_probe(int64_t rows, int64_t batch) const;
++
++    bool m1_unique_kv_enabled_ = false;
++    std::vector<std::array<at::Tensor, 2>> m1_unique_kv_;
++    bool use_m1_unique_kv(int64_t rows, int64_t batch) const;
++
++    bool m1_gdn_ba_enabled_ = false;
++    std::vector<std::array<at::Tensor, 2>> m1_gdn_ba_;
++
++    bool m1_fold_q_enabled_ = false;
++
++
++    bool m1_gdn_front_enabled_ = false;
++    std::vector<std::array<at::Tensor, 4>> m1_gdn_front_;
++
++    enum class M1GdnResidency { Off, Load, Keep, Save };
++    M1GdnResidency m1_gdn_residency_ = M1GdnResidency::Off;
++    uint32_t m1_gdn_resident_base_ = 0;
++
++    bool m1_gdn_conv_enabled_ = false;
++    bool m1_gdn_preload_enabled_ = false;
++    std::vector<at::Tensor> m1_gdn_conv_;
+--- a/src/fused/rpu_qwen3_5_decode_replay.cpp
++++ b/src/fused/rpu_qwen3_5_decode_replay.cpp
+@@ -22,0 +23 @@
++#include <cstdlib>
+@@ -46 +47 @@
+-bool static_decode_kernel(const std::string& name) {
++bool static_decode_kernel(const std::string& name, bool dense_w4) {
+@@ -53 +54,5 @@
+-    // Ordinary FP16/W8 tiles only; grouped and W4 cannot satisfy this by prefix.
++    if (dense_w4 && name == "llama_silu_mul_exact_strided") return true;
++    if (dense_w4 && (name == "tile_general_smallC" ||
++                     name == "gdn_recurrent_fused_g1" ||
++                     name == "gdn_recurrent_pingpong_g2")) return true;
++    // Use exact installed tiles for the admitted W4 dense text geometry.
+@@ -56 +61,2 @@
+-        if ((candidate.weight == WeightType::Fp16 || candidate.weight == WeightType::Int8) &&
++        if ((candidate.weight == WeightType::Fp16 || candidate.weight == WeightType::Int8 ||
++             (dense_w4 && candidate.weight == WeightType::Int4)) &&
+@@ -68 +74 @@
+-                         std::vector<RegisterPatch>& patches) {
++                         std::vector<RegisterPatch>& patches, bool dense_w4) {
+@@ -99 +105 @@
+-        } else if (phase > 1 || !static_decode_kernel(slot.name)) {
++        } else if (phase > 1 || !static_decode_kernel(slot.name, dense_w4)) {
+@@ -108 +114 @@
+-                           int64_t rope_position) {
++                           int64_t rope_position, bool fold_q) {
+@@ -112,0 +119 @@
++    const uint32_t q_acc = fold_q ? s - 2 : s - 1;
+@@ -116,2 +123,2 @@
+-        uint16_t(s), uint16_t(s >> 16), uint16_t((s + 15) / 16), uint16_t((p + 15) / 16),
+-        uint16_t(p), uint16_t(p >> 16), uint16_t((s + 15) / 16), uint16_t((s + 15) / 16)};
++        uint16_t(s), uint16_t(s >> 16), uint16_t((s + 15) / 16), uint16_t((q_acc + 15) / 16),
++        uint16_t(q_acc), uint16_t(q_acc >> 16), uint16_t((s + 15) / 16), uint16_t((s + 15) / 16)};
+@@ -207,0 +215,17 @@
++        if (model.m1_gdn_conv_enabled_)
++            for (const auto& weight : model.m1_gdn_conv_) visit(weight, true);
++        if (model.m1_gdn_front_enabled_) for (const auto& layer : model.m1_gdn_front_) {
++            for (const auto& tensor : layer) visit(tensor, true);
++        }
++        if (model.m1_gdn_ba_enabled_) for (const auto& pair : model.m1_gdn_ba_) {
++            visit(pair[0], true);
++            visit(pair[1], true);
++        }
++        if (model.m1_unique_kv_enabled_) for (const auto& pair : model.m1_unique_kv_) {
++            visit(pair[0], true);
++            visit(pair[1], true);
++        }
++        if (model.m1_mlp_mode_ >= 2) for (const auto& pair : model.m1_mlp_packed_) {
++            visit(pair[0], true);
++            visit(pair[1], true);
++        }
+@@ -237,0 +262,14 @@
++    static const bool enable_dense_w4 = [] {
++        const char* value = std::getenv("QWEN35_W4_CHECKED_REPLAY");
++        return value != nullptr && std::string(value) == "1";
++    }();
++    const bool g05 = num_layers() == 24 && hidden_size() == 1024 &&
++        intermediate_size() == 3584 && num_q_heads() == 8;
++    const bool dense_w4 = enable_dense_w4 && num_layers() == 32 && hidden_size() == 4096 &&
++        intermediate_size() == 12288 && num_q_heads() == 16 && num_kv_heads() == 8 &&
++        layer_weights_.size() == 32 && std::all_of(layer_weights_.begin(), layer_weights_.end(),
++            [](const auto& layer) {
++                return layer.gate_w.defined() && layer.gate_w.scalar_type() == at::kByte &&
++                    layer.gate_ws.defined() && (layer.gate_ws.size(0) == 32 || layer.gate_ws.size(0) == 128) &&
++                    (!layer.gate_negative_zero.defined() || layer.gate_negative_zero.numel() == 0);
++            });
+@@ -239,4 +277 @@
+-        // The exact G0.5 0.8B text profile, the only one whose kernel stream and
+-        // dynamic fields were enumerated on hardware.
+-        num_layers() != 24 || hidden_size() != 1024 || intermediate_size() != 3584 ||
+-        num_q_heads() != 8 || head_dim() != 256 || !has_gdn_ || !has_mrope_ || !has_qk_norm_ ||
++        (!g05 && !dense_w4) || head_dim() != 256 || !has_gdn_ || !has_mrope_ || !has_qk_norm_ ||
+@@ -260 +295 @@
+-    if (full_layers != 6 || !cache_capacity || position >= *cache_capacity ||
++    if (full_layers != (dense_w4 ? 8 : 6) || !cache_capacity || position >= *cache_capacity ||
+@@ -324 +359 @@
+-    update_decode_patches(recipe.patches, state.position, state.position + mrope_pos_delta_);
++    update_decode_patches(recipe.patches, state.position, state.position + mrope_pos_delta_, m1_fold_q_enabled_);
+@@ -373 +408 @@
+-                    next->patches)) {
++                    next->patches, hidden_size() == 4096)) {
+--- a/src/ops/rpu_gdn_recurrent.cpp
++++ b/src/ops/rpu_gdn_recurrent.cpp
+@@ -23,0 +24,2 @@
++#include <cstdlib>
++#include <cstring>
+@@ -43,0 +46,17 @@
++namespace {
++thread_local bool m1_packed_gdn_l2 = false;
++thread_local bool m1_precomputed_decay = false;
++}
++
++bool rpu_m1_swap_packed_gdn_l2(bool enabled) {
++    const bool previous = m1_packed_gdn_l2;
++    m1_packed_gdn_l2 = enabled;
++    return previous;
++}
++
++bool rpu_m1_swap_gdn_decay_preload(bool enabled) {
++    const bool previous = m1_precomputed_decay;
++    m1_precomputed_decay = enabled;
++    return previous;
++}
++
+@@ -50,0 +70,11 @@
++    // Private benchmark routes the stock dense TP8 recurrent shape to the existing Forge kernels.
++    static const int64_t dense_trial = []() -> int64_t {
++        const auto* requested = std::getenv("QWEN35_EXISTING_GDN_MODE");
++        if (!requested || *requested == '\0' || std::strcmp(requested, "0") == 0) return 0;
++        if (std::strcmp(requested, "1") == 0) return 1;
++        if (std::strcmp(requested, "2") == 0) return 2;
++        TORCH_CHECK(false, "QWEN35_EXISTING_GDN_MODE requires 0, 1, or 2");
++    }();
++    if (forge_mode == 0 && H == 4 && Dk == 128 && Dv == 128 && num_cores == 8)
++        forge_mode = dense_trial;
++
+@@ -64,2 +94,4 @@
+-    rpu_launch_eltwise_unary_spm_kernel(a_Al, a_gs, H, ValuOpType::EXP, false, num_cores);
+-    rpu_launch_eltwise_binary_scalar_spm_kernel(a_gs, c10::Half(-1.0f), a_gs, H, ValuOpType::MUL, num_cores);
++    if (!m1_precomputed_decay) {
++        rpu_launch_eltwise_unary_spm_kernel(a_Al, a_gs, H, ValuOpType::EXP, false, num_cores);
++        rpu_launch_eltwise_binary_scalar_spm_kernel(a_gs, c10::Half(-1.0f), a_gs, H, ValuOpType::MUL, num_cores);
++    }
+@@ -67 +99,2 @@
+-        a_gs, a_a, a_gs, H, ValuOpType::MUL, c10::Half(1.0f), num_cores);
++        m1_precomputed_decay ? a_Al : a_gs, a_a, a_gs, H,
++        ValuOpType::MUL, c10::Half(1.0f), num_cores);
+@@ -72,2 +105,7 @@
+-    rpu_launch_l2norm_spm_kernel(a_k, a_k, H, Dk, 1e-6, num_cores);
+-    rpu_launch_l2norm_spm_kernel(a_q, a_q, H, Dk, 1e-6, num_cores);
++    if (m1_packed_gdn_l2) {
++        TORCH_CHECK(a_k == a_q + H * Dk * sizeof(c10::Half), "GDN Q/K rows must be adjacent");
++        rpu_launch_l2norm_spm_kernel(a_q, a_q, 2 * H, Dk, 1e-6, num_cores);
++    } else {
++        rpu_launch_l2norm_spm_kernel(a_k, a_k, H, Dk, 1e-6, num_cores);
++        rpu_launch_l2norm_spm_kernel(a_q, a_q, H, Dk, 1e-6, num_cores);
++    }
+--- a/src/ops/rpu_linear.cpp
++++ b/src/ops/rpu_linear.cpp
+@@ -25,0 +26,2 @@
++#include <cstdio>
++#include <cstdlib>
+@@ -3457,3 +3459,7 @@
+-                  scale.size(0) == 32 && scale.is_contiguous(),
+-              "linear_w4a16: scale must be contiguous RPU FP16 pgrp G32 payload");
+-  const int64_t scale_elements = ((k / 32 + 3) / 4) *
++                  scale.is_contiguous(),
++              "linear_w4a16: scale must be contiguous RPU FP16 pgrp metadata");
++  const int64_t group_size = scale.size(0);
++  TORCH_CHECK(group_size == 32 ||
++                  (group_size == 128 && k == 4096 && n == 248320 && num_cores == 8),
++              "linear_w4a16: requires G32 or the Qwen3.5-9B TP8 G128 head");
++  const int64_t scale_elements = ((k / group_size + 3) / 4) *
+@@ -5699,0 +5706,11 @@
++
++namespace {
++thread_local std::pair<int, int> m1_w4_projection_tile{};
++}
++
++std::pair<int, int> rpu_m1_swap_w4_tile(int tile_n, int tile_k) {
++    const auto previous = m1_w4_projection_tile;
++    m1_w4_projection_tile = {tile_n, tile_k};
++    return previous;
++}
++
+@@ -6109,0 +6127,41 @@
++        int override_n = 0, override_k = 0;
++        if (local_m == 1 && num_cores == 8 && k_bs == 128 && !is_uint4 && !use_acc32) {
++          const auto* routes = std::getenv("QWEN35_TILE_ROUTES");
++          if (routes != nullptr && *routes) {
++            // Entries are local physical N, local K, partition, tile N, tile K.
++            int wildcard_n = 0, wildcard_k = 0;
++            for (const char* entry = routes; *entry; ) {
++              int key_n = 0, key_k = 0, key_partition = 0, nt = 0, kt = 0, consumed = 0;
++              TORCH_CHECK(std::sscanf(entry, "%d,%d,%d,%d,%d%n", &key_n, &key_k,
++                                      &key_partition, &nt, &kt, &consumed) == 5 &&
++                          nt > 0 && kt > 0 && (entry[consumed] == ';' || entry[consumed] == '\0'),
++                          "Invalid W4 experimental tile row");
++              if (key_n == 0 && key_k == 0 && key_partition == -1) {
++                wildcard_n = nt;
++                wildcard_k = kt;
++              }
++              if (static_cast<int>(physical_n) == key_n && static_cast<int>(local_k) == key_k &&
++                  partition == key_partition) {
++                override_n = nt;
++                override_k = kt;
++                break;
++              }
++              entry += consumed + (entry[consumed] == ';');
++            }
++            if (override_n == 0) {
++              override_n = wildcard_n;
++              override_k = wildcard_k;
++            }
++          }
++          if (std::getenv("QWEN35_TILE_CENSUS"))
++            std::fprintf(stderr, "QWEN35_TILE_SHAPE %zu %zu %d %zu %zu\n",
++                         physical_n, local_k, partition,
++                         static_cast<size_t>(weight.nbytes()), static_cast<size_t>(scale.nbytes()));
++        }
++        if (m1_w4_projection_tile.first) {
++          TORCH_CHECK(!use_acc32 && !is_uint4 && k_bs == 128 && local_m == 1 &&
++                          num_cores == 8 && partition == 1 && local_k == 4096,
++                      "Private GDN W4 tile override requires a TP8 one-row G128 column projection");
++          override_n = m1_w4_projection_tile.first;
++          override_k = m1_w4_projection_tile.second;
++        }
+@@ -6113 +6171,2 @@
+-            rpu_pl_tiling::Family::Parallel, static_cast<int>(k_bs));
++            rpu_pl_tiling::Family::Parallel, static_cast<int>(k_bs), 2,
++            override_n, override_k);

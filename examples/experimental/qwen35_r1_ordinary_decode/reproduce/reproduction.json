@@ -1,0 +1,109 @@
+{
+  "hardware": {
+    "rpu_cores": 8,
+    "core_clock_hz_before_after": 1600000000
+  },
+  "weight_artifact": {
+    "quantized_projections": 248,
+    "whole_shards_matching_offline_conversion": 4
+  },
+  "short_validation": {
+    "same_precision": "bitwise equal",
+    "full_output_tokens": 65,
+    "sampled_positions": [
+      0,
+      8,
+      64
+    ],
+    "quality_steps": 64,
+    "current": {
+      "decode_tok_s": 29.68655742646481,
+      "ttft_ms": 129.97977799386717,
+      "step_p95_ms": 44.90285099018365
+    },
+    "retain": {
+      "decode_tok_s": 29.633878852780065,
+      "ttft_ms": 95.96163799869828,
+      "step_p95_ms": 45.256659999722615
+    }
+  },
+  "full_validation": {
+    "same_precision": "bitwise equal",
+    "full_output_tokens": 1793,
+    "sampled_positions": [
+      0,
+      8,
+      64,
+      768,
+      1792
+    ],
+    "quality_steps": 1792,
+    "current": {
+      "decode_tok_s": 30.478311934216926,
+      "ttft_ms": 130.38404648250435,
+      "step_p95_ms": 33.17306097596884
+    },
+    "retain": {
+      "decode_tok_s": 30.472857872990385,
+      "ttft_ms": 93.54844100016635,
+      "step_p95_ms": 33.198638004250824
+    },
+    "matches_historical_greedy_sequence": true
+  },
+  "full_runs": {
+    "current": {
+      "load_seconds": 25.69737396601704,
+      "runs": [
+        {
+          "decode_tok_s": 30.472277562684507,
+          "ttft_ms": 130.24385398603044,
+          "decode_steps": 1792,
+          "checked_replay": [
+            12,
+            1908,
+            12,
+            0
+          ]
+        },
+        {
+          "decode_tok_s": 30.484348696174678,
+          "ttft_ms": 130.52423897897825,
+          "decode_steps": 1792,
+          "checked_replay": [
+            16,
+            3696,
+            16,
+            0
+          ]
+        }
+      ]
+    },
+    "retain": {
+      "load_seconds": 25.222618401021464,
+      "runs": [
+        {
+          "decode_tok_s": 30.457655062516064,
+          "ttft_ms": 93.26628700364381,
+          "decode_steps": 1792,
+          "checked_replay": [
+            12,
+            1908,
+            12,
+            0
+          ]
+        },
+        {
+          "decode_tok_s": 30.488075867881808,
+          "ttft_ms": 93.83059499668889,
+          "decode_steps": 1792,
+          "checked_replay": [
+            16,
+            3696,
+            16,
+            0
+          ]
+        }
+      ]
+    }
+  }
+}

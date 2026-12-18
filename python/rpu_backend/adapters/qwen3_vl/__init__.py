@@ -901,6 +901,18 @@ def _quantize_wevisone_text(text_model):
             projection.register_buffer("weight_scale", scale)
 
 
+def _quantize_wevisone_head(weight):
+    from rpu_backend.quant._common import quantize_linear_per_channel
+
+    # Bound FP32 staging for the 152,704-row projection.
+    packed = torch.empty_like(weight, dtype=torch.int8)
+    scales = weight.new_empty(weight.size(0))
+    for start in range(0, weight.size(0), 4096):
+        rows = slice(start, start + 4096)
+        packed[rows], scales[rows] = quantize_linear_per_channel(weight[rows])
+    return packed, scales
+
+
 def _pad_wevisone_lm_head(weight):
     # Keep the logical vocabulary in the HF config and the embedding table.
     return torch.nn.functional.pad(weight, (0, 0, 0, _WEVISONE_HEAD_WIDTH - _WEVISONE_VOCAB))
@@ -1795,7 +1807,7 @@ class Qwen3VLAdapter:
                 )
         return staged_plan
 
-    def to_rpu(self, *, wevisone_text_w8=False):
+    def to_rpu(self, *, wevisone_text_w8=False, wevisone_text_w4=False, wevisone_head_w8=False):
         """Run the full device enablement sequence. Idempotent for the same model.
 
         Order (intentional — see findings F31 P1):
@@ -1811,12 +1823,20 @@ class Qwen3VLAdapter:
         """
         from rpu_backend.api._execution import _require_execution_process_safe
         _require_execution_process_safe()
-        if type(wevisone_text_w8) is not bool:
-            raise TypeError("wevisone_text_w8 must be a bool")
+        if any(type(flag) is not bool for flag in (wevisone_text_w8, wevisone_text_w4, wevisone_head_w8)):
+            raise TypeError("WeVisOne precision flags must be bool")
+        quantized_text = wevisone_text_w8 or wevisone_text_w4
+        if wevisone_text_w4 and (wevisone_text_w8 or not wevisone_head_w8):
+            raise ValueError("WeVisOne W4 text requires W8 head and excludes W8 text")
+        if wevisone_head_w8 and not quantized_text:
+            raise ValueError("WeVisOne W8 head requires quantized text")
         if self._closed:
             raise RPUBackendError("Qwen3-VL prior swizzle attempt or close ended this instance; reload from_pretrained.")
         if self._rpu_is_ready or getattr(self.model, "_rpu_swizzled", False):
-            if wevisone_text_w8 and not getattr(self.model, "_wevisone_text_w8", False):
+            if wevisone_head_w8 and self.model.lm_head.weight.dtype != torch.int8:
+                raise RPUBackendError("WeVisOne head precision must be selected before swizzle")
+            if (wevisone_text_w8 and not getattr(self.model, "_wevisone_text_w8", False)
+                    or wevisone_text_w4 and not getattr(self.model, "_wevisone_text_w4", False)):
                 raise RPUBackendError("WeVisOne text precision must be selected before swizzle")
             if not _qwen3_vl_runtime_complete(self.model):
                 raise RPUBackendError(
@@ -1913,12 +1933,12 @@ class Qwen3VLAdapter:
             text_model = self.model.model.language_model
             vision_model = self.model.model.visual
             is_wevisone = getattr(text_cfg, "vocab_size", None) == _WEVISONE_VOCAB
-            if wevisone_text_w8 and (
+            if quantized_text and (
                 not is_wevisone or self._topology is not None
                 or not _qwen3_vl_text_projection_weights_are_fp16(text_model)
                 or self._text_execution.get("prefill", {}).get("linear_acc32", False)
             ):
-                raise UnsupportedModelError("WeVisOne text W8 requires original FP16 TP8 weights and ACC16")
+                raise UnsupportedModelError("WeVisOne text quantization requires original FP16 TP8 weights and ACC16")
             if is_wevisone:
                 head = self.model.lm_head
                 embedding = text_model.embed_tokens.weight
@@ -2008,7 +2028,16 @@ class Qwen3VLAdapter:
             mutation_started = True
 
             # ---------- Step A: stream text decoder layers ------------------
-            if wevisone_text_w8:
+            if wevisone_text_w4:
+                from rpu_backend.quant.convert_qwen3_w4a16 import _PROJECTIONS, pack_linear_int4_
+                from rpu_backend.quant.load_qwen3_vl_runtime import _move_packed_w4_decoder_for_rpu
+
+                for layer in text_model.layers:
+                    for name, partition in _PROJECTIONS:
+                        pack_linear_int4_(layer.get_submodule(name), partition, name, group_size=32)
+                _move_packed_w4_decoder_for_rpu(self.model, per_layer=False)
+                self.model._wevisone_text_w4 = True
+            elif wevisone_text_w8:
                 from rpu_backend.quant.load import _move_materialized_decoder_for_rpu
 
                 _quantize_wevisone_text(text_model)
@@ -2086,6 +2115,9 @@ class Qwen3VLAdapter:
             )
             if is_wevisone:
                 lm_head_cpu = _pad_wevisone_lm_head(lm_head_cpu)
+                if wevisone_head_w8:
+                    lm_head_cpu, head_scale = _quantize_wevisone_head(lm_head_cpu)
+                    self.model.lm_head.register_buffer("weight_scale", head_scale)
             lm_head_w4_packed = None
             lm_head_w4_scale = None
             if lm_head_exact_candidates:
@@ -2174,7 +2206,7 @@ class Qwen3VLAdapter:
                 **({"topology": topology} if topology is not None else {}),
                 scale_lists=(
                     _qwen3_vl_text_scale_lists(text_model)
-                    if is_graph_blocked_32b_w8a16 or text_w8_2b or wevisone_text_w8 or text_awq or delivery_w8_text or runtime_align_quantized else None
+                    if is_graph_blocked_32b_w8a16 or text_w8_2b or quantized_text or text_awq or delivery_w8_text or runtime_align_quantized else None
                 ),
             )
             _take_component_retirement(self, text_model, "_rpu_decoder_handle_finalizer")
@@ -2305,7 +2337,7 @@ class Qwen3VLAdapter:
                             vision_model._rpu_vision_handle, True,
                         )
                         vision_model._rpu_vision_compact_encoder_fp16 = True
-            if runtime_align_quantized:
+            if runtime_align_quantized or wevisone_head_w8:
                 lm_w = self.model.lm_head.weight.detach().contiguous()
                 lm_scale = self.model.lm_head.weight_scale.detach().contiguous()
                 self.model._rpu_lm_head_w_keepalive = lm_w
@@ -2379,7 +2411,7 @@ class Qwen3VLAdapter:
                 vision_model._rpu_vision_handle,
                 deepstack_lang_layers,
                 "w4a16" if lm_head_w4a16 or runtime_w4 else
-                ("w8a16" if runtime_align_quantized else "fp16"),
+                ("w8a16" if runtime_align_quantized or wevisone_head_w8 else "fp16"),
                 lm_head_exact_candidates,
             )
 

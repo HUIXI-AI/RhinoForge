@@ -2594,13 +2594,13 @@ public:
         TORCH_CHECK(!return_pre_norm ||
                         (vocab_size_ == 152704 && has_mrope_ && num_cores() == 8 &&
                          num_layers() == 28 && hidden_size() == 2048 &&
-                         (layer_weights_.front().q_w.scalar_type() == at::kHalf || wevisone_text_w8()) &&
+                         (layer_weights_.front().q_w.scalar_type() == at::kHalf || wevisone_quantized_text()) &&
                          !batch_decode_request && is_causal && position == 0 &&
                          seq_len_in > 1 && !fuse_prefill_last_lm_head_ &&
                          !fast_replay_skip_layer_loop_ &&
                          !qwen3vl_multiview_text_composite_dispatch_ &&
                          !qwen3vl_pooler_z1_dispatch_),
-                    "pre-norm output requires ordinary WeVisOne-VL TP8 FP16 or text W8 prefill");
+                    "pre-norm output requires ordinary WeVisOne-VL TP8 FP16, W8 or W4 prefill");
         const bool previous_pre_norm = return_pre_norm_;
         return_pre_norm_ = return_pre_norm;
         auto restore_pre_norm = c10::make_scope_exit(
@@ -4495,7 +4495,16 @@ protected:
         return vocab_size_ == 152704 && num_layers() == 28 &&
             qwen3vl_ordinary_resident_prefill_profile_ &&
             layer_weights_.front().q_w.scalar_type() == at::kChar &&
-            lm_head_w_.defined() && lm_head_w_.scalar_type() == at::kHalf;
+            lm_head_w_.defined() && (lm_head_w_.scalar_type() == at::kHalf ||
+                lm_head_w_.scalar_type() == at::kChar);
+    }
+
+    bool wevisone_quantized_text() const {
+        return wevisone_text_w8() ||
+            (vocab_size_ == 152704 && num_layers() == 28 &&
+             qwen3vl_ordinary_resident_prefill_profile_ &&
+             layer_weights_.front().q_w.scalar_type() == at::kByte &&
+             lm_head_w_.defined() && lm_head_w_.scalar_type() == at::kChar);
     }
 
     bool qwen3vl_decode_gemv(int64_t physical_len) const {

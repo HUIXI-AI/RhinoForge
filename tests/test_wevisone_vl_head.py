@@ -50,3 +50,22 @@ def test_wevisone_fused_vision_requires_the_bounded_execution_profile():
         with pytest.raises(UnsupportedModelError, match="auto chunking and ACC16"):
             qwen3_vl.Qwen3VLAdapter.preflight_execution(
                 cfg, {"vision": {"rpu_mergers": True, **change}})
+
+
+def test_wevisone_head_quantization_handles_tail_and_padding():
+    from rpu_backend.quant._common import quantize_linear_per_channel
+
+    weight = torch.randn(4099, 16, dtype=torch.float16)
+    weight[-2:] = 0
+    packed, scales = qwen3_vl._quantize_wevisone_head(weight)
+    torch.testing.assert_close((packed, scales), quantize_linear_per_channel(weight))
+    assert packed[-2:].count_nonzero() == 0
+    assert (scales > 0).all()
+
+
+@pytest.mark.parametrize("text_w8,head_w8", [(True, True), (False, False)])
+def test_wevisone_w4_rejects_incompatible_precision_before_migration(text_w8, head_w8):
+    with pytest.raises(ValueError, match="W4 text requires"):
+        qwen3_vl.Qwen3VLAdapter.to_rpu(
+            SimpleNamespace(), wevisone_text_w4=True,
+            wevisone_text_w8=text_w8, wevisone_head_w8=head_w8)

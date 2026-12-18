@@ -601,7 +601,9 @@ def main():
                 report["bev_ref_file"] = full_ref.name
                 if args.bev_dynamic_ref:
                     report["bev_geometry_ms"] = geometry_ms
-                report["bev_grid"] = [100, 100] if args.bev_dynamic_ref else [200, 200]
+                report["bev_grid"] = ([100, 100] if args.bev_dynamic_ref
+                                      or full_ref.name == "bev-fast-100-100-o2-tile0.ref"
+                                      else [200, 200])
             else:
                 report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]
                 report["voxel_convolutions"] = args.bev_voxel_convolutions

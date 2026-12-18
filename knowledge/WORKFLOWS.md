@@ -162,6 +162,11 @@ order of camera grids for BEV. For the fixed eight-camera frame, verify one
 resident `bev-fast-100-100-o2-tile0.ref` call per frame, four finite nonzero
 outputs and occupancy foreground agreement with the same-grid reference. See [R1 measurements](../docs/qwen_drive_inference_latency.zh.md).
 
+For `--bev-dynamic-ref`, hold both feature grids fixed, switch between
+eight-camera calibrations and return to the first one. Verify the seven input
+tables and all four outputs against the same-grid ONNX. Report head replay
+separately from raw-frame latency.
+
 For the VLM performance comparison, use the same source checkpoint, raw camera
 frames and sampling steps. Compare the FP16 and optional W8A16 projection
 paths with separate Vision, text prefill and raw-scene-to-trajectory timings.

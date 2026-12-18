@@ -1,6 +1,6 @@
 # Qwen-Drive-1.0-4B 规划复测
 
-[当前四条路径耗时与输出检查](qwen_drive_inference_latency.zh.md#当前耗时) · [R1 投影算力与带宽分析](qwen_drive_roofline.zh.md)
+[当前四条路径耗时与输出检查](qwen_drive_inference_latency.zh.md#当前耗时)
 
 ## 测试配置
 

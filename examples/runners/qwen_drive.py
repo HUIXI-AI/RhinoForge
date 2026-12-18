@@ -38,7 +38,19 @@ class _ResidentRefExecutor:
             if not engine.init(str(ref)):
                 raise RuntimeError(f"failed to load {ref}")
             expected = [(tuple(info.shape), info.dtype, info.mem_size) for info in engine.input_infos]
-            if expected != [(a.shape, self.float32, a.size * 4 if half_inputs else a.nbytes) for a in arrays]:
+            if len(arrays) == 9:
+                from py_rrt_engine import RHINO_DTYPE_F16, RHINO_DTYPE_I32
+                from examples.runners.qwen_drive_geometry import INPUT_NAMES
+
+                if (tuple(info.name for info in engine.input_infos) != INPUT_NAMES
+                        or tuple(engine.get_output_info(i).name for i in range(engine.output_num))
+                        != ("cls", "bbox", "occ", "map")):
+                    raise ValueError(f"{ref.name} does not match the dynamic BEV tensor order")
+                types = {"float16": RHINO_DTYPE_F16, "int32": RHINO_DTYPE_I32, "float32": self.float32}
+                actual = [(a.shape, types.get(a.dtype.name), a.nbytes) for a in arrays]
+            else:
+                actual = [(a.shape, self.float32, a.size * 4 if half_inputs else a.nbytes) for a in arrays]
+            if expected != actual:
                 raise ValueError(f"{ref.name} input tensors do not match its compiled profile")
             if engine.output_num != len(output_shapes):
                 raise ValueError(f"{ref.name} output count does not match its compiled profile")
@@ -100,21 +112,23 @@ def _run_ref_cli(executor, ref, arrays, output_shape):
         return np.fromfile(directory / "output.bin", dtype=np.float32).reshape(output_shape)
 
 
-def _bev_ref_head(executor, ref):
+def _bev_ref_head(executor, ref, geometry=None):
     import torch
 
     names = ("all_cls_scores", "all_bbox_preds", "occ_pred", "seg_preds")
     shapes = ((6, 1, 900, 7), (6, 1, 900, 10), (1, 200, 200, 16, 10), (1, 6, 200, 400))
 
-    def forward(vit, llm, _metadata):
+    def forward(vit, llm, metadata):
         arrays = [tensor.detach().contiguous().numpy() for tensor in (vit, llm)]
+        if geometry is not None:
+            arrays.extend(geometry(metadata[0]))
         outputs = executor.run(ref, arrays, shapes)
         for name, output in zip(names, outputs):
             if not output.any():
                 raise RuntimeError(f"{ref.name} returned all-zero {name}")
         return dict(zip(names, map(torch.from_numpy, outputs)))
 
-    forward._drive_half_inputs = hasattr(executor.engine_type, "process_fp16")
+    forward._drive_half_inputs = geometry is not None or hasattr(executor.engine_type, "process_fp16")
     return forward
 
 
@@ -275,8 +289,11 @@ def main():
     parser.add_argument("--bev-deformable-sampling", choices=("cpu", "rpu"), default="cpu")
     parser.add_argument("--bev-coarse-grid", type=int, nargs="?", const=50, choices=(50, 100),
                         help="experimental BEV grid (50 by default, 100 also halves the occupancy grid)")
-    parser.add_argument("--bev-full-ref", type=Path, nargs="?", const=_BEV_FULL_REF,
-                        help=f"single BEV head for the fixed eight-camera demo (default file: {_BEV_FULL_REF})")
+    whole = parser.add_mutually_exclusive_group()
+    whole.add_argument("--bev-dynamic-ref", type=Path,
+                       help="eight-camera BEV REF with per-calibration geometry inputs")
+    whole.add_argument("--bev-full-ref", type=Path, nargs="?", const=_BEV_FULL_REF,
+                       help=f"single BEV head for the fixed eight-camera demo (default file: {_BEV_FULL_REF})")
     parser.add_argument("--bev-adaptor-ref", type=Path, help="compiled eight-camera BEV feature pyramid")
     parser.add_argument("--bev-voxel-encoder-ref", type=Path, help="compiled BEV voxel encoder for the 200x200 grid")
     parser.add_argument("--bev-map-ref", type=Path, help="compiled BEV map decoder for the released profile")
@@ -312,21 +329,28 @@ def main():
         parser.error("The full-device Planner requires the planner-sft weights")
     occupancy_path = args.bev_occ_decoder_ref or args.bev_occ_ref
     bev_components = (args.bev_map_ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref)
-    if (args.bev_full_ref or any(bev_components)) and args.task != "bev":
+    full_ref = args.bev_dynamic_ref or args.bev_full_ref
+    if args.bev_dynamic_ref and args.backbone != "rpu":
+        parser.error("--bev-dynamic-ref requires --backbone rpu")
+    if (full_ref or any(bev_components)) and args.task != "bev":
         parser.error("BEV refs require --task bev")
-    if (args.bev_full_ref or args.bev_adaptor_ref or args.bev_voxel_encoder_ref) and not args.ref_resident:
+    if (full_ref or args.bev_adaptor_ref or args.bev_voxel_encoder_ref) and not args.ref_resident:
         parser.error("BEV full, adaptor and voxel encoder refs require --ref-resident")
+    if full_ref and (any(bev_components) or args.bev_coarse_grid
+                     or "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling)):
+        parser.error("A whole BEV REF requires its own compiled BEV modules")
     if args.bev_full_ref:
-        if (any(bev_components) or args.bev_coarse_grid
-                or "rpu" in (args.bev_voxel_convolutions, args.bev_deformable_sampling)):
-            parser.error("--bev-full-ref requires its own compiled BEV modules")
         # The exporter embeds the demo's camera projection and visibility tables.
         if args.frame != "4d0d1ccbb1035a90":
             parser.error("--bev-full-ref requires --frame 4d0d1ccbb1035a90")
-        geometry = args.demo_root / "perception" / args.frame / "frame.json"
-        if (not geometry.is_file() or sha256(geometry.read_bytes()).hexdigest()
-                != "691da2c212f9c79479daa137c5186dacc209cd9a34f38266cfc4418c8fc913cf"):
-            parser.error("--bev-full-ref requires the released eight-camera frame metadata")
+        frame_dir = args.demo_root / "perception" / args.frame
+        for name, digest in (
+            ("frame.json", "691da2c212f9c79479daa137c5186dacc209cd9a34f38266cfc4418c8fc913cf"),
+            ("calib.npz", "3c1a6269fcbd5f4542b79e362d9eca6097a841f4288e3527e6beb5435e5a4ecc"),
+        ):
+            path = frame_dir / name
+            if not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
+                parser.error(f"--bev-full-ref requires the released eight-camera {name}")
     if args.bev_voxel_encoder_ref and args.bev_coarse_grid:
         parser.error("--bev-voxel-encoder-ref requires the original 200x200 grid")
     if args.bev_coarse_grid == 100 and occupancy_path:
@@ -338,14 +362,14 @@ def main():
     if args.planner_image_pixels is not None and (args.task != "direct" or args.planner_image_pixels < 1):
         parser.error("--planner-image-pixels requires Direct Planner and a positive budget")
     ref = args.bev_map_ref
-    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref, args.bev_full_ref):
+    for path in (ref, occupancy_path, args.bev_adaptor_ref, args.bev_voxel_encoder_ref, full_ref):
         if path and not path.is_file():
             parser.error(f"ref file does not exist: {path}")
     ref = ref.resolve() if ref else None
     occ_ref = occupancy_path.resolve() if occupancy_path else None
     adaptor_ref = args.bev_adaptor_ref.resolve() if args.bev_adaptor_ref else None
     voxel_ref = args.bev_voxel_encoder_ref.resolve() if args.bev_voxel_encoder_ref else None
-    full_ref = args.bev_full_ref.resolve() if args.bev_full_ref else None
+    full_ref = full_ref.resolve() if full_ref else None
     resident_ref = occ_ref or adaptor_ref or voxel_ref or full_ref
     use_ref = ref or resident_ref
     if args.ref_resident and not resident_ref:
@@ -406,7 +430,8 @@ def main():
                 start = perf_counter()
                 vit, llm = extract_bev_features(
                     backbone, inputs, metadata, cache=cache,
-                    keep_half=bool(full_ref and hasattr(executor.engine_type, "process_fp16")),
+                    keep_half=bool(args.bev_dynamic_ref or (
+                        args.bev_full_ref and hasattr(executor.engine_type, "process_fp16"))),
                 )
                 if index >= args.warmup:
                     feature_times.append((perf_counter() - start) * 1000)
@@ -430,7 +455,15 @@ def main():
                         prepare_bev_upsampling(head.bev_modeling)
 
             if full_ref:
-                head.bev_modeling.forward = _bev_ref_head(executor, full_ref)
+                tables = None
+                if args.bev_dynamic_ref:
+                    from examples.runners.qwen_drive_geometry import geometry_inputs
+
+                    start = perf_counter()
+                    tables = geometry_inputs(head.bev_modeling)
+                    tables(metadata)
+                    geometry_ms = (perf_counter() - start) * 1000
+                head.bev_modeling.forward = _bev_ref_head(executor, full_ref, tables)
             if adaptor_ref:
                 def adapt_bev(features):
                     if tuple(features.shape) != (8, 2560, 16, 28):
@@ -566,7 +599,9 @@ def main():
             if full_ref:
                 report["bev_full_ref"] = True
                 report["bev_ref_file"] = full_ref.name
-                if full_ref.name == _BEV_FULL_REF.name:
+                if args.bev_dynamic_ref:
+                    report["bev_geometry_ms"] = geometry_ms
+                if args.bev_dynamic_ref or full_ref.name == _BEV_FULL_REF.name:
                     report["bev_grid"] = [100, 100]
             else:
                 report["bev_grid"] = [head.bev_modeling.head.bev_h, head.bev_modeling.head.bev_w]

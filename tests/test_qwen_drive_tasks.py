@@ -527,3 +527,67 @@ def test_drive_single_bev_ref_rejects_empty_occupancy():
     executor = SimpleNamespace(engine_type=object, run=lambda *args: outputs)
     with pytest.raises(RuntimeError, match="all-zero occ_pred"):
         _bev_ref_head(executor, _BEV_FULL_REF)(torch.ones(1), torch.ones(1), {})
+
+
+def test_bev_geometry_padding_and_capacity():
+    from examples.runners.qwen_drive_geometry import bounded, geometry
+
+    x = torch.tensor([12, 3])
+    assert bounded(x, 4, 99).tolist() == [12, 3, 99, 99]
+    assert bounded(x, 2, 99).dtype == torch.int32
+    with pytest.raises(ValueError, match="REF supports"):
+        bounded(x, 1, 99)
+    with pytest.raises(ValueError, match="eight nuPlan"):
+        geometry(None, {"dataset_type": "nuplan", "cam_order": list(range(6))})
+
+
+def test_bev_tables_follow_calibration_not_frame_id(monkeypatch):
+    import numpy as np
+    from examples.runners import qwen_drive_geometry
+
+    meta = dict(dataset_type="nuplan", cam_order=list(range(8)), img_shape=[(512, 896)] * 8,
+                lidar2img=np.zeros((8, 4, 4), np.float32), lidar2ego=np.zeros((8, 4, 4), np.float32))
+    monkeypatch.setattr(qwen_drive_geometry, "geometry",
+                        lambda _, m: (torch.tensor(m["lidar2img"][0, 0, 0]),))
+    prepare = qwen_drive_geometry.geometry_inputs(None)
+    first = prepare(meta)
+    assert prepare(dict(meta, sample_token="next")) is first
+    meta["lidar2img"][0, 0, 0] = 1
+    assert prepare(meta)[0].item() == 1
+    meta["lidar2img"][0, 0, 0] = 0
+    assert prepare(meta)[0].item() == 0
+
+
+def test_bev_dynamic_ref_preserves_input_types_and_order(monkeypatch, tmp_path):
+    import sys
+    import numpy as np
+    from examples.runners.qwen_drive import _ResidentRefExecutor
+    from examples.runners.qwen_drive_geometry import INPUT_NAMES
+
+    class Engine:
+        input_infos = [SimpleNamespace(name=name, dtype=t, shape=[1], mem_size=2 if t == 0 else 4)
+                       for name, t in zip(INPUT_NAMES, [0, 0, 9, 9, 9, 9, 2, 2, 2])]
+        output_num = 4
+
+        def init(self, _):
+            return True
+
+        def get_output_info(self, i):
+            return SimpleNamespace(name=("cls", "bbox", "occ", "map")[i], shape=[1], dtype=2, mem_size=4)
+
+        def process(self, inputs):
+            assert [a.dtype for a in inputs] == [np.float16] * 2 + [np.int32] * 4 + [np.float32] * 3
+            return 0
+
+        def get_output(self, i):
+            return np.array([i + 1], np.float32)
+
+    monkeypatch.setitem(sys.modules, "py_rrt_engine", SimpleNamespace(
+        RhinoInferenceEngine=Engine, RHINO_DTYPE_F32=2, RHINO_DTYPE_F16=0, RHINO_DTYPE_I32=9))
+    inputs = [np.ones(1, t) for t in [np.float16] * 2 + [np.int32] * 4 + [np.float32] * 3]
+    executor = _ResidentRefExecutor()
+    outputs = executor.run(tmp_path / "a.ref", inputs, [(1,)] * 4)
+    assert [x.item() for x in outputs] == [1, 2, 3, 4]
+    Engine.input_infos[2], Engine.input_infos[3] = Engine.input_infos[3], Engine.input_infos[2]
+    with pytest.raises(ValueError, match="tensor order"):
+        executor.run(tmp_path / "b.ref", inputs, [(1,)] * 4)

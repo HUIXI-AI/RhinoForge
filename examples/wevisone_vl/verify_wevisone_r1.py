@@ -157,8 +157,8 @@ def collect_features(model, inputs, cfg, cache, repeats):
     }
 
 
-def decode_matte(mask_decoder, cfg, image, inputs, response, seg_token_id, hidden, raw_vision):
-    assert mask_decoder.training is False
+def decode_matte(mask_decoder, cfg, image, inputs, response, seg_token_id, hidden, raw_vision,
+                 *, export_inputs=None):
     start = time.perf_counter()
     box = parse_seg_boxes(response)
     if len(box) != 1:
@@ -169,6 +169,13 @@ def decode_matte(mask_decoder, cfg, image, inputs, response, seg_token_id, hidde
     maps = per_sample_premerge_feature_maps(raw_vision, cfg.vision_feature_layers, grid, 2)[0]
     canvas = image.resize((cfg.cnn_image_size, cfg.cnn_image_size), Image.Resampling.BICUBIC)
     rgb = torch.from_numpy(np.array(canvas)).permute(2, 0, 1).contiguous().float().div_(255)
+    if export_inputs is not None:
+        features = {f"vit_{i}": level.float().contiguous().numpy()
+                    for i, level in zip(cfg.vision_feature_layers, maps, strict=True)}
+        np.savez(export_inputs, rgb=rgb.unsqueeze(0).numpy(), obj=query.float().numpy(),
+                 box=np.asarray(box, dtype=np.float32), **features)
+        return None, {"box": box, "pixel_inputs": export_inputs.name}
+    assert mask_decoder.training is False
     output = mask_decoder(
         image=rgb.unsqueeze(0),
         visual_features_2d=maps, t_seg=query,
@@ -193,6 +200,9 @@ def main():
     parser.add_argument("upstream", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", choices=["cpu", "rpu"], required=True)
+    parser.add_argument("--export-pixel-inputs", action="store_true",
+                        help="Save inputs for the standalone pixel REF instead of CPU decoding")
+    parser.add_argument("--matting-size", type=int, nargs=2, metavar=("W", "H"), default=(448, 320))
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--optimized", action="store_true")
     text = parser.add_mutually_exclusive_group()
@@ -277,8 +287,10 @@ def main():
         model = AutoModelForImageTextToText.from_pretrained(
             args.checkpoint, local_files_only=True, trust_remote_code=False, dtype=dtype).eval()
         cache = None
-    mask_decoder = build_mask_decoder_from_qwen(model, cfg).cpu().eval()
-    mask_decoder.load_state_dict(sidecar["state_dict"], strict=True)
+    mask_decoder = None
+    if not args.export_pixel_inputs:
+        mask_decoder = build_mask_decoder_from_qwen(model, cfg).cpu().eval()
+        mask_decoder.load_state_dict(sidecar["state_dict"], strict=True)
     summary = {"device": args.device, "synthetic": args.synthetic, "optimized": args.optimized,
                "text_w8": args.text_w8, "text_w4": args.text_w4, "head_w8": args.head_w8,
                "load_s": time.perf_counter() - start}
@@ -294,7 +306,7 @@ def main():
         4 if args.synthetic else 128, mapped_pick=args.optimized)
     print(json.dumps({"detection": summary["detection"]}), flush=True)
     image = Image.open(images / "seabreeze.jpg").convert("RGB").resize(
-        (448, 320), Image.Resampling.BICUBIC)
+        tuple(args.matting_size), Image.Resampling.BICUBIC)
     prompt = build_prompt("matting", "person", image_size=image.size)
     if cache is not None:
         cache.reset_to_position(0)
@@ -313,14 +325,17 @@ def main():
             assert graphs["text_after_build"]["entries"] == graphs["text_before"]["entries"] + 1
         feature_s = time.perf_counter() - start
         mask, metrics = decode_matte(
-            mask_decoder, cfg, image, inputs, answer, seg_token_id, hidden, raw_vision)
+            mask_decoder, cfg, image, inputs, answer, seg_token_id, hidden, raw_vision,
+            export_inputs=args.output / f"{name}-pixel.npz" if args.export_pixel_inputs else None)
+        summary[name] = {"feature_s": feature_s, "graphs": graphs, **metrics}
+        print(json.dumps({name: summary[name]}), flush=True)
+        if args.export_pixel_inputs:
+            continue
         if not args.synthetic:
             assert mask.max() > mask.min(), "real-weight alpha is constant"
         np.save(args.output / f"{name}-alpha.npy", mask.numpy())
         Image.fromarray((mask.numpy() * 255).round().astype(np.uint8)).save(
             args.output / f"{name}-alpha.png")
-        summary[name] = {"feature_s": feature_s, "graphs": graphs, **metrics}
-        print(json.dumps({name: summary[name]}), flush=True)
     summary["max_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if cache is not None:

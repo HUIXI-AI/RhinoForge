@@ -6,10 +6,9 @@ from statistics import median
 from time import perf_counter
 import numpy as np
 import torch
-import torch.nn.functional as F
 from wevisone_vl.config import Qwen3VLSegConfig
 from wevisone_vl.mask_decoder import WeVisOneMaskDecoder
-from export_pixel import ALPHA_HW, INPUT_NAMES, PixelExport, SIDE_CAR_HASH, digest
+from export_pixel import INPUT_NAMES, PixelExport, SIDE_CAR_HASH, digest
 
 REFINEMENT_INPUTS = ("rgb", "/decoder/pixel_fusion/Add_output_0",
                      "/decoder/Squeeze_output_0", "/decoder/mask_predictor/Add_output_0")
@@ -47,10 +46,12 @@ def main():
         if args.refinement_only:
             rgb, feature, query, coarse = inputs
             logits, _ = decoder.highres_refine(rgb, feature, query, None, coarse)
-            result = F.interpolate(logits[:, None].sigmoid(), size=ALPHA_HW,
-                                   mode="bilinear", align_corners=False)
+            result = logits[:, None].sigmoid()
         else:
             result = net(*inputs)
+        if result.shape[-2:] != reference.shape[-2:]:
+            result = torch.nn.functional.interpolate(
+                result, size=reference.shape[-2:], mode="bilinear", align_corners=False)
         elapsed = perf_counter() - start
         # The refinement inputs were extracted from the CPU ONNX graph.
         tolerance = 0.002 if args.refinement_only else 5e-4

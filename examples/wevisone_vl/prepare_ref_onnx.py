@@ -99,6 +99,18 @@ if __name__ == "__main__":
     parser.add_argument("target", type=Path)
     parser.add_argument("--pool-group-norm", action="store_true")
     args = parser.parse_args()
-    lowered = onnx.shape_inference.infer_shapes(lower_model(onnx.load(args.source), args.pool_group_norm))
+    source = onnx.load(args.source)
+    if any(node.op_type == "Constant" for node in source.graph.node):
+        # Fold static shape operations and make Gemm defaults explicit before rewriting.
+        import tempfile
+        import onnxruntime as ort
+
+        with tempfile.TemporaryDirectory() as tmp:
+            options = ort.SessionOptions()
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+            options.optimized_model_filepath = str(Path(tmp) / "basic.onnx")
+            ort.InferenceSession(str(args.source), options, providers=["CPUExecutionProvider"])
+            source = onnx.load(options.optimized_model_filepath)
+    lowered = onnx.shape_inference.infer_shapes(lower_model(source, args.pool_group_norm))
     onnx.checker.check_model(lowered)
     onnx.save(lowered, args.target)

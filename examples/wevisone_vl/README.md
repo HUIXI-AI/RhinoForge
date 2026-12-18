@@ -1,6 +1,55 @@
 # WeVisOne-VL-2B 在 R1 上的解码耗时
 
-## 热态请求耗时（毫秒）
+## 按视觉特征网格选择像素解码 REF
+
+单目标抠图按四层合并前 ViT 特征的实际高度和宽度选档。RGB 固定为 1024×1024，REF 在 RPU 上完成像素解码和 Sigmoid，返回 `[1,1,1024,1024]` 的 Alpha。CPU 使用双线性插值恢复目标尺寸，`align_corners=False`。只改变输出尺寸时无需重新编译。网格变化时须有对应的 REF，程序不会自动拉伸特征或退回 CPU。
+
+### 构建两档
+
+在本目录运行。导出环境需包含上游 WeVisOne、PyTorch、ONNX 和 ONNX Runtime。编译使用 Rhino MLIR SDK 的 Python。网格参数和目录名均为高×宽。
+
+```bash
+set -e
+for h in 20 28; do
+    grid=${h}x28
+    d=work/$grid
+    python export_pixel.py "$CHECKPOINT/mask_decoder.pt" "$IMAGE" "$d" --grid "$h" 28
+    python prepare_ref_onnx.py "$d/pixel-decoder.onnx" "$d/pool.onnx" --pool-group-norm
+    python rewrite_box_position.py "$d/pool.onnx" "$d/final.onnx"
+    "$MLIR_PYTHON" compile_ref.py "$d/final.onnx" "$d/inputs-0.npz" "refs/$grid"
+done
+```
+
+每档保留 `compile.json`、`model.json` 和 `model.ref`。旧版内置输出缩放的 REF 不能直接用于此入口。新增网格需要单独编译和验证。
+
+### 推理
+
+在 RhinoForge 环境运行第一条命令。示例图的 `--matting-size` 按宽、高传入，448×320 对应 20×28，448×448 对应 28×28。加上 `--export-pixel-inputs` 后跳过 CPU 像素解码，保存固定框的输入。有单个生成框时另存 `generated-pixel.npz`。特征文件只用于本地验证。
+
+```bash
+python verify_wevisone_r1.py "$CHECKPOINT" "$UPSTREAM" trial --device rpu --matting-size 448 320 --export-pixel-inputs
+```
+
+在具备 py_rrt_engine 和 PyTorch 的 R1 环境运行以下命令。`--output-hw` 按高、宽传入。输出为 NCHW 格式的 FP32 数组。请按原图比例选档，若预处理含补边或裁剪，需要对应的逆变换。
+
+```bash
+python pixel_ref.py refs trial/forced-pixel.npz alpha.npy --output-hw 640 896
+```
+
+常驻进程可创建一个 `PixelRefs(root)`，串行调用 `decode(inputs, (height, width))`，最后在 `finally` 中调用 `close()`。首次使用某档时加载一次，后续按网格复用。独立命令每次启动会重新加载。
+
+### R1 分档复测
+
+| 特征网格（高×宽） | 输出（宽×高） | 像素阶段中位数 | 最低掩码 IoU |
+|---|---|---:|---:|
+| 20×28 | 448×320 | 345.9 ms | 98.75% |
+| 28×28 | 448×448 | 340.9 ms | 98.68% |
+| 20×28 | 896×640 | 344.2 ms | 98.77% |
+| 28×28 | 1280×720 | 352.2 ms | 98.80% |
+
+2026 年 12 月 18 日在同一进程按表中顺序切换网格。每行交替运行两组样本共 4 次，耗时取后 3 次中位数，包括输入检查、REF 执行、Alpha 读回和 CPU 缩放，不含磁盘读写。使用真实像素解码器权重和合成视觉、目标特征，与 CPU FP32 输出按 0.5 阈值比较。跨比例尺寸仅验证缩放行为。旧版固定尺寸 REF 的端到端估算见下节，不能直接当作分档版耗时。
+
+## 热态请求耗时（毫秒，旧版固定尺寸 REF）
 
 2026 年 12 月 18 日在 R1 八核上复测。每种配置、每个场景预热 1 次，再测 3 次，表中各列独立取中位数。检测的端到端耗时为固定序列回放实测，抠图的端到端耗时为分段估算，以 ≈ 标注。
 

@@ -1,4 +1,4 @@
-"""Export the fixed WeVisOne 2B pixel decoder with known-weight CPU references."""
+"""Export a static grid of the WeVisOne 2B pixel decoder with known-weight CPU references."""
 import argparse
 from collections import Counter
 import hashlib
@@ -8,14 +8,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import torch
-import torch.nn.functional as F
 from wevisone_vl.config import Qwen3VLSegConfig
 from wevisone_vl.mask_decoder import WeVisOneMaskDecoder
 
 INPUT_NAMES = ("rgb", "vit_5", "vit_11", "vit_17", "vit_23", "obj", "box")
 SIDE_CAR_HASH = "5d42d641f5c493e1d3f48869d36f9d74ac2ba2fbd5146db8de513f19084a469f"
-GRID_HW = (20, 28)
-ALPHA_HW = (320, 448)
+NATIVE_HW = (1024, 1024)
 
 
 class PixelExport(torch.nn.Module):
@@ -25,15 +23,14 @@ class PixelExport(torch.nn.Module):
 
     def forward(self, rgb, level_5, level_11, level_17, level_23, obj, box):
         levels = [level_5, level_11, level_17, level_23]
-        logits = self.decoder(rgb, levels, obj, box, GRID_HW)["mask_logits"]
-        return F.interpolate(logits[:, None].sigmoid(), size=ALPHA_HW,
-                             mode="bilinear", align_corners=False)
+        logits = self.decoder(rgb, levels, obj, box, tuple(level_5.shape[-2:]))["mask_logits"]
+        return logits[:, None].sigmoid()
 
 
-def make_inputs(image, seed, bbox):
+def make_inputs(image, grid_hw, seed, bbox):
     g = torch.Generator().manual_seed(seed)
     rgb = torch.from_numpy(np.array(image)).permute(2, 0, 1)[None].contiguous().float().div_(255)
-    levels = [torch.randn((1, 1024, *GRID_HW), generator=g) * 0.25 for _ in range(4)]
+    levels = [torch.randn((1, 1024, *grid_hw), generator=g) * 0.25 for _ in range(4)]
     obj = torch.randn((1, 2048), generator=g) * 0.25
     box = torch.tensor([bbox], dtype=torch.float32)
     return (rgb, *levels, obj, box)
@@ -52,7 +49,10 @@ def main():
     parser.add_argument("sidecar", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--grid", type=int, nargs=2, metavar=("H", "W"), default=(20, 28))
     args = parser.parse_args()
+    if any(n <= 0 or n % 2 for n in args.grid):
+        parser.error("pre-merge grid dimensions must be positive and even")
     assert digest(args.sidecar) == SIDE_CAR_HASH
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(8)
@@ -65,13 +65,14 @@ def main():
     decoder.load_state_dict(state["state_dict"], strict=True)
     net = PixelExport(decoder).eval()
 
-    image = Image.open(args.image).convert("RGB").resize((448, 320), Image.Resampling.BICUBIC)
+    image = Image.open(args.image).convert("RGB").resize(
+        (args.grid[1] * 16, args.grid[0] * 16), Image.Resampling.BICUBIC)
     image = image.resize((1024, 1024), Image.Resampling.BICUBIC)
-    cases = [make_inputs(image, 17, [0.011, 0.077, 0.752, 0.999]),
-             make_inputs(image, 23, [0.032, 0.106, 0.705, 0.982])]
+    cases = [make_inputs(image, args.grid, 17, [0.011, 0.077, 0.752, 0.999]),
+             make_inputs(image, args.grid, 23, [0.032, 0.106, 0.705, 0.982])]
     for index, inputs in enumerate(cases):
         alpha = net(*inputs)
-        assert tuple(alpha.shape) == (1, 1, *ALPHA_HW) and torch.isfinite(alpha).all()
+        assert tuple(alpha.shape) == (1, 1, *NATIVE_HW) and torch.isfinite(alpha).all()
         np.savez(args.output / f"inputs-{index}.npz",
                  **{name: item.numpy() for name, item in zip(INPUT_NAMES, inputs, strict=True)})
         np.save(args.output / f"alpha-cpu-{index}.npy", alpha.numpy())

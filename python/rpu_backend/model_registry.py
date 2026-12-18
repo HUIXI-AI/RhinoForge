@@ -30,6 +30,7 @@ MODELS: Dict[str, str] = {
     "qwen3_5-9b": "Qwen3.5-9B",      # GQA-GDN 16/32 + untied lm_head
     # Exact 35B-A3B TP8 controlled bundle. The adapter additionally validates
     # the complete mixed-E4M3 inventory before materializing model weights.
+    "qwen4-35b-a3b-rtn-g128": "Qwen4-35B-A3B-rtn-g128",
     "qwen3_5-35b-a3b-mixed": "Qwen3.5-35B-A3B-rpu-fp8-mixed",
     # Routed-only RTN G128; public examples may override the checkpoint with
     # --model PATH. The alias does not certify the current main runtime.

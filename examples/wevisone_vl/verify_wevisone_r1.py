@@ -195,11 +195,18 @@ def main():
     parser.add_argument("--device", choices=["cpu", "rpu"], required=True)
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--optimized", action="store_true")
-    parser.add_argument("--text-w8", action="store_true",
-                        help="Quantize the 28 text layers on load, retaining FP16 vision and lm_head")
+    text = parser.add_mutually_exclusive_group()
+    text.add_argument("--text-w4", action="store_true", help="Use grouped INT4 text with INT8 head")
+    text.add_argument("--text-w8", action="store_true",
+                        help="Quantize the 28 text layers on load, retaining FP16 vision")
+    parser.add_argument("--head-w8", action="store_true",
+                        help="Also quantize the padded output projection with --text-w8")
     args = parser.parse_args()
-    if args.text_w8 and args.device != "rpu":
-        parser.error("--text-w8 requires RPU")
+    args.head_w8 = args.head_w8 or args.text_w4
+    if args.head_w8 and not (args.text_w8 or args.text_w4):
+        parser.error("--head-w8 requires --text-w8 or --text-w4")
+    if (args.text_w8 or args.text_w4) and args.device != "rpu":
+        parser.error("Quantized text requires RPU")
     if args.optimized and (args.device != "rpu" or args.synthetic):
         parser.error("--optimized requires the original weights on RPU")
     args.output.mkdir(exist_ok=False)
@@ -239,8 +246,10 @@ def main():
                 model.generation_config = GenerationConfig.from_pretrained(
                     args.checkpoint, local_files_only=True)
                 model._rpu_requested_max_seq_len = CAPACITY
-                model = Qwen3VLAdapter(model).to_rpu(wevisone_text_w8=args.text_w8)
-        elif args.text_w8:
+                model = Qwen3VLAdapter(model).to_rpu(
+                    wevisone_text_w8=args.text_w8, wevisone_text_w4=args.text_w4,
+                    wevisone_head_w8=args.head_w8)
+        elif args.text_w8 or args.text_w4:
             from rpu_backend.adapters.qwen3_vl import Qwen3VLAdapter
 
             with torch.inference_mode(False):
@@ -249,7 +258,9 @@ def main():
                 model._rpu_requested_max_seq_len = CAPACITY
                 if args.optimized:
                     model._rpu_execution = {"vision": {"rpu_mergers": True}}
-                model = Qwen3VLAdapter(model.eval()).to_rpu(wevisone_text_w8=True)
+                model = Qwen3VLAdapter(model.eval()).to_rpu(
+                    wevisone_text_w8=args.text_w8, wevisone_text_w4=args.text_w4,
+                    wevisone_head_w8=args.head_w8)
         else:
             # Checked replay requires versioned weight owners.
             with torch.inference_mode(False):
@@ -269,7 +280,7 @@ def main():
     mask_decoder = build_mask_decoder_from_qwen(model, cfg).cpu().eval()
     mask_decoder.load_state_dict(sidecar["state_dict"], strict=True)
     summary = {"device": args.device, "synthetic": args.synthetic, "optimized": args.optimized,
-               "text_w8": args.text_w8,
+               "text_w8": args.text_w8, "text_w4": args.text_w4, "head_w8": args.head_w8,
                "load_s": time.perf_counter() - start}
     print(json.dumps(summary), flush=True)
     images = args.upstream / "demo" / "examples" / "images"

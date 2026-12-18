@@ -232,7 +232,7 @@ def load_qwen3_vl_runtime_imagetext(
 @torch.inference_mode(False)
 def _move_materialized_runtime_decoder_for_rpu(model) -> None:
     """Use existing banks; packed W4 copies without another swizzle. Head stays CPU."""
-    from .load import _allocate_decoder_projection_views, _move_materialized_decoder_for_rpu
+    from .load import _move_materialized_decoder_for_rpu
     if vars(model).get("_rpu_swizzle_started") is not True:
         raise RuntimeError("runtime decoder migration requires adapter ownership/poison first")
     if not _validate_qwen3_vl_runtime_model(model):
@@ -244,6 +244,12 @@ def _move_materialized_runtime_decoder_for_rpu(model) -> None:
         else:
             _move_materialized_decoder_for_rpu(model, dtype=torch.int8)
         return
+    _move_packed_w4_decoder_for_rpu(model, per_layer=per_layer)
+
+
+def _move_packed_w4_decoder_for_rpu(model, *, per_layer):
+    from .load import _allocate_decoder_projection_views
+
     names = tuple(tuple(f"model.language_model.layers.{i}.{role}.weight" for role, _ in _ROLES)
                   for i in range(len(model.model.language_model.layers)))
     views = (None if per_layer else

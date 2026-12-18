@@ -39,6 +39,11 @@ BUILTIN_ADAPTERS = (
         "Qwen3_5MoeAdapter",
     ),
     (
+        "Qwen4MoeForConditionalGeneration",
+        "rpu_backend.adapters.qwen4_moe",
+        "Qwen4MoeAdapter",
+    ),
+    (
         "Qwen3VLForConditionalGeneration",
         "rpu_backend.adapters.qwen3_vl",
         "Qwen3VLAdapter",

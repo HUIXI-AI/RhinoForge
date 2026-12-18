@@ -14,6 +14,9 @@ _BUILTIN_ROUTES = {
     "Qwen3_5ForConditionalGeneration": (
         "use RPUModelForConditionalGeneration.from_pretrained(...)"
     ),
+    "Qwen4MoeForConditionalGeneration": (
+        "use RPUModelForConditionalGeneration.from_pretrained(...)"
+    ),
     "Qwen3VLForConditionalGeneration": (
         "use RPUModelForConditionalGeneration.from_pretrained(...)"
     ),

@@ -7,11 +7,15 @@ ConditionalGeneration model cannot be live on device simultaneously.
 
 Supported: `Qwen3VLForConditionalGeneration`, `Qwen3_5ForConditionalGeneration`,
 and exact `Qwen3_5MoeForConditionalGeneration` 35B-A3B TP8 profiles
-(mixed-E4M3, routed RTN G128, or official GPTQ G128).
+(mixed-E4M3, routed RTN G128, or official GPTQ G128). Qwen4MoeForConditionalGeneration supports the
+local RTN G128 text profile with the matching native runtime.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from transformers import AutoConfig, AutoModelForImageTextToText
@@ -23,6 +27,20 @@ from rpu_backend.api.errors import (
 from rpu_backend.api._execution import normalize_rpu_execution
 from rpu_backend.api._loading import resolve_config_architecture, resolve_loader_device
 from rpu_backend.runtime.registry import get_adapter
+
+
+def _local_qwen4_config(source, options):
+    # Pinned Transformers versions predate Qwen4. The local converted profile
+    # has its own exact config/index check and never imports checkpoint code.
+    if options.get("subfolder") or not isinstance(source, (str, Path)):
+        return None
+    path = Path(source) / "config.json"
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_bytes())
+    if isinstance(data, dict) and data.get("architectures") == ["Qwen4MoeForConditionalGeneration"]:
+        return SimpleNamespace(**data)
+    return None
 
 
 class RPUModelForConditionalGeneration:
@@ -59,6 +77,7 @@ class RPUModelForConditionalGeneration:
         "Qwen3VLForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     })
 
     @classmethod
@@ -125,7 +144,9 @@ class RPUModelForConditionalGeneration:
         }
         cfg_kwargs = {k: v for k, v in hf_kwargs.items() if k in _CONFIG_KWARGS}
         try:
-            config = AutoConfig.from_pretrained(hf_repo_or_path, **cfg_kwargs)
+            config = _local_qwen4_config(hf_repo_or_path, cfg_kwargs)
+            if config is None:
+                config = AutoConfig.from_pretrained(hf_repo_or_path, **cfg_kwargs)
         except (OSError, ValueError) as e:
             raise UnsupportedModelError(
                 f"Could not load HF config for {hf_repo_or_path!r}: "

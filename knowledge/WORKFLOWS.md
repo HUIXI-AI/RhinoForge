@@ -15,6 +15,7 @@ For build-version mismatches, compare the installed Launch package with
 `release/runtime-dependencies.json`. RhinoForge's development version does not
 determine the Launch version. Preserve exact dependency and capability checks;
 see the [release policy](../docs/release_policy.md).
+For [Qwen4 text inference](../examples/internal/qwen4/README.md), use the isolated R14 build with Launch 1.3 and its matching operator library. Keep the default runtime for other models.
 
 For a clean installation, use the [unified installation and development guide](../docs/getting_started.md):
 install Miniconda3, create one `RHINOFORGE_ENV`, and keep it for source, editable

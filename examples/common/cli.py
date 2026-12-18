@@ -21,15 +21,17 @@ def main(argv=None, *, keep_logging_until_exit=False) -> int:
     parser.add_argument("--profile", action="store_true",
                         help="Collect an additional diagnostic profile when supported.")
     parser.add_argument("--model", type=Path,
-                        help="Override a Qwen3.5 MoE checkpoint path; its profile remains validated.")
+                        help="Override a Qwen4 or Qwen3.5 MoE checkpoint path; its profile remains validated.")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config.expanduser().resolve())
-        if args.model is not None:
+        if "qwen4" in config and args.model is not None:
+            config["input"]["checkpoint"] = str(args.model.expanduser().resolve())
+        elif args.model is not None:
             profile = example_profiles().get(config.get("example", {}).get("profile_id"), {})
             if (config.get("example", {}).get("target") not in {"qwen3_5", "qwen3_5_vision"}
                     or profile.get("family") != "qwen3-5-moe"):
-                raise ConfigError("--model is currently supported only by Qwen3.5 MoE text/image profiles")
+                raise ConfigError("--model is currently supported only by Qwen4 text and Qwen3.5 MoE text/image profiles")
             config["_model_override"] = str(args.model.expanduser().resolve())
         if "env" in config:
             raise ConfigError(
@@ -49,6 +51,9 @@ def main(argv=None, *, keep_logging_until_exit=False) -> int:
 
 def _dispatch(config, args):
     from examples.common.logging import configuration_checked
+    if "qwen4" in config:
+        from examples.internal.qwen4.targets import dispatch_dedicated
+        return dispatch_dedicated(config, args, configuration_checked, ConfigError)
     if "qwen3_asr" in config or "qwen3_tts" in config:
         from examples.runners.qwen3_audio.runner import validate_example_config, run_example_config
         try:

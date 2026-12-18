@@ -18,6 +18,7 @@ name alone does not specify its checkpoint, precision or supported shapes.
 | Qwen3 / Llama | `RPUModelForCausalLM`; [Qwen3](../examples/configs/qwen3/README.md), [Llama](../examples/configs/llama/README.md) | Tokens and matching KV cache |
 | Qwen3-VL | `RPUModelForConditionalGeneration`; [guide](../examples/configs/qwen3_vl/README.md) | Text, images and processor-produced positions/grid metadata |
 | Qwen3.5 dense / MoE | `RPUModelForConditionalGeneration`; [guide](../examples/configs/qwen3_5/README.md) | Text or image/text; matching dense or MoE cache and checkpoint recipe |
+| Qwen4-35B-A3B (experimental) | `RPUModelForConditionalGeneration` with [R14 build and checkpoint](../examples/internal/qwen4/README.md) | TP8, batch 1, text only, RTN G128, greedy decode |
 | Gemma4 | `Gemma4Adapter`; [guide](../examples/configs/gemma4/README.md) | E4B Instruct text generation; CPU frontend and device decoder |
 | DINOv3 | `DINOv3Adapter`; [guide](../examples/configs/dinov3/README.md) | Preprocessed images |
 | Pi0.5 | `Pi05Policy`; [guide](../examples/configs/pi05/README.md) | Checkpoint-compatible observations; optional explicit action noise |

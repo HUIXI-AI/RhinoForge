@@ -632,6 +632,13 @@ def load_config(path: Path) -> dict:
         cpu_runtime().resolve_cpu_threads(config)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
+    if "qwen4" in config:
+        from examples.internal.qwen4.targets import validate_dedicated
+        try:
+            validate_dedicated(config)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        return config
     if "qwen3_asr" in config or "qwen3_tts" in config:
         from examples.runners.qwen3_audio.runner import validate_example_config, resolve_paths
         try:

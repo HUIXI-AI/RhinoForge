@@ -2,14 +2,14 @@
 from copy import copy
 
 import torch
-from torch.nn import functional as F
+
+from scripts.qwen_drive.voxel_pool import voxel_tables
 
 
 INPUT_NAMES = ("vit", "llm", "voxel_points_i32", "voxel_sources_i32", "voxel_destinations_i32",
                "getitem_128_i32", "ref_xy", "visible", "camera_count")
 BEV_GRID = 200
-VOXEL_CAPACITY = 983040
-QUERY_CAPACITY = 7501
+QUERY_CAPACITY = 7680
 
 
 def geometry_inputs(bev):
@@ -26,12 +26,6 @@ def geometry_inputs(bev):
         return arrays
 
     return prepare
-
-
-def bounded(values, size, fill):
-    if values.numel() > size:
-        raise ValueError(f"geometry needs {values.numel()} entries, REF supports {size}")
-    return F.pad(values.to(torch.int32), (0, size - values.numel()), value=fill)
 
 
 @torch.no_grad()
@@ -76,7 +70,6 @@ def geometry(bev, meta):
     samples[~valid_queries] = 0
     if not torch.isfinite(samples).all():
         raise ValueError("non-finite camera projections")
-    # Out-of-profile depth samples select an extra zero row, never a real voxel weight.
-    return (bounded(points, VOXEL_CAPACITY, 8 * 118 * pixels), bounded(sources, VOXEL_CAPACITY, 0),
-            bounded(dest, VOXEL_CAPACITY, 0), indices.int(), samples,
+    tables = voxel_tables(points.numpy(), sources.numpy(), dest.numpy())
+    return (*map(torch.from_numpy, tables), indices.int(), samples,
             valid_queries[None, :, :, None].float(), visible.sum(0).clamp_min(1)[None, :, None].float())

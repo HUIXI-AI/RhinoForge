@@ -530,13 +530,20 @@ def test_drive_single_bev_ref_rejects_empty_occupancy():
 
 
 def test_bev_geometry_padding_and_capacity():
-    from examples.runners.qwen_drive_geometry import bounded, geometry
+    import numpy as np
+    from examples.runners.qwen_drive_geometry import geometry
+    from scripts.qwen_drive.voxel_pool import BUCKET_ROWS, voxel_tables
 
-    x = torch.tensor([12, 3])
-    assert bounded(x, 4, 99).tolist() == [12, 3, 99, 99]
-    assert bounded(x, 2, 99).dtype == torch.int32
-    with pytest.raises(ValueError, match="REF supports"):
-        bounded(x, 1, 99)
+    points, sources, rows = voxel_tables(np.array([0, 1, 1792]), np.array([0, 1, 0]), np.array([5, 6, 6]))
+    assert rows[[5, 6, 7]].tolist() == [0, BUCKET_ROWS[0], sum(BUCKET_ROWS) - 1]
+    assert (points[0], sources[0]) == (0, 0)  # A real sample at depth index zero.
+    assert (points[-1], sources[-1]) == (0, 1)  # In-range padding for an empty voxel.
+    start = BUCKET_ROWS[0]
+    assert points[start:start + 2].tolist() == [1, 1792]
+    assert sources[start:start + 2].tolist() == [1, 0]
+    too_many = np.zeros((1 << (len(BUCKET_ROWS) - 1)) + 1, np.int32)
+    with pytest.raises(ValueError, match="exceeds"):
+        voxel_tables(too_many, too_many, too_many)
     with pytest.raises(ValueError, match="eight nuPlan"):
         geometry(None, {"dataset_type": "nuplan", "cam_order": list(range(6))})
 

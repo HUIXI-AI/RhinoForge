@@ -188,18 +188,18 @@ DDR 计数器可用时采集同一窗口的读写增量，记录并发业务和�
 
 八相机主干约 1,527.29 ms，感知头含后处理 802.87 ms。继续以固定样例的 `bev-fast-100-100-o2-tile0.ref` 为端到端对照。动态几何单 REF 单独验证，暂不替换基线。
 
-**先支持不同相机标定。** [动态几何输入](../examples/runners/qwen_drive_geometry.py)使用 nuPlan 八相机、896×512 和原始 200×200 内部网格。每帧输入两份 FP16 特征，以及三张体素索引表、可见查询索引、采样坐标、有效掩码、相机计数。后七项按标定和相机顺序在 CPU 生成并缓存。每帧最多 983,040 个有效体素映射，每相机最多 7,501 个可见查询。空位以零深度或掩码消除贡献，超出容量拒绝执行。
+**先支持不同相机标定。** [动态几何输入](../examples/runners/qwen_drive_geometry.py)使用 nuPlan 八相机、896×512 和原始 200×200 内部网格。每帧输入两份 FP16 特征，以及三张体素索引表、可见查询索引、采样坐标、有效掩码、相机计数。后七项按标定和相机顺序在 CPU 生成并缓存。每相机支持最多 7,680 个可见查询。体素按贡献点数分组，CPU 生成深度点、像素和体素到分组行的映射。REF 在 RPU 上按组采样、加权求和，再映射回 640,000 个体素。深度点 0 与像素 1 的组合只用于填充，两个索引均在有效范围内，REF 将其贡献置零。各组有固定容量，超限时报告错误。[分组容量](../scripts/qwen_drive/voxel_pool.py)
 
-先用交付包的 `conversion/export.sh` 生成布局改写后的 ONNX。将 `models` 指向该目录，在同一目录生成[动态 ONNX](../scripts/qwen_drive/dynamic_bev.py)，保留外部权重文件。在交付包对应的编译环境执行[编译脚本](../scripts/qwen_drive/compile_dynamic_bev.py)，当前 O2 和 O0 结果都需先通过 NaN 检查。运行时沿用第 3 节的 `common`，动态 REF 通过板端精度验证后再接入 `BEV_DYNAMIC_REF`。
+使用 200×200 复现材料中的 `models/bev-whole-reductions.onnx` 和同目录外部权重 `bev-planar-conv2d.onnx.data`。将 `models` 设为该目录，在 `20261218rc1` 环境中转换和编译。下方命令中的 `BEV_DYNAMIC_REF` 指向新生成的九输入 REF。11B 感知头板测结果见[动态 REF 回放](qwen_drive_inference_latency.zh.md#动态标定-bev-单-ref-回放)。
 
 ```bash
-python scripts/qwen_drive/dynamic_bev.py "$models/bev-fast-100-100.onnx" "$models/dyn-shared.onnx"
+python scripts/qwen_drive/dynamic_bev.py "$models/bev-whole-reductions.onnx" "$models/dyn-shared.onnx"
 python scripts/qwen_drive/compile_dynamic_bev.py "$models/dyn-shared.onnx"
 python -m examples.runners.qwen_drive "${common[@]}" --task bev --frame 6e1c5b330852568d \
   --ref-resident --bev-dynamic-ref "$BEV_DYNAMIC_REF"
 ```
 
-**再验证设备直连。** 分支使用常规拷贝。[感知头回放](qwen_drive_inference_latency.zh.md#动态标定-bev-单-ref-回放)测得的 17.51 ms 差值包含几何表复用。直连在反复装卸引擎时出现非有限输出、进程崩溃和测试库页缓存校验异常，尚未定位，禁止在共享板卡复跑该实验。先在隔离环境核查原生缓冲对照、映射解除和生产者生命周期，再验证标定与特征交替切换、销毁重建及完整帧耗时。
+**再验证设备直连。** 分支使用常规拷贝。直连在反复装卸引擎时出现非有限输出、进程崩溃和测试库页缓存校验异常，尚未定位，禁止在共享板卡复跑该实验。先在隔离环境核查原生缓冲对照、映射解除和生产者生命周期，再验证标定与特征交替切换、销毁重建及完整帧耗时。
 
 **最后按算子实测决定迁移。** 逐算子采集使用同一组九输入和目标机版 `rhino-execute --hardware-perf --perf`。驱动 1.0.1 与本次 0.10 运行库组合缺少任务级完成信息，旧工具时间线也缺失开始事件。暂不据此拆图。拿到起止事件完整的时间线后，按体素汇聚、注意力、卷积和占用解码统计关键路径耗时，扣除拆图新增的同步、读写和布局转换，再决定是否迁移到原生实现。
 

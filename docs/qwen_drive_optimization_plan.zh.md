@@ -188,9 +188,9 @@ DDR 计数器可用时采集同一窗口的读写增量，记录并发业务和�
 
 八相机主干约 1,527.29 ms，感知头含后处理 802.87 ms。继续以固定样例的 `bev-fast-100-100-o2-tile0.ref` 为端到端对照。动态几何单 REF 单独验证，暂不替换基线。
 
-**先支持不同相机标定。** [动态几何输入](../examples/runners/qwen_drive_geometry.py)沿用 nuPlan 八相机、896×512、100×100 内部网格。每帧输入两份 FP16 特征，以及三张体素索引表、可见查询索引、采样坐标、有效掩码、相机计数。后七项按标定和相机顺序在 CPU 生成并缓存。每帧最多 983,040 个有效体素映射，每相机最多 1,920 个可见查询。空位以零深度或掩码消除贡献，超出容量拒绝执行。六相机和原生 200×200 需要单独编译。
+**先支持不同相机标定。** [动态几何输入](../examples/runners/qwen_drive_geometry.py)使用 nuPlan 八相机、896×512 和原始 200×200 内部网格。每帧输入两份 FP16 特征，以及三张体素索引表、可见查询索引、采样坐标、有效掩码、相机计数。后七项按标定和相机顺序在 CPU 生成并缓存。每帧最多 983,040 个有效体素映射，每相机最多 7,501 个可见查询。空位以零深度或掩码消除贡献，超出容量拒绝执行。
 
-先用交付包的 `conversion/export.sh` 生成布局改写后的 ONNX。将 `models` 指向该目录，在同一目录生成[动态 ONNX](../scripts/qwen_drive/dynamic_bev.py)，保留外部权重文件。在交付包对应的编译环境执行[编译脚本](../scripts/qwen_drive/compile_dynamic_bev.py)，整体 O2，分块融合 O0。运行时沿用第 3 节的 `common`，将 `BEV_DYNAMIC_REF` 指向板上的 `dyn-shared.ref`。
+先用交付包的 `conversion/export.sh` 生成布局改写后的 ONNX。将 `models` 指向该目录，在同一目录生成[动态 ONNX](../scripts/qwen_drive/dynamic_bev.py)，保留外部权重文件。在交付包对应的编译环境执行[编译脚本](../scripts/qwen_drive/compile_dynamic_bev.py)，当前 O2 和 O0 结果都需先通过 NaN 检查。运行时沿用第 3 节的 `common`，动态 REF 通过板端精度验证后再接入 `BEV_DYNAMIC_REF`。
 
 ```bash
 python scripts/qwen_drive/dynamic_bev.py "$models/bev-fast-100-100.onnx" "$models/dyn-shared.onnx"

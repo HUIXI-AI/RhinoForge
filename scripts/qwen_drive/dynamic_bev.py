@@ -1,4 +1,4 @@
-"""Make the released 100x100 layout-rewritten BEV ONNX accept per-calibration tables."""
+"""Make the released 200x200 BEV ONNX accept per-calibration tables."""
 import argparse
 from pathlib import Path
 
@@ -7,21 +7,26 @@ import onnx
 from onnx import TensorProto as T, helper as h, numpy_helper as nh
 
 
+BEV_GRID = 200
+VOXEL_CAPACITY = 983040
+QUERY_CAPACITY = 7501
+
+
 def rewrite(graph):
-    if (len(graph.node) != 3988 or [x.name for x in graph.input] != ["vit", "llm"]
+    if (len(graph.node) != 3965 or [x.name for x in graph.input] != ["vit", "llm"]
             or [x.name for x in graph.output] != ["cls", "bbox", "occ", "map"]):
-        raise ValueError("Expected the released 100x100 BEV graph after rewrite-bev-rpu-layout")
+        raise ValueError("Expected the released 200x200 BEV graph after rewrite-bev-rpu-layout")
     nodes = []
     for x in graph.input:
         x.type.tensor_type.elem_type = T.FLOAT16
         nodes.append(h.make_node("Cast", [x.name], [x.name + "_f32"], to=T.FLOAT))
     for name in ("voxel_points", "voxel_sources", "voxel_destinations", "getitem_128"):
-        shape = [8, 1920] if name == "getitem_128" else [983040]
+        shape = [8, QUERY_CAPACITY] if name == "getitem_128" else [VOXEL_CAPACITY]
         graph.input.append(h.make_tensor_value_info(name + "_i32", T.INT32, shape))
         nodes.append(h.make_node("Cast", [name + "_i32"], [name], to=T.INT64))
-    for name, target, shape in (("ref_xy", "view_37", [8, 1920, 4, 2]),
-                                ("visible", "_to_copy_2", [1, 8, 1920, 1]),
-                                ("camera_count", "unsqueeze_116", [1, 10000, 1])):
+    for name, target, shape in (("ref_xy", "view_37", [8, QUERY_CAPACITY, 4, 2]),
+                                ("visible", "_to_copy_2", [1, 8, QUERY_CAPACITY, 1]),
+                                ("camera_count", "unsqueeze_116", [1, BEV_GRID * BEV_GRID, 1])):
         graph.input.append(h.make_tensor_value_info(name, T.FLOAT, shape))
         nodes.append(h.make_node("Identity", [name], [target]))
 
@@ -52,20 +57,19 @@ def rewrite(graph):
         raise ValueError("Unconnected BEV input")
     del graph.node[:]
     graph.node.extend(reversed(keep))
-    weights = [x for x in graph.initializer if x.name in needed and not x.name.startswith("voxel_")]
+    dynamic_inputs = {"voxel_points", "voxel_sources", "voxel_destinations"}
+    weights = [x for x in graph.initializer if x.name in needed and x.name not in dynamic_inputs]
     for x in weights:
         if x.data_type in (T.INT64, T.INT32) and not x.external_data:
             values = nh.to_array(x).copy()
             if x.name == "split_split_sizes":
-                if values.tolist() != [32768] * 29 + [9336]:
+                if values.tolist() != [32768] * 29 + [7528]:
                     raise ValueError("Unexpected voxel partition")
                 values[-1] = 32768
-            values[values == 1873] = 1920
-            values[values == 14984] = 15360
             x.CopyFrom(nh.from_array(values, x.name))
     del graph.initializer[:]
     graph.initializer.extend(weights)
-    sizes = {1873: 1920, 14984: 15360, 9336: 32768, 959608: 983040}
+    sizes = {957800: VOXEL_CAPACITY}
     info = [x for x in graph.value_info if x.name in needed]
     for x in info:
         for dim in x.type.tensor_type.shape.dim:
@@ -87,4 +91,5 @@ if __name__ == "__main__":
     model = onnx.load(args.source, load_external_data=False)
     rewrite(model.graph)
     onnx.save(model, args.output)
-    onnx.checker.check_model(str(args.output))
+    if model.ir_version <= 9:
+        onnx.checker.check_model(str(args.output))

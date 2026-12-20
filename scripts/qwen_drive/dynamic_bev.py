@@ -103,6 +103,8 @@ def rewrite(graph):
     if any(x.name not in needed for x in graph.input):
         raise ValueError("Unconnected BEV input")
     weights = [x for x in graph.initializer if x.name in needed]
+    if not any(x.name == "voxel_pool_zero" for x in weights):
+        weights.append(h.make_tensor("voxel_pool_zero", T.FLOAT, [], [0.0]))
     query_sizes = {7501: QUERY_CAPACITY, 60008: 8 * QUERY_CAPACITY}
     shape_inputs = {node.input[1] for node in keep if node.op_type in ("Expand", "Reshape")}
     for x in weights:
@@ -130,5 +132,4 @@ if __name__ == "__main__":
     model = onnx.load(args.source, load_external_data=False)
     rewrite(model.graph)
     onnx.save(model, args.output)
-    if model.ir_version <= 9:
-        onnx.checker.check_model(str(args.output))
+    onnx.checker.check_model(str(args.output))

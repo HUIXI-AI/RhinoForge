@@ -190,7 +190,7 @@ DDR 计数器可用时采集同一窗口的读写增量，记录并发业务和�
 
 **先支持不同相机标定。** [动态几何输入](../examples/runners/qwen_drive_geometry.py)使用 nuPlan 八相机、896×512 和原始 200×200 内部网格。每帧输入两份 FP16 特征，以及三张体素索引表、可见查询索引、采样坐标、有效掩码、相机计数。后七项按标定和相机顺序在 CPU 生成并缓存。每相机支持最多 7,680 个可见查询。体素按贡献点数分组，CPU 生成深度点、像素和体素到分组行的映射。REF 在 RPU 上按组采样、加权求和，再映射回 640,000 个体素。深度点 0 与像素 1 的组合只用于填充，两个索引均在有效范围内，REF 将其贡献置零。各组有固定容量，超限时报告错误。[分组容量](../scripts/qwen_drive/voxel_pool.py)
 
-使用 200×200 复现材料中的 `models/bev-whole-reductions.onnx` 和同目录外部权重 `bev-planar-conv2d.onnx.data`。将 `models` 设为该目录，在 `20261218rc1` 环境中转换和编译。下方命令中的 `BEV_DYNAMIC_REF` 指向新生成的九输入 REF。11B 感知头板测结果见[动态 REF 回放](qwen_drive_inference_latency.zh.md#动态标定-bev-单-ref-回放)。
+使用 200×200 复现材料中的 `models/bev-whole-reductions.onnx` 和同目录外部权重 `bev-planar-conv2d.onnx.data`。将 `models` 设为该目录，在 `20261218rc1` 环境中转换和编译。下方命令中的 `BEV_DYNAMIC_REF` 指向新生成的九输入 REF。08H 感知头板测结果见[动态 REF 回放](qwen_drive_inference_latency.zh.md#动态标定-bev-单-ref-回放)。
 
 ```bash
 python scripts/qwen_drive/dynamic_bev.py "$models/bev-whole-reductions.onnx" "$models/dyn-shared.onnx"

@@ -1,5 +1,10 @@
 # 外部运行时资产
 
+Qwen4 使用显式启用的独立构建配置 `RHINOFORGE_BUILD_QWEN4=ON`，配套 R45 SDK 包提供
+Launch 1.3 头文件、动态库、CMake 配置和统一算子，包内不含预编译后端。公开源码的编译、
+执行方式见 [Qwen4 示例](../examples/internal/qwen4/README.md)。其他模型继续使用下述
+默认 Launch 1.2 包和原依赖清单。两种后端须使用独立构建目录和进程。
+
 简体中文 | [English](runtime_assets.md)
 
 RhinoForge 源码和 wheel 不包含 Rhino Launch 二进制、主算子资产与扩展算子资产、板卡 SDK 或

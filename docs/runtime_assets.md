@@ -1,5 +1,12 @@
 # External runtime assets
 
+Qwen4 has an explicit, separate build profile: `RHINOFORGE_BUILD_QWEN4=ON`.
+It uses the Qwen4 R45 SDK package with Launch 1.3 headers/libraries and the unified
+operator asset, and compiles its backend from public source. The package contains
+no prebuilt backend. See [Qwen4 build and execution](../examples/internal/qwen4/README.md).
+All other models keep the default Launch 1.2 package and dependency lock below;
+use separate build directories and processes for the two backends.
+
 [简体中文](runtime_assets.zh.md) | English
 
 RhinoForge source and wheels do not contain Rhino Launch binaries, the external

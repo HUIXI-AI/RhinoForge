@@ -15,7 +15,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAX_TRACKED_BYTES = 1_000_000
 
 # Runtime packages and generated reports are distributed outside Git.
-ALLOWED: set[str] = set()
+ALLOWED: set[str] = {
+    # Compiled host tile-selection tables preserve the R45 precision/dispatch
+    # choices. This is production source data, not a checkpoint or test report.
+    "src/qwen4_runtime/ops/rpu_linear_tiling_data.h",
+}
 
 
 def oversized(entries: "list[tuple[str, int]]") -> "list[tuple[str, int]]":

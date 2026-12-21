@@ -27,6 +27,11 @@ execute_process(
 )
 set(CMAKE_PREFIX_PATH ${TORCH_CMAKE_PREFIX} ${CMAKE_PREFIX_PATH})
 find_package(Torch REQUIRED)
+option(RHINOFORGE_BUILD_QWEN4 "Build the isolated Qwen4 Launch 1.3 backend" OFF)
+if(RHINOFORGE_BUILD_QWEN4)
+    add_subdirectory(src/qwen4_runtime)
+    return()
+endif()
 find_package(rhino_launch ${RHINOFORGE_LAUNCH_CMAKE_VERSION} EXACT CONFIG REQUIRED)
 if(NOT "${RHINO_LAUNCH_RELEASE_VERSION}" STREQUAL "${RHINOFORGE_LAUNCH_RELEASE_VERSION}" OR
    NOT "${RHINO_LAUNCH_ABI_VERSION}" STREQUAL "${RHINOFORGE_LAUNCH_ABI_VERSION}")

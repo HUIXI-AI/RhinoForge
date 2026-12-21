@@ -1,5 +1,15 @@
 # Runtime configuration
 
+The opt-in Qwen4 R45 backend has a separate Launch 1.3 runtime. These additional
+controls apply only to that backend; the default Launch 1.2 build is unchanged.
+
+| Variable | Default / accepted values | Scope and effect |
+|---|---|---|
+| `RPU_CONCURRENT_SAFE_SPM` | Off; unset, empty, `0`, or `1` | Qwen4 runtime native SPM policy. Leave off for the validated exclusive TP8 process; this switch does not coordinate independent processes. |
+| `RPU_LAZY_KERNEL_CACHE` | On; unset, empty, `0`, or `1` | Sampled at native cache initialization. `0` eagerly loads operators; the default loads them on first use after inventory validation. Restart to change. |
+| `RPU_FMB_CHUNK_DIAG` | Off; any defined value enables | Emits native chunk-planning diagnostics when that planner runs; affects logging and timing. |
+| `RPU_GRAPH_NODE_HIST` | Off; any defined value enables | Emits graph node/kernel histograms during segment preparation; affects logging and timing. |
+
 [简体中文](runtime_config.zh.md) | English
 
 RhinoForge has a small set of user-facing settings and a larger set of exact

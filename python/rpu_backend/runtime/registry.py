@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import importlib.metadata
+import sys
 import threading
 import warnings as _warnings
 from types import SimpleNamespace
@@ -66,6 +67,12 @@ def get_adapter(arch_string: str):
     REG-07: message cites sorted(list_adapters()) + docs/api_reference.md#Migration.
     """
     from rpu_backend.runtime import UnsupportedModelError
+    if (getattr(sys.modules.get("rpu_backend._cpp_ext"), "runtime_profile", None) == "qwen4-r45"
+            and arch_string != "Qwen4MoeForConditionalGeneration"):
+        raise UnsupportedModelError(
+            "The qwen4-r45 backend supports Qwen4 only. Use the default Launch 1.2 "
+            "backend in a new process for other models."
+        )
     with _REGISTRY_LOCK:
         adapter = ADAPTERS.get(arch_string)
     if adapter is None:

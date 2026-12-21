@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import deque
 import logging
 import os
 from pathlib import Path
@@ -27,17 +26,24 @@ class TrackingSession:
     def __init__(self, client_id, video_size, history_frames):
         self.client_id = client_id
         self.video_size = video_size
-        self.frames = deque(maxlen=history_frames + 1)
+        self.capacity = history_frames + 1
         self.reset("")
 
     @property
     def _buffer_len(self):
-        return len(self.frames)
+        return min(self.observed, self.capacity)
+
+    @property
+    def frames(self):
+        if self._storage is None:
+            raise RuntimeError("tracking requires at least one observation")
+        start = (self.observed - self._buffer_len) % self.capacity
+        return self._storage[start:start + self._buffer_len]
 
     def reset(self, instruction):
         from lightnav.inference.vit_cache import VitTubeletCache
 
-        self.frames.clear()
+        self._storage = None
         self.observed = 0
         self.online_template = {}
         self.instruction = instruction
@@ -48,7 +54,14 @@ class TrackingSession:
     def observe(self, rgb):
         from lightnav.inference.frame_preprocessing import rgb_frame_to_model_tensor
 
-        self.frames.append(rgb_frame_to_model_tensor(rgb, self.video_size))
+        frame = rgb_frame_to_model_tensor(rgb, self.video_size)
+        if self._storage is None:
+            self._storage = frame.new_empty((2 * self.capacity - 1, *frame.shape))
+        index = self.observed % self.capacity
+        self._storage[index].copy_(frame)
+        # Mirroring keeps the chronological window contiguous across wraparound.
+        if index < self.capacity - 1:
+            self._storage[index + self.capacity].copy_(frame)
         self.observed += 1
 
 
@@ -86,12 +99,10 @@ class TrackingService:
         return elapsed_ms
 
     async def predict(self, session):
-        import torch
-
         # The device model and KV cache are shared. Run a request synchronously
         # on the server loop so a second session cannot enter it mid-inference.
         started = time.perf_counter()
-        frames = torch.stack(tuple(session.frames))
+        frames = session.frames
         if self.reuse_episode_graphs:
             text_limit = min(self.graph_cache.max_entries(), TEXT_GRAPH_ARENAS)
             # A request can capture one prefill graph and one graph per decode step.

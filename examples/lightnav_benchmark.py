@@ -492,11 +492,12 @@ def _generate_five(
                         model.model.language_model._rpu_decoder_handle, step + 1,
                     )
                 upload_started = time.perf_counter()
-                rpu_next_id = next_id.to("rpu")
+                # BF16 ranking already returns a host ID accepted by the embedding gather.
+                decode_id = next_id if bf16_logits else next_id.to("rpu")
                 upload_ms += (time.perf_counter() - upload_started) * 1000
                 model_started = time.perf_counter()
                 output = model(
-                    input_ids=rpu_next_id,
+                    input_ids=decode_id,
                     past_key_values=cache,
                     logits_to_keep=1,
                     use_cache=True,

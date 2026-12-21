@@ -516,6 +516,34 @@ def _generate_five(
     return generated, prefill_ms, decode_ms, None
 
 
+def _tracking_inputs(processor, data_processor, sample, template):
+    key = None
+    segments = sample["video_segments"]
+    if template is not None and len(segments) == 2 and not sample.get("slowfast_abs_frame_indices"):
+        history, current = segments
+        vp = processor.video_processor
+        indices = history["frame_indices"]
+        video = current["video"]
+        if (len(indices) == 8 and len(current["frame_indices"]) == 2
+                and sample.get("_skip_normalize") and data_processor.video_pool_stage == "post_vit"
+                and vp.temporal_patch_size == 2 and not vp.do_resize and not vp.do_sample_frames):
+            gh, gw = (n // vp.patch_size for n in video.shape[-2:])
+            cached = sample["_vit_cached_keys"]
+            if ((*current["frame_indices"], gh, gw) not in cached
+                    and all((a, b, gh, gw) in cached for a, b in zip(indices[::2], indices[1::2]))):
+                # Timestamps in a fixed tracking window are relative to each segment.
+                key = (sample["conversations"][0]["value"], tuple(video.shape), video.dtype,
+                       sample["video_fps"], history["pool_spatial"], history["pool_mode"])
+                if template.get("key") == key:
+                    pixels = vp(videos=[video], do_normalize=False, return_tensors="pt")
+                    return {**template["inputs"], "pixel_values_videos": pixels["pixel_values_videos"]}
+
+    inputs = data_processor.process_sample(sample, add_generation_prompt=True, validate_video_shapes=False)
+    if key is not None:
+        template.update(key=key, inputs={k: v for k, v in inputs.items() if k != "pixel_values_videos"})
+    return inputs
+
+
 def _run_request(
     model,
     processor,
@@ -532,6 +560,7 @@ def _run_request(
     prefetch_latest: bool = False,
     *,
     first_frame_id: int | None = None,
+    online_template=None,
     prefetch_first: bool = False,
     split_vision_misses: bool = False,
 ):
@@ -555,9 +584,7 @@ def _run_request(
     sample["_vit_cached_keys"] = cache.cached_keys()
     sample_ms = (time.perf_counter() - started) * 1000
     processor_started = time.perf_counter()
-    inputs = data_processor.process_sample(
-        sample, add_generation_prompt=True, validate_video_shapes=False,
-    )
+    inputs = _tracking_inputs(processor, data_processor, sample, online_template)
     processor_ms = (time.perf_counter() - processor_started) * 1000
     prepare_ms = (time.perf_counter() - started) * 1000
 

@@ -39,6 +39,7 @@ class TrackingSession:
 
         self.frames.clear()
         self.observed = 0
+        self.online_template = {}
         self.instruction = instruction
         self.vision_cache = VitTubeletCache(
             max_entries=inference.benchmark.VISION_CACHE_ENTRIES, store_device="cpu",
@@ -106,6 +107,8 @@ class TrackingService:
                 session.observed in (4, 6, 8) and session.observed <= self.history_frames
             )
             vision_options["split_vision_misses"] = True
+        if self.history_frames == 9 and session.observed > self.history_frames:
+            vision_options["online_template"] = session.online_template
         row = inference.benchmark._run_request(
             self.model, self.processor, self.data_processor, self.bundle,
             session.vision_cache, frames, len(frames) - 1, 0, session.instruction,

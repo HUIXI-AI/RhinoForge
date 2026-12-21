@@ -133,6 +133,11 @@ def test_tracking_service_slides_absolute_frame_ids_and_resets_vision(
     def run_request(_model, _processor, _data_processor, _bundle, cache, frames,
                     history, offset, instruction, _kv, *, first_frame_id, **vision_options):
         seen.append((cache, frames.tolist(), history, offset, instruction, first_frame_id))
+        template = vision_options.pop("online_template", None)
+        if len(frames) == 10:
+            assert template is session.online_template
+        else:
+            assert template is None
         startup_options.append(vision_options)
         return {"token_ids": [1, 2, 3, 4, 5]}
 
@@ -169,6 +174,45 @@ def test_tracking_service_slides_absolute_frame_ids_and_resets_vision(
         session.observe(101)
         asyncio.run(service.predict(session))
         assert len(cleared) == 1
+
+
+def test_steady_prompt_reuses_metadata_but_always_processes_new_pixels():
+    import torch
+
+    class VideoProcessor:
+        patch_size = temporal_patch_size = 2
+        do_resize = do_sample_frames = False
+
+        def __call__(self, *, videos, do_normalize, return_tensors):
+            assert not do_normalize and return_tensors == "pt"
+            return {"pixel_values_videos": videos[0].clone()}
+
+    calls = []
+
+    def process(sample, **_kwargs):
+        calls.append(sample["conversations"][0]["value"])
+        return {"input_ids": calls[-1], "pixel_values_videos": current["video"].clone()}
+
+    processor = SimpleNamespace(video_processor=VideoProcessor())
+    dp = SimpleNamespace(process_sample=process, video_pool_stage="post_vit")
+    history = {"frame_indices": list(range(8)), "pool_spatial": 2, "pool_mode": "avg"}
+    current = {"frame_indices": [8, 9], "video": torch.zeros(2, 3, 4, 4)}
+    sample = {"video_segments": [history, current], "video_fps": 4, "_skip_normalize": True,
+              "_vit_cached_keys": {(i, i + 1, 2, 2) for i in range(0, 8, 2)},
+              "conversations": [{"value": "follow A"}]}
+    template = {}
+    run = inference.benchmark._tracking_inputs
+    first = run(processor, dp, sample, template)
+    current["video"] = torch.ones_like(current["video"])
+    second = run(processor, dp, sample, template)
+    assert calls == ["follow A"] and first["input_ids"] == second["input_ids"]
+    assert torch.equal(second["pixel_values_videos"], current["video"])
+    assert not torch.equal(first["pixel_values_videos"], second["pixel_values_videos"])
+    sample["conversations"][0]["value"] = "follow B"
+    assert run(processor, dp, sample, template)["input_ids"] == "follow B"
+    sample["_vit_cached_keys"].clear()
+    run(processor, dp, sample, template)
+    assert calls == ["follow A", "follow B", "follow B"]
 
 
 def test_recompute_vision_uses_a_fresh_cache_for_each_request(monkeypatch):

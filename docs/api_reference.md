@@ -229,6 +229,7 @@ Updates replace the hot fields of each supplied stage, including stages nested u
 
 `rpu_backend.api.RPUModelForConditionalGeneration` is the Hugging Face-style
 loader for Qwen3-VL, Qwen3.5 Dense and the exact Qwen3.5 MoE profiles.
+The [Qwen4 text adapter](../examples/internal/qwen4/README.md) uses the same loader with a local converted checkpoint and a separate R14 runtime.
 A Qwen3-VL example:
 
 ```python
@@ -488,7 +489,8 @@ Built-in architecture bindings are declared in
 - `DINOv3ViTModel`;
 - `Gemma4ForConditionalGeneration`;
 - `Qwen3_5ForConditionalGeneration`;
-- `Qwen3_5MoeForConditionalGeneration`; and
+- `Qwen3_5MoeForConditionalGeneration`;
+- `Qwen4MoeForConditionalGeneration`; and
 - `Qwen3VLForConditionalGeneration`.
 
 An external distribution may declare an entry point in the

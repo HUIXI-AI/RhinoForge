@@ -1,0 +1,23 @@
+# Internal text-only smoke test. This entry has no public planner profile.
+# python examples/run.py --config examples/internal/qwen4/m1.toml --check-config
+# Use --model /path/to/converted. Optional input.expert_cache points to an N32K32 cache.
+[qwen4]
+precision = "w4a16_rtn_g128"
+max_seq_len = 262144
+
+[input]
+checkpoint = "qwen4-35b-a3b-rtn-g128"
+prompt = "请分四段解释为什么夏天潮湿时衣服干得慢，每段举一个生活例子，总共至少三百字。"
+max_new_tokens = 256
+
+[rpu_execution.model]
+num_cores = 8
+
+[cpu]
+threads = 8
+
+[run]
+optimize_m1 = false
+warmup = 2
+runs = 5
+output_dir = "./perf_results/examples/qwen4_m1"

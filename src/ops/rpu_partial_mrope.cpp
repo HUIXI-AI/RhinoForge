@@ -37,6 +37,61 @@
 
 using namespace ::rhino_lkn;
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+static void check_partial_mrope_shape(int64_t seq_len, int64_t local_heads,
+                                      int64_t head_dim, int64_t rotary_dim)
+{
+    TORCH_CHECK(seq_len > 0 && local_heads > 0 && head_dim > 0 && rotary_dim > 0,
+                "rpu_launch_partial_mrope_spm_kernel: seq_len/local_heads/head_dim/"
+                "rotary_dim must be positive (got ", seq_len, "/", local_heads, "/",
+                head_dim, "/", rotary_dim, ")");
+    TORCH_CHECK(rotary_dim <= head_dim && (rotary_dim % 2) == 0,
+                "rpu_launch_partial_mrope_spm_kernel: rotary_dim=", rotary_dim,
+                " must be even and <= head_dim=", head_dim);
+}
+
+// reg[4..14]; the caller sets reg[0..3] before or after.
+static void set_partial_mrope_regs(Kernel_t* kernel,
+                                   uint32_t x_spm_addr,
+                                   uint32_t y_spm_addr,
+                                   uint64_t pos_off_u,
+                                   int64_t seq_len,
+                                   int64_t local_heads,
+                                   int64_t head_dim,
+                                   int64_t rotary_dim,
+                                   bool freq_in_ddr)
+{
+    // reg[4]/reg[5]: input SPM addr
+    kernel->set_regs(4, (uint16_t)(x_spm_addr & 0xFFFF));
+    kernel->set_regs(5, (uint16_t)(x_spm_addr >> 16));
+    // reg[6]/reg[7]: output SPM addr
+    kernel->set_regs(6, (uint16_t)(y_spm_addr & 0xFFFF));
+    kernel->set_regs(7, (uint16_t)(y_spm_addr >> 16));
+    // reg[8]/reg[9]: position_offset (uint32 split)
+    kernel->set_regs(8, (uint16_t)(pos_off_u & 0xFFFF));
+    kernel->set_regs(9, (uint16_t)((pos_off_u >> 16) & 0xFFFF));
+    // reg[10..14]: scalars
+    kernel->set_regs(10, (uint16_t)head_dim);
+    kernel->set_regs(11, (uint16_t)local_heads);
+    kernel->set_regs(12, (uint16_t)seq_len);     // num_tokens
+    kernel->set_regs(13, (uint16_t)rotary_dim);
+    kernel->set_regs(14, (uint16_t)(freq_in_ddr ? 1 : 0));  // is_freq_in_ddr
+}
+
+static void enqueue_partial_mrope(Kernel_t* kernel, int64_t seq_len,
+                                  int64_t rotary_dim, int num_cores)
+{
+    const uint16_t grid_x = (uint16_t)((rotary_dim / 2 + 63) / 64);
+    const uint16_t grid_y = (uint16_t)((seq_len + 63) / 64);
+
+    auto* wq = GET_QUEUE(num_cores);
+    wq->set_broadcast_mode(true);
+    std::vector<uint8_t> core_list;
+    for (int i = 0; i < num_cores; ++i) core_list.push_back((uint8_t)i);
+    wq->enqueu_kernel(*kernel, {grid_x, grid_y, (uint16_t)1}, core_list);
+}
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 static void launch_partial_mrope_spm_kernel(
     uint32_t x_spm_addr,
     uint32_t y_spm_addr,
@@ -55,6 +110,9 @@ static void launch_partial_mrope_spm_kernel(
     TORCH_CHECK(pos_offset >= 0,
                 "rpu_launch_partial_mrope_spm_kernel: pos_offset must be >= 0, got ",
                 pos_offset);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    check_partial_mrope_shape(seq_len, local_heads, head_dim, rotary_dim);
+#else // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(seq_len > 0 && local_heads > 0 && head_dim > 0 && rotary_dim > 0,
                 "rpu_launch_partial_mrope_spm_kernel: seq_len/local_heads/head_dim/"
                 "rotary_dim must be positive (got ", seq_len, "/", local_heads, "/",
@@ -62,6 +120,7 @@ static void launch_partial_mrope_spm_kernel(
     TORCH_CHECK(rotary_dim <= head_dim && (rotary_dim % 2) == 0,
                 "rpu_launch_partial_mrope_spm_kernel: rotary_dim=", rotary_dim,
                 " must be even and <= head_dim=", head_dim);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // cos/sin retain the static-DDR-table contract (caller-owned tables).
     rpu_ddr_flush(cos_ptr);
@@ -80,6 +139,10 @@ static void launch_partial_mrope_spm_kernel(
     Kernel_t* kernel = GET_KERNEL(KernelId::PARTIAL_MROPE);
     TORCH_CHECK(kernel != nullptr, "Failed to get partial_mrope kernel");
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    set_partial_mrope_regs(kernel, x_spm_addr, y_spm_addr, pos_off_u, seq_len,
+                           local_heads, head_dim, rotary_dim, /*freq_in_ddr=*/true);
+#else // RHINOFORGE_QWEN4_RUNTIME
     // reg[4]/reg[5]: input SPM addr
     kernel->set_regs(4, (uint16_t)(x_spm_addr & 0xFFFF));
     kernel->set_regs(5, (uint16_t)(x_spm_addr >> 16));
@@ -95,6 +158,7 @@ static void launch_partial_mrope_spm_kernel(
     kernel->set_regs(12, (uint16_t)seq_len);     // num_tokens
     kernel->set_regs(13, (uint16_t)rotary_dim);
     kernel->set_regs(14, (uint16_t)1);           // is_freq_in_ddr
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // reg[0..3] are the DDR operands. Under typed census the move-only writer
     // is their sole register-write authority and snapshots the final state.
@@ -106,6 +170,9 @@ static void launch_partial_mrope_spm_kernel(
         kernel->set_regs(2, (uint16_t)(sin_addr & 0xFFFF));
         kernel->set_regs(3, (uint16_t)(sin_addr >> 16));
     }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    enqueue_partial_mrope(kernel, seq_len, rotary_dim, num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
 
     const uint16_t grid_x = (uint16_t)((rotary_dim / 2 + 63) / 64);
     const uint16_t grid_y = (uint16_t)((seq_len + 63) / 64);
@@ -115,6 +182,7 @@ static void launch_partial_mrope_spm_kernel(
     std::vector<uint8_t> core_list;
     for (int i = 0; i < num_cores; ++i) core_list.push_back((uint8_t)i);
     wq->enqueu_kernel(*kernel, {grid_x, grid_y, (uint16_t)1}, core_list);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_launch_partial_mrope_spm_kernel(
@@ -191,6 +259,32 @@ void rpu_launch_partial_mrope_spm_kernel(
         x_spm_addr, y_spm_addr, cos.data_ptr<c10::Half>(),
         sin.data_ptr<c10::Half>(), pos_offset, seq_len, local_heads,
         head_dim, rotary_dim, num_cores, &register_writer);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+}
+
+void rpu_launch_partial_mrope_spm_table_kernel(
+    uint32_t x_spm_addr,
+    uint32_t y_spm_addr,
+    uint32_t cos_spm_addr,
+    uint32_t sin_spm_addr,
+    int64_t seq_len,
+    int64_t local_heads,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    int num_cores)
+{
+    check_partial_mrope_shape(seq_len, local_heads, head_dim, rotary_dim);
+    Kernel_t* kernel = GET_KERNEL(KernelId::PARTIAL_MROPE);
+    TORCH_CHECK(kernel != nullptr, "Failed to get partial_mrope kernel");
+    // reg[0..3]: SPM byte addresses of the staged rows (no DDR operand).
+    kernel->set_regs(0, (uint16_t)(cos_spm_addr & 0xFFFF));
+    kernel->set_regs(1, (uint16_t)(cos_spm_addr >> 16));
+    kernel->set_regs(2, (uint16_t)(sin_spm_addr & 0xFFFF));
+    kernel->set_regs(3, (uint16_t)(sin_spm_addr >> 16));
+    set_partial_mrope_regs(kernel, x_spm_addr, y_spm_addr, /*pos_off_u=*/0, seq_len,
+                           local_heads, head_dim, rotary_dim, /*freq_in_ddr=*/false);
+    enqueue_partial_mrope(kernel, seq_len, rotary_dim, num_cores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 static void launch_partial_mrope_qk_spm_kernel(
@@ -433,7 +527,128 @@ void rpu_launch_lingbot2_prefill_qk_norm_rope_m224_spm_kernel(
     queue->enqueu_kernel(kernel, {1, 7, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Exact Wall Action M32 Q/K: one 256-wide head per core, rotary 64, TP8.
+// One launch runs the four in-place launches it replaces, in their order:
+// V32 RMS norm of Q, of K, then partial M-RoPE of Q and of K. Block y of grid
+// {1,8,1} owns tokens 4y..4y+3, which with one head per core are exactly its
+// norm rows, so no block reads another's rows and no barrier is needed.
+// Every SPM operand is absolute and replicated; the tables are [rows,32] DDR.
+void rpu_launch_qwen35_vla_action_qk_norm_rope_kernel(
+    uint32_t q_abs, uint32_t k_abs, uint32_t q_gamma_abs, uint32_t k_gamma_abs,
+    const at::Tensor& cos, const at::Tensor& sin, int64_t position, double eps) {
+    constexpr KernelId kId = KernelId::VLA_QWEN35_ACTION_QK_NORM_ROPE_M32D256R64;
+    constexpr int64_t kTokens = 32, kHeadDim = 256, kRotary = 64;
+    constexpr uint64_t kMatrixBytes = kTokens * kHeadDim * sizeof(c10::Half);
+    constexpr uint64_t kGammaBytes = kHeadDim * sizeof(c10::Half);
+    const auto table_ok = [](const at::Tensor& table) {
+        if (!(table.defined() &&
+            table.device().type() == c10::DeviceType::PrivateUse1 &&
+            table.scalar_type() == at::kHalf && table.dim() == 2 &&
+            table.layout() == c10::Layout::Strided && table.is_contiguous() &&
+            table.size(1) == kRotary / 2 && table.storage_offset() >= 0)) return false;
+        const uint64_t storage_bytes = table.storage().nbytes();
+        const uint64_t offset = static_cast<uint64_t>(table.storage_offset());
+        return offset <= storage_bytes / sizeof(c10::Half) &&
+            table.nbytes() <= storage_bytes - offset * sizeof(c10::Half);
+    };
+    TORCH_CHECK(table_ok(cos) && table_ok(sin) && cos.sizes() == sin.sizes() &&
+                    cos.device() == sin.device(),
+                "Wall Action QK norm/RoPE requires matching owned FP16 RPU tables [rows,32]");
+    TORCH_CHECK(position >= 0 && position <= cos.size(0) &&
+                    kTokens <= cos.size(0) - position &&
+                    static_cast<uint64_t>(position) + kTokens <= (uint64_t{1} << 32) / kRotary,
+                "Wall Action QK norm/RoPE row range exceeds the table owner or u32 offset");
+    // The same conversions as the V32 norm launcher it replaces.
+    const c10::Half epsilon = static_cast<c10::Half>(eps);
+    const c10::Half reciprocal = static_cast<c10::Half>(1.0f / kHeadDim);
+    TORCH_CHECK(std::isfinite(eps) && eps > 0 &&
+                    std::isfinite(static_cast<float>(epsilon)) &&
+                    static_cast<float>(epsilon) > 0,
+                "Wall Action QK norm/RoPE requires a positive finite FP16 epsilon");
+    TORCH_CHECK(SPM_ALLOC.is_initialized(), "Wall Action QK norm/RoPE requires initialized SPM");
+    const uint64_t base = SPM_ALLOC.addr(0, 0);
+    const std::array<uint32_t, 4> addresses{q_abs, k_abs, q_gamma_abs, k_gamma_abs};
+    const std::array<uint64_t, 4> bytes{kMatrixBytes, kMatrixBytes, kGammaBytes, kGammaBytes};
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        const uint64_t address = addresses[i];
+        TORCH_CHECK(address >= base && (address & 31u) == 0 &&
+                        address - base <= SpmAllocator::SPM_USABLE - bytes[i],
+                    "Wall Action QK norm/RoPE requires complete aligned absolute SPM operands");
+        for (int core = 0; core < 8; ++core) {
+            TORCH_CHECK(static_cast<uint64_t>(SPM_ALLOC.addr(core, 0)) + address - base +
+                            bytes[i] <= (uint64_t{1} << 32),
+                        "Wall Action QK norm/RoPE SPM range exceeds the register ABI");
+        }
+    }
+    // Q and K are written in place; neither may overlap the other or a gamma.
+    // The two read-only gammas may share storage.
+    for (size_t matrix = 0; matrix < 2; ++matrix) {
+        for (size_t other = 0; other < addresses.size(); ++other) {
+            if (other == matrix) continue;
+            TORCH_CHECK(static_cast<uint64_t>(addresses[matrix]) + bytes[matrix] <= addresses[other] ||
+                            static_cast<uint64_t>(addresses[other]) + bytes[other] <= addresses[matrix],
+                        "Wall Action QK norm/RoPE Q/K overlap each other or a gamma");
+        }
+    }
+    const auto ddr_ok = [](const at::Tensor& table) {
+        const uint64_t address = rhino_lkn::RpuGetDevAddr(table.data_ptr<c10::Half>());
+        return address != 0 && (address & 255u) == 0 &&
+            (address >> 8) <= UINT32_MAX &&
+            table.nbytes() <= (uint64_t{1} << 40) - address;
+    };
+    TORCH_CHECK(ddr_ok(cos) && ddr_ok(sin),
+                "Wall Action QK norm/RoPE tables violate the shift8 DDR ABI");
+    // Atomic availability is read-only; GET_KERNEL below is graph-aware and
+    // may reset its private kernel. Reject a missing payload before staging.
+    TORCH_CHECK(KernelCache::instance().has_loaded(kId),
+                "Wall Action QK norm/RoPE optional kernel is absent");
+    auto* queue = GET_QUEUE(8);
+    TORCH_CHECK(queue != nullptr, "Wall Action QK norm/RoPE eight-core queue is absent");
+    auto& graph = RpuKernelGraph::active();
+    auto writer = graph.stage_kernel_ddr_registers(kId,
+        std::vector<GraphDdrRegisterOperandSpec>{
+            {{GraphDdrRegisterRole::SemanticInput, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 0, 1}, cos},
+            {{GraphDdrRegisterRole::SemanticInput, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, sin}});
+    auto* selected = GET_KERNEL(kId);
+    TORCH_CHECK(selected != nullptr, "Wall Action QK norm/RoPE graph kernel is absent");
+    auto& kernel = *selected;
+    graph.keep_alive(cos);
+    graph.keep_alive(sin);
+    rpu_ddr_flush(cos.data_ptr<c10::Half>());
+    rpu_ddr_flush(sin.data_ptr<c10::Half>());
+    kernel.reset_regs();
+    const auto u16 = [&kernel](uint32_t index, uint16_t value) {
+        TORCH_CHECK(kernel.set_regs(index, value) == rhino_lkn::kKernelRegOk,
+                    "Wall Action QK norm/RoPE u16 parameter rejected");
+    };
+    const auto u32 = [&u16](uint32_t index, uint32_t value) {
+        u16(index, static_cast<uint16_t>(value));
+        u16(index + 1, static_cast<uint16_t>(value >> 16));
+    };
+    uint16_t reciprocal_bits = 0, epsilon_bits = 0;
+    static_assert(sizeof(c10::Half) == sizeof(uint16_t), "FP16 register width changed");
+    std::memcpy(&reciprocal_bits, &reciprocal, sizeof(reciprocal_bits));
+    std::memcpy(&epsilon_bits, &epsilon, sizeof(epsilon_bits));
+    // p0-3 cos/sin (writer)  p4/5 Q  p6/7 K  p8/9 table row  p10-14 RoPE scalars
+    // p15 unused  p16/17 Q gamma  p18/19 K gamma  p20-23 norm C, 1/C, row bytes, eps.
+    u32(4, q_abs); u32(6, k_abs);
+    u32(8, static_cast<uint32_t>(position));
+    u16(10, kHeadDim); u16(11, 1); u16(12, kTokens); u16(13, kRotary); u16(14, 1);
+    u32(16, q_gamma_abs); u32(18, k_gamma_abs);
+    u16(20, kHeadDim); u16(21, reciprocal_bits);
+    u16(22, kHeadDim * sizeof(c10::Half)); u16(23, epsilon_bits);
+    writer.write(kernel);
+    queue->set_broadcast_mode(true);
+    queue->enqueu_kernel(kernel, {1, 8, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
+}
+
+// Exact LingBot T51, Q4/KV1, full-rotary HD128, TP8. Absolute in-place
+#else // RHINOFORGE_QWEN4_RUNTIME
 // Exact LingBot T51, Q4/K1, full-rotary HD128, TP8. Absolute in-place
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // operands share the installed paired payload; table position is independent
 // of the KV-cache row. active() also permits the lazy PASSTHROUGH Graph.
 void rpu_launch_lingbot2_qk_rope_t51_spm_kernel(
@@ -670,10 +885,19 @@ void rpu_launch_pi05_k_rope_insert_spm_kernel(
                     (plan.segment(0).position == 544 || plan.segment(0).position == 800 ||
                      plan.segment(0).position == 832 || plan.segment(0).position == 576 ||
                      plan.segment(0).position == 864 || plan.segment(0).position == 896 || plan.segment(0).position == 608 || plan.segment(0).position == 640 ||
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                     plan.segment(0).position == 672 || plan.segment(0).position == 928 ||
+                     plan.segment(0).position == 960) &&
+#else // RHINOFORGE_QWEN4_RUNTIME
                      plan.segment(0).position == 672 || plan.segment(0).position == 928) &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
                     plan.segment(0).token_offset == 0 &&
                     plan.segment(0).rows == 64 && spm_rows == 64,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "Pi0.5 K-RoPE insert requires the complete M50/P544/P576/P608/P640/P672/P800/P832/P864/P896/P928/P960/PAD16 V16 plan");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "Pi0.5 K-RoPE insert requires the complete M50/P544/P576/P608/P640/P672/P800/P832/P864/P896/P928/PAD16 V16 plan");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     constexpr uint32_t kBytes = 64 * 256 * sizeof(c10::Half);
     TORCH_CHECK((k_off & 255) == 0 &&
                     k_off <= SpmAllocator::SPM_USABLE - kBytes,
@@ -839,7 +1063,11 @@ at::Tensor rpu_partial_mrope_test(
     TORCH_CHECK(input.device().type() == at::kPrivateUse1
                 && cos_il.device().type() == at::kPrivateUse1
                 && sin_il.device().type() == at::kPrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "partial_mrope_test: all inputs must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "partial_mrope_test: all inputs must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     const int num_cores = input.dim() == 4 ? static_cast<int>(input.size(0)) : 1;
     TORCH_CHECK(num_cores >= 1 && num_cores <= 8,
@@ -918,7 +1146,11 @@ at::Tensor rpu_partial_rope_1d_test(
     TORCH_CHECK(input.is_contiguous() && cos.is_contiguous() && sin.is_contiguous(),
                 "partial_rope_1d_test: inputs must be contiguous");
     TORCH_CHECK(input.device().type() == at::kPrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "partial_rope_1d_test: inputs must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "partial_rope_1d_test: inputs must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(cos.size(1) == rotary_dim / 2,
                 "partial_rope_1d_test: cos.size(1)=", cos.size(1),
                 " must equal rotary_dim/2=", rotary_dim / 2);

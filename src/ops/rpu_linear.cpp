@@ -5,8 +5,15 @@
 #include "rpu_ops.h"
 #include "rpu_spm_allocator.h"  // eager linear stages through the SPM arena
 #include "rpu_linear_tiling.h"  // host-side generated-tile selection
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "rpu_qwen3vl_linear_contracts.h"
+#include "rpu_specialized_linear_contracts.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_hyvla_gateup_resident.h"
 #include "execution_coordinator.h"
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "pi05_execution_topology.h"  // Action MLP width per lane count
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <ATen/MemoryOverlap.h>
 #include <c10/util/Half.h>
 #include <algorithm>
@@ -14,6 +21,9 @@
 #include <cmath>
 #include <cstring>
 #include <cstdint>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <numeric>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <utility>
 #include <vector>   // for vector
 
@@ -54,7 +64,11 @@ static GraphKernelRegisterWriter wall_precision_registers(
 
 at::Tensor rpu_retain_linear_quant_scale(
     const at::Tensor& weight,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& scale, int64_t num_cores) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& scale) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
   if (!scale.defined() || weight.scalar_type() != at::kByte ||
       scale.scalar_type() != at::kHalf) {
     return scale;
@@ -65,12 +79,23 @@ at::Tensor rpu_retain_linear_quant_scale(
           scale.is_contiguous(),
       "W4 pgrp scale must be a contiguous 2D device tensor");
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(num_cores >= 1 && num_cores <= NUM_CORES,
+              "W4 pgrp scale core count must be in [1,8]");
+  const int64_t kAlignmentBytes =
+      std::lcm(int64_t{NUM_CORES * 512}, int64_t{num_cores * 512});
+#else // RHINOFORGE_QWEN4_RUNTIME
   constexpr int64_t kAlignmentBytes = NUM_CORES * 512;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const uint64_t source_addr =
       RpuGetDevAddr(scale.data_ptr<c10::Half>());
   if (source_addr % kAlignmentBytes == 0) return scale;
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const int64_t kAlignmentElements =
+#else // RHINOFORGE_QWEN4_RUNTIME
   constexpr int64_t kAlignmentElements =
+#endif // RHINOFORGE_QWEN4_RUNTIME
       kAlignmentBytes / static_cast<int64_t>(sizeof(c10::Half));
   auto storage = at::empty(
       {scale.numel() + kAlignmentElements}, scale.options());
@@ -90,9 +115,30 @@ at::Tensor rpu_retain_linear_quant_scale(
   return aligned;
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+at::Tensor rpu_retain_nvfp4_tile_scale_candidate(const at::Tensor& scale) {
+  TORCH_CHECK(!RpuKernelGraph::has_active(), "Tile scales must be retained before Graph recording");
+  TORCH_CHECK(scale.defined() && scale.scalar_type() == at::kByte &&
+                  scale.device().type() == c10::DeviceType::PrivateUse1 &&
+                  scale.dim() == 4 && scale.size(0) > 0 && scale.size(1) > 0 &&
+                  scale.size(2) == 8 && scale.size(3) == 512 && scale.is_contiguous(),
+              "Tile scales require the explicit [N64,K128,8,512] byte layout");
+  constexpr uint64_t alignment = 4096;
+  if (RpuGetDevAddr(scale.data_ptr()) % alignment == 0) return scale;
+  auto storage = at::empty({scale.numel() + int64_t(alignment)}, scale.options());
+  const uint64_t address = RpuGetDevAddr(storage.data_ptr());
+  const int64_t offset = (alignment - address % alignment) % alignment;
+  auto aligned = storage.narrow(0, offset, scale.numel()).view(scale.sizes());
+  aligned.copy_(scale);
+  TORCH_INTERNAL_ASSERT(RpuGetDevAddr(aligned.data_ptr()) % alignment == 0);
+  return aligned;
+}
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 namespace {
 constexpr size_t kPi05ResidentW8PerCore = 524288;
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void check_pi05_resident_spm(uint32_t address, size_t bytes) {
   TORCH_CHECK(SPM_ALLOC.is_initialized(),
               "Pi0.5 resident W8 requires the initialized SPM allocator");
@@ -102,8 +148,10 @@ void check_pi05_resident_spm(uint32_t address, size_t bytes) {
                   address - base <= SpmAllocator::SPM_USABLE - bytes,
               "Pi0.5 resident W8 absolute SPM interval/alignment is invalid");
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }  // namespace
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_pack_pi05_gateup_resident_w8(const at::Tensor& weight) {
   TORCH_CHECK(weight.defined() && weight.scalar_type() == at::kChar &&
                   weight.device().type() == c10::DeviceType::PrivateUse1 &&
@@ -120,7 +168,9 @@ at::Tensor rpu_pack_pi05_gateup_resident_w8(const at::Tensor& weight) {
   rpu_ddr_flush_force(packed.data_ptr<int8_t>());
   return packed;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_pi05_gateup_resident_w8_preload(
     uint64_t& live_src_base, const at::Tensor& packed_weight,
     uint32_t weight_spm_addr) {
@@ -147,7 +197,12 @@ void rpu_launch_pi05_gateup_resident_w8_preload(
       &live_src_base, 0, kPi05ResidentW8PerCore / sizeof(c10::Half),
       kPi05ResidentW8PerCore, weight_spm_addr, 8);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_pi05_gateup_resident_w8_kernel(
     uint32_t input_spm_addr, uint32_t weight_spm_addr,
     uint32_t output_spm_addr, const at::Tensor& scale) {
@@ -195,10 +250,12 @@ void rpu_launch_pi05_gateup_resident_w8_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {11, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 namespace {
 constexpr size_t kGr00tFf1ResidentW8PerCore = 1179648;
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void check_gr00t_ff1_resident_spm(uint32_t address, size_t bytes) {
   TORCH_CHECK(SPM_ALLOC.is_initialized(),
               "GR00T resident FF1 requires the initialized SPM allocator");
@@ -208,8 +265,10 @@ void check_gr00t_ff1_resident_spm(uint32_t address, size_t bytes) {
                   address - base <= SpmAllocator::SPM_USABLE - bytes,
               "GR00T resident FF1 absolute SPM interval/alignment is invalid");
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }  // namespace
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_pack_gr00t_ff1_resident_w8(const at::Tensor& weight) {
   TORCH_CHECK(!RpuKernelGraph::has_active() &&
                   RpuExecutionCoordinator::current_physical_token_if_owned(
@@ -229,7 +288,9 @@ at::Tensor rpu_pack_gr00t_ff1_resident_w8(const at::Tensor& weight) {
   rpu_ddr_flush_force(packed.data_ptr<int8_t>());
   return packed;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_gr00t_ff1_resident_w8_preload(
     uint64_t& live_src_base, const at::Tensor& packed_weight,
     uint32_t weight_spm_addr) {
@@ -254,7 +315,9 @@ void rpu_launch_gr00t_ff1_resident_w8_preload(
       &live_src_base, 0, kGr00tFf1ResidentW8PerCore / sizeof(c10::Half),
       kGr00tFf1ResidentW8PerCore, weight_spm_addr, 8);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_gr00t_ff1_resident_w8_kernel(
     uint32_t input_spm_addr, uint32_t weight_spm_addr,
     uint32_t output_spm_addr, uint32_t bias_spm_addr, const at::Tensor& scale) {
@@ -301,8 +364,10 @@ void rpu_launch_gr00t_ff1_resident_w8_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {16, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 namespace {
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void check_gr00t_qkv_multibase_spm(uint32_t address, size_t bytes) {
   TORCH_CHECK(SPM_ALLOC.is_initialized(),
               "GR00T QKV multibase requires the initialized SPM allocator");
@@ -312,8 +377,10 @@ void check_gr00t_qkv_multibase_spm(uint32_t address, size_t bytes) {
                   address - base <= SpmAllocator::SPM_USABLE - bytes,
               "GR00T QKV multibase absolute SPM interval/alignment is invalid");
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }  // namespace
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_gr00t_qkv_multibase_w8_kernel(
     uint32_t input_spm_addr,
     const at::Tensor& q_weight,
@@ -701,8 +768,10 @@ void rpu_launch_g05_vision_qkv_linear_w8a16_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{9,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gate_up_linear_fp16_acc32_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output) {
@@ -756,7 +825,15 @@ void rpu_launch_g05_gate_up_linear_fp16_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{14,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+
+
+
+
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_text_gate_up_linear_fp16_acc32_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output) {
@@ -810,8 +887,10 @@ void rpu_launch_g05_text_gate_up_linear_fp16_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{24,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Optional genuine generated ACC16 pairs; the ACC32 ABI remains independent.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gate_up_linear_fp16_acc16_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output) {
@@ -870,7 +949,9 @@ void rpu_launch_g05_gate_up_linear_fp16_acc16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{14,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_text_gate_up_linear_fp16_acc16_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output) {
@@ -929,7 +1010,9 @@ void rpu_launch_g05_text_gate_up_linear_fp16_acc16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{20,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_text_gate_up_linear_w8a16_acc32_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output,
@@ -1001,7 +1084,9 @@ void rpu_launch_g05_text_gate_up_linear_w8a16_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{20,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_pack_g05_gateup_resident_fp16(
     const at::Tensor& gate, const at::Tensor& up) {
   auto unpack_core = [](const at::Tensor& weight) {
@@ -1020,7 +1105,9 @@ at::Tensor rpu_pack_g05_gateup_resident_fp16(
   rpu_ddr_flush_force(packed.data_ptr<c10::Half>());
   return packed;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gateup_resident_fp16_kernel(
     uint32_t input_spm_addr, uint32_t weight_spm_addr,
     uint32_t output_spm_addr) {
@@ -1058,8 +1145,10 @@ void rpu_launch_g05_gateup_resident_fp16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {7, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // G05 W8A16 Action variants retain the generic W8 ACC32 arithmetic.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 bool rpu_g05_kv_weight_is_replicated_w8a16(const at::Tensor& weight, const at::Tensor& scale) {
   if (!weight.defined() || weight.scalar_type() != at::kChar ||
       weight.device().type() != c10::DeviceType::PrivateUse1 ||
@@ -1082,8 +1171,10 @@ bool rpu_g05_kv_weight_is_replicated_w8a16(const at::Tensor& weight, const at::T
   }
   return true;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Optional exact G05 mixed profile: W8 attention gate + K/V owner, ACC16, no fanout.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gate_kv_owner_only_w8a16_acc16_kernel(
     uint32_t input, const at::Tensor& gate_weight,
     const at::Tensor& key_weight, const at::Tensor& value_weight,
@@ -1163,7 +1254,9 @@ void rpu_launch_g05_gate_kv_owner_only_w8a16_acc16_kernel(
   // K exists only on cores 0/4 and V only on 2/6. The caller must consume the
   // checked owner-only norm/RoPE/cache schedule; no nonowner SPM replica exists.
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_kv_owner_linear_w8a16_acc32_kernel(
     uint32_t input, const at::Tensor& key_weight, const at::Tensor& value_weight,
     const at::Tensor& key_scale, const at::Tensor& value_scale,
@@ -1243,7 +1336,9 @@ void rpu_launch_g05_kv_owner_linear_w8a16_acc32_kernel(
   rpu_pl_tiling::set_u32_reg_pair(*fanout,2,value_output - base);
   queue->enqueu_kernel(*fanout,{1,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 static void launch_g05_qkv_gate_owner_linear_w8a16_acc32(
     uint32_t input, const at::Tensor& query_weight, const at::Tensor& gate_weight,
     const at::Tensor& key_weight, const at::Tensor& value_weight,
@@ -1350,7 +1445,9 @@ static void launch_g05_qkv_gate_owner_linear_w8a16_acc32(
   rpu_pl_tiling::set_u32_reg_pair(*fanout,2,value_output - base);
   queue->enqueu_kernel(*fanout,{1,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_qkv_gate_owner_linear_w8a16_acc32_kernel(
     uint32_t input, const at::Tensor& query_weight, const at::Tensor& gate_weight,
     const at::Tensor& key_weight, const at::Tensor& value_weight,
@@ -1363,7 +1460,9 @@ void rpu_launch_g05_qkv_gate_owner_linear_w8a16_acc32_kernel(
       query_scale, gate_scale, key_scale, value_scale,
       query_output, gate_output, key_output, value_output, true, linear_acc32);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_qkv_gate_owner_only_linear_w8a16_acc32_kernel(
     uint32_t input, const at::Tensor& query_weight, const at::Tensor& gate_weight,
     const at::Tensor& key_weight, const at::Tensor& value_weight,
@@ -1376,7 +1475,9 @@ void rpu_launch_g05_qkv_gate_owner_only_linear_w8a16_acc32_kernel(
       query_scale, gate_scale, key_scale, value_scale,
       query_output, gate_output, key_output, value_output, false, linear_acc32);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_q_gate_linear_w8a16_acc32_kernel(
     uint32_t input, const at::Tensor& query_weight, const at::Tensor& gate_weight,
     const at::Tensor& query_scale, const at::Tensor& gate_scale,
@@ -1447,7 +1548,9 @@ void rpu_launch_g05_q_gate_linear_w8a16_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{4,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gate_up_linear_w8a16_acc32_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     const at::Tensor& gate_scale, const at::Tensor& up_scale,
@@ -1518,7 +1621,9 @@ void rpu_launch_g05_gate_up_linear_w8a16_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{12,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 std::pair<at::Tensor, at::Tensor> rpu_pack_g05_o_resident_nvfp4(
     at::TensorList weights, at::TensorList scales) {
   TORCH_CHECK(!RpuKernelGraph::has_active(), "G05 NVFP4 O packing is cold-only");
@@ -1560,7 +1665,9 @@ std::pair<at::Tensor, at::Tensor> rpu_pack_g05_o_resident_nvfp4(
   rpu_ddr_flush_force(packed_scale.data_ptr<uint8_t>());
   return {packed_w, packed_scale};
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_o_resident_nvfp4_preload(
     const at::Tensor& packed, uint32_t destination, int64_t family) {
   TORCH_CHECK(family == 0 || family == 1, "G05 NVFP4 O preload family must be FP4 or FP8");
@@ -1581,7 +1688,9 @@ void rpu_launch_g05_o_resident_nvfp4_preload(
   rpu_launch_ddr_scatter_spm_dma(reinterpret_cast<c10::Half*>(packed.data_ptr<uint8_t>()),
       bytes / sizeof(c10::Half), bytes, destination, 8);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_o_resident_nvfp4_acc16_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
     uint32_t scale, uint32_t tensor_scale, uint16_t layer) {
@@ -1613,7 +1722,9 @@ void rpu_launch_g05_o_resident_nvfp4_acc16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{13,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_o_resident_nvfp4_acc32_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
     uint32_t scale, uint32_t tensor_scale, uint16_t layer) {
@@ -1645,7 +1756,9 @@ void rpu_launch_g05_o_resident_nvfp4_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{13,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 std::pair<at::Tensor, at::Tensor> rpu_pack_g05_down_resident_nvfp4(
     at::TensorList weights, at::TensorList scales) {
   TORCH_CHECK(!RpuKernelGraph::has_active(), "G05 NVFP4 Down packing is cold-only");
@@ -1687,7 +1800,9 @@ std::pair<at::Tensor, at::Tensor> rpu_pack_g05_down_resident_nvfp4(
   rpu_ddr_flush_force(packed_scale.data_ptr<uint8_t>());
   return {packed_w, packed_scale};
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_down_resident_nvfp4_preload(
     const at::Tensor& packed, uint32_t destination, int64_t family) {
   TORCH_CHECK(family == 0 || family == 1, "G05 NVFP4 Down preload family must be FP4 or FP8");
@@ -1708,7 +1823,9 @@ void rpu_launch_g05_down_resident_nvfp4_preload(
   rpu_launch_ddr_scatter_spm_dma(reinterpret_cast<c10::Half*>(packed.data_ptr<uint8_t>()),
       bytes / sizeof(c10::Half), bytes, destination, 8);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_down_resident_nvfp4_acc16_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
     uint32_t scale, uint32_t tensor_scale, uint16_t layer) {
@@ -1740,7 +1857,9 @@ void rpu_launch_g05_down_resident_nvfp4_acc16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{16,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_down_resident_nvfp4_acc32_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
     uint32_t scale, uint32_t tensor_scale, uint16_t layer) {
@@ -1772,7 +1891,9 @@ void rpu_launch_g05_down_resident_nvfp4_acc32_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{16,1,1},{0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_pack_g05_o_resident_w8a16(at::TensorList weights) {
   TORCH_CHECK(!RpuKernelGraph::has_active(),
               "G05 O residency packing is a cold-install operation");
@@ -1805,7 +1926,9 @@ at::Tensor rpu_pack_g05_o_resident_w8a16(at::TensorList weights) {
   rpu_ddr_flush_force(packed.data_ptr<int8_t>());
   return packed;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_o_resident_w8a16_acc16_kernel(
     uint32_t input_spm_addr, uint32_t weight_spm_addr,
     uint32_t output_spm_addr, const at::Tensor& scale, bool n128) {
@@ -1863,7 +1986,9 @@ void rpu_launch_g05_o_resident_w8a16_acc16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {uint16_t(n128 ? 8 : 16), 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_pack_g05_down_partial_w8a16(const at::Tensor& weight) {
   TORCH_CHECK(!RpuKernelGraph::has_active(),
               "G05 partial Down packing is a cold-install operation");
@@ -1887,7 +2012,9 @@ at::Tensor rpu_pack_g05_down_partial_w8a16(const at::Tensor& weight) {
   rpu_ddr_flush_force(packed.data_ptr<int8_t>());
   return packed;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_down_partial_w8a16_preload(
     const at::Tensor& packed, uint32_t weight_spm_addr) {
   constexpr size_t bytes_per_core = 344064;
@@ -1913,7 +2040,9 @@ void rpu_launch_g05_down_partial_w8a16_preload(
       reinterpret_cast<c10::Half*>(packed.data_ptr<int8_t>()),
       bytes_per_core / sizeof(c10::Half), bytes_per_core, weight_spm_addr, 8);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_down_partial_w8a16_acc16_kernel(
     uint32_t input_spm_addr, const at::Tensor& weight,
     uint32_t weight_spm_addr, uint32_t output_spm_addr,
@@ -1985,7 +2114,9 @@ void rpu_launch_g05_down_partial_w8a16_acc16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {22, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_pack_g05_gateup_resident_w8a16(
     const at::Tensor& gate, const at::Tensor& up) {
   auto unpack_core = [](const at::Tensor& weight) {
@@ -2004,7 +2135,9 @@ at::Tensor rpu_pack_g05_gateup_resident_w8a16(
   rpu_ddr_flush_force(packed.data_ptr<int8_t>());
   return packed;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gateup_resident_w8a16_kernel(
     uint32_t input_spm_addr, uint32_t weight_spm_addr,
     uint32_t output_spm_addr, const at::Tensor& scale, bool linear_acc32) {
@@ -2059,7 +2192,9 @@ void rpu_launch_g05_gateup_resident_w8a16_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {6, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_gateup_resident_w8a16_preload(
     const at::Tensor& packed, uint32_t weight_spm_addr) {
   constexpr size_t bytes_per_core = 1048576;
@@ -2081,6 +2216,7 @@ void rpu_launch_g05_gateup_resident_w8a16_preload(
       reinterpret_cast<c10::Half*>(packed.data_ptr<int8_t>()),
       bytes_per_core / sizeof(c10::Half), bytes_per_core, weight_spm_addr, 8);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Helper: check shapes and produce useful error messages
 static void check_linear_shapes(const Tensor &input, const Tensor &weight,
@@ -2179,6 +2315,7 @@ at::Tensor tp_col_swizzle_mc_weight(
     return p.contiguous();
 }
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 std::pair<at::Tensor, at::Tensor>
 rpu_pack_pi05_kv1_stripe_w8a16(
     const at::Tensor& replicated_weight,
@@ -2190,7 +2327,9 @@ rpu_pack_pi05_kv1_stripe_w8a16(
   constexpr size_t kLogicalWeightBytes = kLogicalN * kK;
   constexpr size_t kLogicalScaleBytes =
       kLogicalN * sizeof(c10::Half);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   TORCH_CHECK(
       !RpuKernelGraph::has_active(),
       "Pi0.5 KV1 compact W8A16 repack is a cold-install operation and "
@@ -2219,7 +2358,9 @@ rpu_pack_pi05_kv1_stripe_w8a16(
           replicated_scale.nbytes() == kCores * kLogicalScaleBytes,
       "Pi0.5 KV1 compact repack requires the matching contiguous device "
       "fp16 replicated scale [2048]");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   // Invert the installed TP8 col partition
   // [local_N/16,K/32,core,16,32] without numeric conversion.  The Python
   // installer replicated the single logical KV head before this swizzle, so
@@ -2239,7 +2380,9 @@ rpu_pack_pi05_kv1_stripe_w8a16(
         "Pi0.5 KV1 compact repack found non-identical replicated weight "
         "plane at core ", core);
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   auto installed_scale_cpu = replicated_scale.cpu();
   auto scale_replicas = installed_scale_cpu.view({kCores, kLogicalN});
   const auto* scale_bytes = static_cast<const unsigned char*>(
@@ -2252,12 +2395,31 @@ rpu_pack_pi05_kv1_stripe_w8a16(
         "Pi0.5 KV1 compact repack found non-identical replicated scale "
         "plane at core ", core);
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   auto logical_weight_cpu = weight_replicas.select(0, 0).clone();
   auto logical_scale_cpu = scale_replicas.select(0, 0).clone();
   auto compact_weight_cpu =
       tp_col_swizzle_mc_weight(logical_weight_cpu, kCores, 1);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// The payload, scale operand, local shape and grid of one Action NVFP4 v2
+// projection, defined with its launcher below; the fused Q + KV1 pair owner
+// checks the Q projection against the same plan.
+struct ActionNvfp4V2Plan {
+  KernelId id;
+  bool spm_scaled;
+  const at::Tensor* block_scale;
+  int64_t ln, lk;
+  uint16_t gx, gy;
+};
+static ActionNvfp4V2Plan plan_action_nvfp4_v2(
+    const at::Tensor& weight, const at::Tensor& scale, int64_t rows, int64_t n,
+    int64_t k, int partition, int cores, bool linear_acc32, bool pi05,
+    const at::Tensor& tile_scale, uint32_t spm_scale, int db_candidate = 0);
+#else // RHINOFORGE_QWEN4_RUNTIME
   // Fail loudly if the documented inverse/forward byte permutations ever
   // drift.  This also proves that the compact owner was derived solely by
   // selecting one exact replicated plane and re-striping it for local N=32.
@@ -2276,7 +2438,9 @@ rpu_pack_pi05_kv1_stripe_w8a16(
                       installed_scale_cpu.data_ptr<c10::Half>(),
                       installed_scale_cpu.nbytes()) == 0,
       "Pi0.5 KV1 compact scale byte-selection roundtrip failed");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   auto compact_weight = compact_weight_cpu.to(replicated_weight.device());
   auto compact_scale = logical_scale_cpu.to(replicated_scale.device());
   TORCH_CHECK(
@@ -2293,7 +2457,9 @@ rpu_pack_pi05_kv1_stripe_w8a16(
           compact_scale.storage_offset() == 0 &&
           compact_scale.nbytes() == kLogicalScaleBytes,
       "Pi0.5 KV1 compact repack did not create exact contiguous device owners");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   const uint64_t compact_weight_addr =
       RpuGetDevAddr(compact_weight.data_ptr<int8_t>());
   const uint64_t compact_scale_addr =
@@ -2325,12 +2491,16 @@ rpu_pack_pi05_kv1_stripe_w8a16(
                    source_scale_addr, replicated_scale.nbytes()),
       "Pi0.5 KV1 compact repack requires independent 256-byte-aligned device "
       "owners addressable by the shift8 ABI");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   rpu_ddr_flush_force(compact_weight.data_ptr<int8_t>());
   rpu_ddr_flush_force(compact_scale.data_ptr<c10::Half>());
   return {std::move(compact_weight), std::move(compact_scale)};
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 std::pair<at::Tensor, at::Tensor>
 rpu_pack_pi05_kv1_direct_pair_w8a16(
     const at::Tensor& replicated_weight,
@@ -3189,6 +3359,7 @@ void rpu_launch_pi05_prefill_kv1_pair_owner_w8a16_m400n32x2k2048_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {2, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 Tensor cpu_fallback_linear(const Tensor &input, const Tensor &weight,
                            const c10::optional<Tensor> &bias_opt) {
@@ -3259,7 +3430,11 @@ Tensor cpu_fallback_linear(const Tensor &input, const Tensor &weight,
 // NOTE: weight must be pre-transformed using rpu_transform_linear_weight() or
 //       Python-side convert_model_for_rpu() before calling this function
 namespace {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+KernelId autotile_linear_acc32_kernel_id(bool is_fp16, const rpu_pl_tiling::TilePick& tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
 KernelId autotile_linear_acc32_kernel_id(bool is_fp16, int n_tile);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void validate_parallel_linear_geometry(
     int64_t M, int64_t N, int64_t K, int64_t partition, int64_t num_cores) {
@@ -3284,6 +3459,23 @@ void validate_parallel_linear_grid(size_t rows, size_t cols,
                   (cols - 1) / tile_n < UINT16_MAX,
               "parallel Linear grid exceeds the uint16 launch ABI");
 }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// An eager col-partition DDR Linear is a short fixed sequence of device steps:
+// bias scatter, then per row chunk an input broadcast, the GEMM, the
+// all-gather and the write-back. Issued one by one, every step is its own
+// synchronous SDK submission. Each small step incurs its own SDK round-trip overhead,
+// so issuing steps individually dominates small eager Linear calls regardless of core count, M or weight size
+// (lane H, 2026-11-10). Recording the steps in a private, signature-less
+// Graph scope runs them as one non-replayable one-shot batch on the
+// QueueCache queues, the path the runtime contract reserves for one-shot
+// work, so the call pays one round trip instead of one per step.
+//
+// Only used when no Graph is on the active stack: inside a capture, a replay
+// or a PASSTHROUGH suffix the launcher keeps its existing per-step behaviour.
+// The scope is per core count so core/DMA channel admission matches num_cores.
+using EagerLinearBatch = ScopedEagerAtomicBatch;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Public W4 DDR projection uses the same pgrp ABI as fused decoder projections.
@@ -3291,7 +3483,12 @@ void validate_parallel_linear_grid(size_t rows, size_t cols,
 // a half-width activation DMA or launch with an undersized scale payload.
 static void check_linear_w4a16_operands(
     const Tensor& input, const Tensor& weight, const Tensor& scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const c10::optional<Tensor>& bias_opt, int64_t num_cores = NUM_CORES,
+    int64_t logical_out_features = -1) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     const c10::optional<Tensor>& bias_opt) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(!graph_dma::active(),
               "linear_w4a16: fresh DDR operands require eager execution");
   TORCH_CHECK(input.dim() >= 1 && weight.dim() == 2,
@@ -3300,19 +3497,39 @@ static void check_linear_w4a16_operands(
               "linear_w4a16: input must be FP16 and packed weight UINT8");
   TORCH_CHECK(input.device().type() == at::kPrivateUse1 &&
                   weight.device() == input.device(),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "linear_w4a16: input and weight must share an RPU device");
+  const int64_t k = input.size(-1);
+  const int64_t n = logical_out_features < 0 ? weight.size(0) : logical_out_features;
+  TORCH_CHECK(k > 0 && k % 32 == 0 && weight.size(1) == k / 2,
+              "linear_w4a16: packed weight requires logical K divisible by 32");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "linear_w4a16: input and weight must share a device");
   const int64_t k = input.size(-1), n = weight.size(0);
   TORCH_CHECK(k > 0 && k % 64 == 0 && weight.size(1) == k / 2,
               "linear_w4a16: packed weight must be [N,K/2] with logical K divisible by 64");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(weight.is_contiguous(),
               "linear_w4a16: pgrp packed weight must be contiguous");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  validate_parallel_linear_geometry(input.numel() / k, n, k, 1, num_cores);
+  const int64_t physical_n = ((n / num_cores + 31) / 32 * 32) * num_cores;
+  TORCH_CHECK(weight.size(0) == physical_n,
+              "linear_w4a16: weight rows must include per-core N32 padding, expected ",
+              physical_n, ", got ", weight.size(0));
+#else // RHINOFORGE_QWEN4_RUNTIME
   validate_parallel_linear_geometry(input.numel() / k, n, k, 1, 8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(scale.defined() && scale.device() == input.device() &&
                   scale.scalar_type() == at::kHalf && scale.dim() == 2 &&
                   scale.size(0) == 32 && scale.is_contiguous(),
               "linear_w4a16: scale must be contiguous device FP16 pgrp G32 payload");
   const int64_t scale_elements = ((k / 32 + 3) / 4) *
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      ((n / num_cores + 63) / 64) * num_cores * 4 * 64;
+#else // RHINOFORGE_QWEN4_RUNTIME
       ((n / 8 + 63) / 64) * 8 * 4 * 64;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(scale.numel() == scale_elements,
               "linear_w4a16: controller-striped scale payload has ", scale.numel(),
               " elements, expected ", scale_elements);
@@ -3333,26 +3550,92 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
                                   const uint64_t *live_bias_base,
                                   int num_cores,
                                   const at::Tensor& weight_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                                  c10::optional<bool> linear_acc32,
+                                  const LinearConv1dSlab *conv_slab,
+                                  GeluMode epilogue_gelu) {
+#else // RHINOFORGE_QWEN4_RUNTIME
                                   c10::optional<bool> linear_acc32) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(input.dim() == 2 && weight.dim() == 2 && output.dim() == 2,
               "rpu_linear DDR launcher requires rank-2 input/weight/output");
   const bool w4a16 = weight.scalar_type() == at::kByte;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const bool w8a16 = weight.scalar_type() == at::kChar;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   if (w4a16) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(partition == 1,
+                "rpu_linear W4A16 DDR supports eager col partition only");
+#else // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(partition == 1 && num_cores == 8,
                 "rpu_linear W4A16 DDR supports eager TP8 col partition only");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     check_linear_w4a16_operands(input, weight, weight_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        has_bias ? c10::optional<Tensor>(bias) : c10::optional<Tensor>{},
+        num_cores, output.size(1));
+#else // RHINOFORGE_QWEN4_RUNTIME
         has_bias ? c10::optional<Tensor>(bias) : c10::optional<Tensor>{});
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
   const int64_t logical_k = w4a16 ? input.size(1) : weight.size(1);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // Rows of `output`: one per input row for a GEMM, one per convolution window
+  // for the slab. The slab's `input` is [L, C], so it is NOT the M axis.
+  const int64_t halo =
+      conv_slab ? (conv_slab->taps - 1) * conv_slab->dilation : 0;
+  const int64_t logical_m = conv_slab ? output.size(0) : input.size(0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   validate_parallel_linear_geometry(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      logical_m, output.size(1), logical_k, partition, num_cores);
+  if (conv_slab) {
+    // Everything the slab route cannot express, refused here. A dilation the
+    // registers cannot encode must not fall through to a dilation-1 answer.
+    TORCH_CHECK(conv_slab->taps == 7 && conv_slab->dilation == 1,
+                "rpu_linear conv slab: only taps=7 dilation=1 is implemented "
+                "(the kernel's A-operand pitch is a single per-row stride, so a "
+                "dilated tap's extra t*(d-1)*C offset has nowhere to live); got "
+                "taps=", conv_slab->taps, " dilation=", conv_slab->dilation);
+    TORCH_CHECK(conv_slab->channels > 0 && conv_slab->channels % 16 == 0,
+                "rpu_linear conv slab: channels must be positive and "
+                "16-aligned, got ", conv_slab->channels);
+    TORCH_CHECK(logical_k == conv_slab->taps * conv_slab->channels,
+                "rpu_linear conv slab: weight K (", logical_k, ") must be "
+                "taps*channels (", conv_slab->taps * conv_slab->channels, ")");
+    TORCH_CHECK(input.size(1) == conv_slab->channels,
+                "rpu_linear conv slab: input must be the compact [L, C] "
+                "activation, got row width ", input.size(1), " for C=",
+                conv_slab->channels);
+    TORCH_CHECK(input.size(0) == logical_m + halo,
+                "rpu_linear conv slab: input length (", input.size(0), ") must "
+                "be M + (taps-1)*dilation (", logical_m + halo, ")");
+    TORCH_CHECK(input.is_contiguous(),
+                "rpu_linear conv slab: the compact activation must be "
+                "contiguous — the staging DMA moves whole rows");
+    TORCH_CHECK(partition == 1 && !w8a16 && !w4a16,
+                "rpu_linear conv slab: FP16 col partition only");
+    TORCH_CHECK(output.size(1) == weight.size(0),
+                "rpu_linear conv slab: output width must be weight N");
+  } else {
+    TORCH_CHECK(input.size(1) == logical_k &&
+                    output.size(0) == input.size(0) &&
+                    (w4a16 || output.size(1) == weight.size(0)),
+                "rpu_linear DDR input/weight/output geometry mismatch");
+  }
+#else // RHINOFORGE_QWEN4_RUNTIME
       input.size(0), weight.size(0), logical_k, partition, num_cores);
   TORCH_CHECK(input.size(1) == logical_k &&
                   output.size(0) == input.size(0) &&
                   output.size(1) == weight.size(0),
               "rpu_linear DDR input/weight/output geometry mismatch");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(input.scalar_type() == at::kHalf,
               "rpu_linear: input must be Half, got ", input.scalar_type());
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   const bool w8a16 = weight.scalar_type() == at::kChar;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(weight.scalar_type() == at::kHalf || w8a16 || w4a16,
               "rpu_linear: weight must be Half, scaled Int8 or packed W4, got ", weight.scalar_type());
   if (w8a16) {
@@ -3376,12 +3659,36 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
 
   const bool use_acc32 = linear_acc32.value_or(!w8a16 && !w4a16);
   const bool in_graph = graph_dma::active();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  if (conv_slab) {
+    // The acc16 SPM->SPM kernel takes no input pitch (it derives the A address
+    // from local_k alone), so it cannot read a compact slab.
+    TORCH_CHECK(use_acc32,
+                "rpu_linear conv slab: requires the ACC32 tiled kernel — the "
+                "ACC16 path derives its A address from local_k and has no "
+                "runtime input pitch to point at a compact row");
+    // The staging DMA's source address is baked at BUILD on this path, and the
+    // caller's compact activation is produced fresh per forward.
+    TORCH_CHECK(!in_graph,
+                "rpu_linear conv slab: eager only (the input staging DMA is "
+                "fixed, so REPLAY would gather from the previous forward's "
+                "activation)");
+  }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(partition != 0 || !in_graph,
               "rpu_linear: row partition is eager-only — its per-core input "
               "slice is strided (DMA moves contiguous blocks only) and its "
               "cross-core reduce runs on the host, neither of which replays. "
               "Use a valid col-partition shape for the selected cores or the fused "
               "rpu_launch_linear_spm_to_spm_acc16_kernel.");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // The epilogue runs on each core's own output block before the gather. A
+  // row-partition core holds partial sums there, so GELU would be wrong.
+  TORCH_CHECK(epilogue_gelu == GeluMode::NONE ||
+                  (epilogue_gelu == GeluMode::ERF && partition != 0),
+              "rpu_linear: only the exact-ERF GELU epilogue on a col partition "
+              "is implemented");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   // The row path's write-back is a host reduce, not a DMA — there is no DMA
   // destination to rebind, so a live base there would silently do nothing.
   TORCH_CHECK(live_dst_base == nullptr || partition != 0,
@@ -3424,11 +3731,24 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
               "the capture scope.");
 
   const size_t a_dwidth = input.element_size();  // fp16 = 2 bytes
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const size_t m = static_cast<size_t>(logical_m);
+  const size_t k = static_cast<size_t>(logical_k);
+  const size_t n = output.size(1);
+#else // RHINOFORGE_QWEN4_RUNTIME
   const size_t m = input.size(0);
   const size_t k = input.size(1);
   const size_t n = weight.size(0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const size_t local_n = (partition == 0) ? n : n / num_cores;
   const size_t local_k = (partition == 0) ? k / num_cores : k;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // Halves between consecutive A rows. For the slab this is C, so tap t of row
+  // m reads row m+t of the same staged block (the conv identity); for a GEMM it
+  // is the full K the row occupies.
+  const size_t in_pitch = conv_slab ? static_cast<size_t>(conv_slab->channels)
+                                    : local_k;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   c10::Half *xp = input.data_ptr<c10::Half>();
   c10::Half *yp = output.data_ptr<c10::Half>();
@@ -3449,10 +3769,22 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
   // Per core, per row: x + the GEMM's own y, plus (col) the all-gathered
   // full-width row every core ends up holding.
   size_t row_bytes =
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      (in_pitch + local_n + (partition == 0 ? 0 : n)) * a_dwidth;
+#else // RHINOFORGE_QWEN4_RUNTIME
       (local_k + local_n + (partition == 0 ? 0 : n)) * a_dwidth;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const size_t bias_bytes =
       kernel_applies_bias ? Align(local_n * a_dwidth, SpmAllocator::ALIGN) : 0;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // The slab's halo rows are read by the last window of a chunk but start no
+  // window of their own, so they are a fixed surcharge, not a per-row cost.
+  const size_t halo_bytes = static_cast<size_t>(halo) * in_pitch * a_dwidth;
+  const size_t slack =
+      bias_bytes + halo_bytes + 3 * SpmAllocator::ALIGN;  // per-alloc round-up
+#else // RHINOFORGE_QWEN4_RUNTIME
   const size_t slack = bias_bytes + 3 * SpmAllocator::ALIGN;  // per-alloc round-up
+#endif // RHINOFORGE_QWEN4_RUNTIME
   size_t free_bytes = SPM_ALLOC.free_space();
   if (w8a16 || w4a16) {
     constexpr size_t budget = SpmAllocator::SPM_PLANNING_BUDGET &
@@ -3482,27 +3814,96 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
   if (partition != 0 &&
       ((!in_graph && m == 1) || free_bytes <= slack + row_bytes)) {
     col_scatter = true;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    row_bytes = (in_pitch + local_n) * a_dwidth;
+  }
+  // Eager multi-row col GEMM whose landing zone splits M into more chunks than
+  // the rows alone would need: each chunk re-reads the whole weight, so write
+  // the chunk back with one per-row scatter batch instead of gathering it. Each
+  // row's values come from the same kernel either way; only the DMA route moves.
+  // The per-row batch issues m*num_cores DMAs where the gather issues one
+  // all-gather and one copy per chunk. Each extra DMA has a launch cost.
+  // Select the per-row route only if it avoids rereading at least
+  // kRowScatterWeightBytesPerDma of the weight matrix per
+  // added DMA. The G0.5 0.8B head it was added for (M <= 21, a 248k-row weight,
+  // at most 168 DMAs) saves megabytes per DMA. The Qwen3-TTS codec's long-M
+  // Linears (tens of thousands of rows) save far less, and the many
+  // scatter launches can outweigh the savings on those shapes.
+  // The Wall-OSS vision patch_embed (M=1728, a 3 MB weight, 13,824 DMAs) saves
+  // 219 bytes per DMA; the route noticeably slowed its TP8 vision pass.
+  constexpr size_t kRowScatterWeightBytesPerDma = size_t{256} << 10;
+  bool col_scatter_rows = false;
+  if (partition != 0 && !col_scatter && !in_graph && !conv_slab &&
+      live_dst_base == nullptr) {
+    const size_t scatter_row_bytes = (in_pitch + local_n) * a_dwidth;
+    const size_t usable = free_bytes - slack;
+    const size_t gather_chunk = usable / row_bytes;
+    const size_t scatter_chunk =
+        std::min<size_t>(usable / scatter_row_bytes, 65535);
+    const auto passes = [m](size_t chunk) { return (m + chunk - 1) / chunk; };
+    if (gather_chunk > 0 && gather_chunk < m && passes(scatter_chunk) < passes(gather_chunk)) {
+      const size_t saved_weight_bytes = (passes(gather_chunk) - passes(scatter_chunk)) *
+                                        static_cast<size_t>(weight.nbytes());
+      const size_t added_dmas = m * static_cast<size_t>(num_cores);
+      if (saved_weight_bytes / added_dmas >= kRowScatterWeightBytesPerDma) {
+        col_scatter_rows = true;
+        row_bytes = scatter_row_bytes;
+      }
+    }
+#else // RHINOFORGE_QWEN4_RUNTIME
     row_bytes = (local_k + local_n) * a_dwidth;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
   TORCH_CHECK(free_bytes > slack + row_bytes,
               "rpu_linear: free SPM (", free_bytes, " B) cannot hold one row of "
               "M=", m, " K=", k, " N=", n, " (needs ", slack + row_bytes, " B",
               col_scatter ? ", already without the all-gather landing zone)" : ")");
   size_t m_chunk = col_scatter ? 1 : (free_bytes - slack) / row_bytes;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  if (col_scatter_rows) {
+    const size_t flush_threshold = ScopedEagerAtomicBatch::default_flush_node_threshold();
+    const size_t max_rows_per_batch = std::max<size_t>(
+        1, flush_threshold / std::max<size_t>(1, static_cast<size_t>(num_cores)));
+    m_chunk = std::min(m_chunk, max_rows_per_batch);
+  }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   if (m_chunk > m) m_chunk = m;
   if (m_chunk > 65535) m_chunk = 65535;  // reg8 (local_m) / all_gather reg1 are uint16
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const uint32_t x_addr = SPM_ALLOC.addr(
+      0, SPM_ALLOC.alloc_temporary((m_chunk + halo) * in_pitch * a_dwidth));
+#else // RHINOFORGE_QWEN4_RUNTIME
   const uint32_t x_addr =
       SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(m_chunk * local_k * a_dwidth));
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const uint32_t y_addr =
       SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(m_chunk * local_n * a_dwidth));
   const uint32_t g_addr =
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      (partition == 0 || col_scatter || col_scatter_rows)
+#else // RHINOFORGE_QWEN4_RUNTIME
       (partition == 0 || col_scatter)
+#endif // RHINOFORGE_QWEN4_RUNTIME
           ? 0
           : SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(m_chunk * n * a_dwidth));
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // Eager col partition (including col_scatter_rows): run as one atomic
+  // one-shot SDK submission via EagerLinearBatch. Declared after spm_scope, so
+  // every SPM temporary of this call outlives the batch, and after col_scatter
+  // / col_scatter_rows were chosen from the eager state.
+  EagerLinearBatch eager_batch(
+      partition != 0 && !RpuKernelGraph::has_active(),
+      num_cores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   uint32_t b_addr = 0;
   if (kernel_applies_bias) {
     b_addr = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(local_n * a_dwidth));
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  }
+  auto emit_col_bias_upload = [&]() {
+    if (!kernel_applies_bias) return;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     // col partition: core c owns columns [c*local_n, (c+1)*local_n) of the bias
     //
     // The weight reaches the kernel as a REGISTER (w_addr), which REPLAY re-syncs
@@ -3522,7 +3923,12 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
       rpu_launch_ddr_scatter_spm_dma(bp, local_n, local_n * a_dwidth,
                                      b_addr, num_cores);
     }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  };
+  emit_col_bias_upload();
+#else // RHINOFORGE_QWEN4_RUNTIME
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   // Row partition only: DDR staging for the strided input repack and for the
   // per-core partial sums on the way back. Both are host-touched, so both need
@@ -3540,18 +3946,40 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
   }
 
   // Col input and fixed bias are published by their DDR->SPM wrappers in
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // eager and Graph paths. Row repacking reads a device-produced input on the
+  // CPU, so acquire the logical range before memcpy even when the optional
+  // intra-device flush is disabled. Mutable col bias was published before DMA.
+  if (partition == 0) rpu_ddr_flush_force_sized(xp, input.nbytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
   // eager and Graph paths. Row repacking and its host bias addition still
   // need publication here; mutable col bias was published before its DMA.
   if (partition == 0) rpu_ddr_flush(xp);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   rpu_ddr_flush(wp);
   if (has_bias && partition == 0) rpu_ddr_flush(bp);
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   auto* wq = GET_QUEUE(num_cores);
   std::vector<uint8_t> core_list;
   for (int core = 0; core < num_cores; ++core) core_list.push_back(core);
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
   for (size_t row0 = 0; row0 < m; row0 += m_chunk) {
     const size_t cur_m = (m - row0 < m_chunk) ? (m - row0) : m_chunk;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const size_t est_chunk_nodes =
+        (col_scatter_rows ? cur_m * static_cast<size_t>(num_cores) : 0) + 64;
+    if (eager_batch.active() &&
+        eager_batch.recorded_node_count() + est_chunk_nodes >
+            ScopedEagerAtomicBatch::default_flush_node_threshold()) {
+      eager_batch.flush_and_reopen();
+      emit_col_bias_upload();
+    }
+    EagerLinearBatch row_chunk_batch(
+        partition == 0 && !in_graph && !RpuKernelGraph::has_active(),
+        num_cores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     if (partition == 0) {
       // core c gets the column slice [c*local_k, (c+1)*local_k) of every row
@@ -3568,7 +3996,16 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
                                      x_addr, num_cores);
     } else {
       // every core needs the whole rows, already contiguous in the input
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      //
+      // Slab: the rows this chunk's windows reach are [row0, row0+cur_m+halo),
+      // still one contiguous run, so the same flat broadcast stages them — it
+      // just moves (cur_m+halo)*C halves instead of cur_m*taps*C.
+      rpu_launch_ddr_broadcast_spm_dma(xp + row0 * in_pitch,
+                                       (cur_m + halo) * in_pitch,
+#else // RHINOFORGE_QWEN4_RUNTIME
       rpu_launch_ddr_broadcast_spm_dma(xp + row0 * k, cur_m * k,
+#endif // RHINOFORGE_QWEN4_RUNTIME
                                        x_addr, num_cores);
     }
 
@@ -3577,6 +4014,15 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
           x_addr, weight, y_addr, cur_m, n, k, partition, num_cores,
           b_addr, weight_scale, 0, 0, use_acc32);
     } else {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      // The conv-slab route narrows the A-operand row pitch to one channel row
+      // while local_k stays taps*channels. Each recorded chunk still obtains
+      // its own kernel and typed DDR writer through the shared launcher.
+      rpu_launch_linear_spm_to_spm_kernel(
+          x_addr, weight, y_addr, cur_m, n, k, partition, num_cores, b_addr,
+          static_cast<uint32_t>(in_pitch * a_dwidth));
+    }
+#else // RHINOFORGE_QWEN4_RUNTIME
       const auto tile = rpu_pl_tiling::select_tile_acc32(
           static_cast<int>(cur_m), static_cast<int>(local_n),
           static_cast<int>(local_k), /*is_fp16=*/true);
@@ -3585,7 +4031,17 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
       validate_parallel_linear_grid(cur_m, local_n, m_per_wrp, n_per_wrp);
       const KernelId kernel_id =
           autotile_linear_acc32_kernel_id(/*is_fp16=*/true, tile.n_tile);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (epilogue_gelu != GeluMode::NONE) {
+      // Core c holds columns [c*local_n, (c+1)*local_n) of these rows. GELU is
+      // elementwise, so it runs there in place, in the same submission, before
+      // the all-gather or scatter write-back.
+      rpu_launch_eltwise_unary_spm_kernel(y_addr, y_addr, cur_m * local_n,
+                                          ValuOpType::ADD, epilogue_gelu,
+                                          num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
       auto register_writer =
           RpuKernelGraph::active().stage_kernel_ddr_registers(
               kernel_id,
@@ -3624,6 +4080,7 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
                         {(uint16_t)CeilDiv(local_n, n_per_wrp),
                          (uint16_t)CeilDiv(cur_m, m_per_wrp), (uint16_t)1},
                         core_list);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     if (partition != 0) {
@@ -3646,6 +4103,19 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
         }
         continue;
       }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      if (col_scatter_rows) {
+        // Core c holds row r's columns [c*local_n, (c+1)*local_n) at
+        // y_addr + r*local_n; every row is the m == 1 scatter above.
+        rpu_launch_spm_scatter_rows_ddr_dma(
+            y_addr, yp + row0 * n, static_cast<int64_t>(cur_m),
+            static_cast<int64_t>(local_n),
+            static_cast<int64_t>(local_n * a_dwidth),
+            static_cast<int64_t>(n * a_dwidth),
+            static_cast<int64_t>(local_n * a_dwidth), num_cores);
+        continue;
+      }
+#endif // RHINOFORGE_QWEN4_RUNTIME
       // per-core outputs are different COLUMN blocks of one answer -> concat.
       // (all_reduce_sum is its row-partition counterpart; picking the wrong one
       // is silently wrong, not a crash.)
@@ -3664,6 +4134,11 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
     // Row partition (eager only): per-core outputs are full-width PARTIAL SUMS.
     rpu_launch_spm_scatter_ddr_dma(y_addr, ys, cur_m * local_n,
                                    cur_m * local_n * a_dwidth, num_cores);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (row_chunk_batch.active()) {
+      row_chunk_batch.submit();
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     rpu_ddr_flush_force(ys);
 
     c10::Half* out = yp + row0 * n;
@@ -3685,6 +4160,19 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
       }
     }
     rpu_ddr_flush_force(out);  // host wrote it; publish before the next chunk
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  }
+
+  if (eager_batch.active()) {
+    eager_batch.submit();
+    // The immediate fixed write-backs flush their destination again after the
+    // DMA; recorded ones flush only before it. Keep the eager post-flush.
+    // Mutable destinations stay the caller's to publish, as before.
+    if (live_dst_base == nullptr) {
+      for (size_t row0 = 0; row0 < m; row0 += m_chunk)
+        rpu_ddr_flush(yp + row0 * n);
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
 }
 
@@ -3852,12 +4340,30 @@ Tensor rpu_linear_with_accumulation(
     const Tensor& input, const Tensor& weight,
     const c10::optional<Tensor>& bias_opt,
     int64_t partition, int64_t num_cores, bool linear_acc32,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const c10::optional<Tensor>& scale_opt,
+    int64_t logical_out_features, bool gelu_erf) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     const c10::optional<Tensor>& scale_opt) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
   RECORD_FUNCTION("rpu::linear_with_accumulation", {});
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(!gelu_erf || partition == 1,
+              "linear_with_accumulation: gelu_erf requires the col partition");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const bool packed = weight.scalar_type() == at::kByte;
   if (packed) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(partition == 1,
+                "rpu_linear W4A16 DDR supports eager col partition only");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(scale_opt.has_value(), "packed W4 Linear requires scales");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    check_linear_w4a16_operands(input, weight, *scale_opt, bias_opt, num_cores,
+                                logical_out_features);
+#else // RHINOFORGE_QWEN4_RUNTIME
     check_linear_w4a16_operands(input, weight, *scale_opt, bias_opt);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   } else {
     check_linear_shapes(input, weight, bias_opt);
   }
@@ -3874,7 +4380,13 @@ Tensor rpu_linear_with_accumulation(
               "linear_with_core_count: fresh DDR operands require execution outside graph capture");
 
   const int64_t k = packed ? input.size(-1) : weight.size(1);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const int64_t n = logical_out_features < 0 ? weight.size(0) : logical_out_features;
+  TORCH_CHECK(packed || n == weight.size(0),
+              "linear_with_accumulation: logical output override is only for padded W4");
+#else // RHINOFORGE_QWEN4_RUNTIME
   const int64_t n = weight.size(0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(k > 0, "linear_with_core_count: in_features must be positive");
   const int64_t rows = input.numel() / k;
   validate_parallel_linear_geometry(rows, n, k, partition, num_cores);
@@ -3894,8 +4406,19 @@ Tensor rpu_linear_with_accumulation(
   Tensor output = at::empty(output_shape, input.options());
   Tensor output_2d = output.view({rows, n});
   const Tensor scale = scale_opt.has_value()
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      ? (packed ? rpu_retain_linear_quant_scale(weight, *scale_opt,
+                                               num_cores) : *scale_opt)
+#else // RHINOFORGE_QWEN4_RUNTIME
       ? (packed ? rpu_retain_linear_quant_scale(weight, *scale_opt) : *scale_opt)
+#endif // RHINOFORGE_QWEN4_RUNTIME
       : Tensor{};
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  rpu_launch_linear_ddr_kernel(
+      input_2d, weight, output_2d, bias, has_bias, static_cast<int>(partition),
+      nullptr, 0, nullptr, static_cast<int>(num_cores), scale, linear_acc32,
+      nullptr, gelu_erf ? GeluMode::ERF : GeluMode::NONE);
+#else // RHINOFORGE_QWEN4_RUNTIME
   // shortcut: the measured TTS Predictor head geometry; benchmark before expanding.
   // A one-shot Graph joins upload/compute/write-back without retaining fresh operands.
   if (!RpuKernelGraph::has_active() && rows == 1 && k == 1024 && n == 2048 && partition == 1 &&
@@ -3921,6 +4444,7 @@ Tensor rpu_linear_with_accumulation(
         input_2d, weight, output_2d, bias, has_bias, static_cast<int>(partition),
         nullptr, 0, nullptr, static_cast<int>(num_cores), scale, linear_acc32);
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   return output;
 }
 
@@ -3929,6 +4453,7 @@ namespace {
 constexpr int64_t kTtsCodecLayerNormRows = 16;
 constexpr size_t kTtsCodecIm2colBudget = 4ULL << 20;
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor tts_codec_cpu_nct_to_device_rows(const Tensor& input,
                                          const Tensor& device_owner,
                                          int64_t padded_channels = 0) {
@@ -3945,7 +4470,9 @@ Tensor tts_codec_cpu_nct_to_device_rows(const Tensor& input,
   rpu_ddr_flush_force_sized(rows.data_ptr(), rows.nbytes());
   return rows;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor tts_codec_device_rows_to_cpu_nct(const Tensor& rows) {
   auto readable = rpu_to_cpu_zerocopy(rows);
   auto output = at::empty(
@@ -3954,7 +4481,9 @@ Tensor tts_codec_device_rows_to_cpu_nct(const Tensor& rows) {
   output.copy_(readable.transpose(0, 1).unsqueeze(0));
   return output;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor tts_codec_im2col_rows(const Tensor& rows, int64_t kernel,
                              int64_t dilation, int64_t left_padding) {
   TORCH_CHECK(rows.device().type() == at::kPrivateUse1 &&
@@ -4015,13 +4544,17 @@ Tensor tts_codec_im2col_rows(const Tensor& rows, int64_t kernel,
   }
   return patches;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor tts_codec_snake_rows(const Tensor& rows, const Tensor& alpha,
                             const Tensor& scale) {
   auto sine = at::sin(at::mul(rows, alpha));
   return at::add(rows, at::mul(at::mul(sine, sine), scale));
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor tts_codec_layernorm_rows(const Tensor& rows, const Tensor& weight,
                                 const Tensor& bias, double eps) {
   const int64_t channels = rows.size(1);
@@ -4060,7 +4593,9 @@ Tensor tts_codec_layernorm_rows(const Tensor& rows, const Tensor& weight,
   }
   return output;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void check_tts_codec_device_half(const Tensor& tensor,
                                  c10::IntArrayRef shape,
                                  const char* name) {
@@ -4069,9 +4604,11 @@ void check_tts_codec_device_half(const Tensor& tensor,
                   tensor.sizes().equals(shape),
               name, " has invalid device FP16 geometry");
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 }  // namespace
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_conv1d_spm(
     const Tensor& input, const Tensor& weight,
     const c10::optional<Tensor>& bias,
@@ -4118,7 +4655,9 @@ Tensor rpu_tts_codec_conv1d_spm(
   if (bias.has_value() && !device_bias) output.add_(bias->view({1, out_channels, 1}));
   return output;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 static Tensor tts_codec_residual_unit_impl(
     const Tensor& input, const Tensor& first_weight, const Tensor& affine,
     const Tensor& second_weight, int64_t dilation, int64_t channels, bool complete,
@@ -4175,35 +4714,45 @@ static Tensor tts_codec_residual_unit_impl(
   }
   return resident ? hidden : tts_codec_device_rows_to_cpu_nct(hidden.narrow(1, 0, channels));
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_residual_unit(
     const Tensor& input, const Tensor& first_weight, const Tensor& affine,
     const Tensor& second_weight, int64_t dilation, int64_t channels) {
   return tts_codec_residual_unit_impl(
       input, first_weight, affine, second_weight, dilation, channels, false);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_residual_unit_complete(
     const Tensor& input, const Tensor& first_weight, const Tensor& affine,
     const Tensor& second_weight, int64_t dilation, int64_t channels) {
   return tts_codec_residual_unit_impl(
       input, first_weight, affine, second_weight, dilation, channels, true);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_residual_unit_rows(
     const Tensor& input, const Tensor& first_weight, const Tensor& affine,
     const Tensor& second_weight, int64_t dilation, int64_t channels) {
   return tts_codec_residual_unit_impl(
       input, first_weight, affine, second_weight, dilation, channels, true, true);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_residual_unit_padded_rows(
     const Tensor& input, const Tensor& first_weight, const Tensor& affine,
     const Tensor& second_weight, int64_t dilation, int64_t channels) {
   return tts_codec_residual_unit_impl(
       input, first_weight, affine, second_weight, dilation, channels, true, true, true);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_snake(
     const Tensor& input, const Tensor& affine, int64_t channels) {
   TORCH_CHECK(!RpuKernelGraph::has_active(),
@@ -4224,7 +4773,9 @@ Tensor rpu_tts_codec_snake(
   rows = tts_codec_snake_rows(rows, alpha, scale);
   return tts_codec_device_rows_to_cpu_nct(rows);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_convnext_block(
     const Tensor& input, const Tensor& depthwise_weight,
     const Tensor& depthwise_bias, const Tensor& norm_weight,
@@ -4259,7 +4810,9 @@ Tensor rpu_tts_codec_convnext_block(
                               "tts_codec_convnext_block second bias");
   check_tts_codec_device_half(gamma, {channels},
                               "tts_codec_convnext_block gamma");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   auto residual = tts_codec_cpu_nct_to_device_rows(input, depthwise_weight);
   auto patches = tts_codec_im2col_rows(residual, 7, 1, 6);
   auto hidden = rpu_linear_with_accumulation(
@@ -4274,7 +4827,9 @@ Tensor rpu_tts_codec_convnext_block(
   hidden = at::mul(hidden, gamma);
   return tts_codec_device_rows_to_cpu_nct(at::add(hidden, residual));
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 Tensor rpu_tts_codec_conv1d(
     const Tensor& input, const Tensor& weight,
     const c10::optional<Tensor>& bias,
@@ -4310,7 +4865,9 @@ Tensor rpu_tts_codec_conv1d(
                   (bias->device().is_cpu() && bias->scalar_type() == at::kFloat &&
                    bias->is_contiguous() && bias->sizes().equals({out_channels})),
               "tts_codec_conv1d: expected CPU FP32 channel bias");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   // Fresh device allocation owns the CPU view through synchronous Linear completion.
   auto patches = at::empty({count, channels * kernel}, weight.options());
   auto writable = rpu_to_cpu_zerocopy_no_graph_sync(patches, false);
@@ -4434,6 +4991,7 @@ Tensor rpu_tts_codec_conv_transpose1d(
   if (bias.has_value()) output.add_(bias->view({1, out_channels, 1}));
   return output;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 Tensor rpu_linear_with_core_count(
     const Tensor& input, const Tensor& weight,
@@ -4442,9 +5000,73 @@ Tensor rpu_linear_with_core_count(
   TORCH_CHECK(weight.scalar_type() == at::kHalf,
               "linear_with_core_count: weight must be FP16");
   return rpu_linear_with_accumulation(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      input, weight, bias_opt, partition, num_cores, true, c10::nullopt, -1, false);
+#else // RHINOFORGE_QWEN4_RUNTIME
       input, weight, bias_opt, partition, num_cores, true, c10::nullopt);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Dilation-1 1-D convolution over a COMPACT [L, C] activation: the im2col the
+// host used to materialise is done by the GEMM kernel's own row addressing (see
+// LinearConv1dSlab). The caller uploads L*C halves instead of M*taps*C, which
+// for the TTS codec residual stack is 7x less H2D and 7x less device DDR read.
+//
+// `weight` is the TAP-MAJOR col-swizzled FP16 weight: logical row n holds
+// `[t*C + c]`, i.e. Conv1d.weight.permute(0, 2, 1).flatten(1), NOT the
+// channel-major `flatten(1)`. Feeding a channel-major weight here is silently
+// wrong (both layouts have the same shape), so the TAP-MAJOR requirement is the
+// caller's contract — `install_rpu_residual_convolutions` is the one producer.
+Tensor rpu_conv1d_slab_with_accumulation(
+    const Tensor& input, const Tensor& weight,
+    const c10::optional<Tensor>& bias_opt,
+    int64_t taps, int64_t dilation, int64_t num_cores) {
+  RECORD_FUNCTION("rpu::conv1d_slab_with_accumulation", {});
+  TORCH_CHECK(input.device().type() == at::kPrivateUse1 &&
+                  weight.device() == input.device(),
+              "conv1d_slab: input and weight must be on the same RPU");
+  TORCH_CHECK(input.dim() == 2 && weight.dim() == 2,
+              "conv1d_slab: input must be [L, C] and weight [N, taps*C]");
+  TORCH_CHECK(input.scalar_type() == at::kHalf &&
+                  weight.scalar_type() == at::kHalf,
+              "conv1d_slab: FP16 input and FP16 weight required");
+  TORCH_CHECK(input.is_contiguous() && weight.is_contiguous(),
+              "conv1d_slab: input and swizzled weight must be contiguous");
+  TORCH_CHECK(!graph_dma::active(),
+              "conv1d_slab: fresh DDR operands require execution outside graph capture");
+  TORCH_CHECK(taps > 0 && dilation > 0,
+              "conv1d_slab: taps and dilation must be positive");
+
+  const int64_t channels = input.size(1);
+  const int64_t n = weight.size(0);
+  TORCH_CHECK(weight.size(1) == taps * channels,
+              "conv1d_slab: weight K (", weight.size(1), ") must be taps*C (",
+              taps * channels, ") for the tap-major layout");
+  const int64_t rows = input.size(0) - (taps - 1) * dilation;
+  TORCH_CHECK(rows > 0,
+              "conv1d_slab: activation length ", input.size(0),
+              " is shorter than the ", (taps - 1) * dilation + 1,
+              "-wide dilated kernel");
+  validate_parallel_linear_geometry(rows, n, taps * channels, 1, num_cores);
+
+  Tensor bias;
+  const bool has_bias = bias_opt.has_value();
+  if (has_bias) {
+    bias = *bias_opt;
+    TORCH_CHECK(bias.device() == input.device() &&
+                    bias.scalar_type() == at::kHalf &&
+                    bias.dim() == 1 && bias.numel() == n && bias.is_contiguous(),
+                "conv1d_slab: bias must be a contiguous FP16 [N] tensor on the input RPU");
+  }
+  Tensor output = at::empty({rows, n}, input.options());
+  const LinearConv1dSlab slab{channels, taps, dilation};
+  rpu_launch_linear_ddr_kernel(
+      input, weight, output, bias, has_bias, /*partition=*/1,
+      nullptr, 0, nullptr, static_cast<int>(num_cores), Tensor{},
+      /*linear_acc32=*/true, &slab);
+  return output;
+#else // RHINOFORGE_QWEN4_RUNTIME
 Tensor rpu_tts_codec_conv_transpose1d_device_post(
     const Tensor& input, const Tensor& weight, const c10::optional<Tensor>& bias,
     int64_t channels, int64_t kernel, int64_t stride) {
@@ -4470,8 +5092,12 @@ Tensor rpu_tts_codec_conv_transpose1d_device_post(
   auto projected = rpu_linear_with_accumulation(rows, weight, c10::nullopt, 1, 8, true, c10::nullopt);
   auto output = rpu_tts_codec_transpose_overlap(projected, bias, channels, kernel, stride);
   return tts_codec_device_rows_to_cpu_nct(output.narrow(1, 0, channels));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+#else // RHINOFORGE_QWEN4_RUNTIME
 Tensor rpu_tts_codec_transpose_overlap(
     const Tensor& projected, const c10::optional<Tensor>& bias,
     int64_t channels, int64_t kernel, int64_t stride) {
@@ -4554,6 +5180,7 @@ Tensor rpu_tts_codec_transpose_overlap(
   }
   return output;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_linear_into(const Tensor &input, const Tensor &weight,
                      const c10::optional<Tensor> &bias_opt,
@@ -4636,7 +5263,11 @@ void rpu_linear_w8a16_into(const Tensor& input, const Tensor& weight,
   TORCH_CHECK(input.device().type() == at::kPrivateUse1 &&
                   weight.device() == input.device() &&
                   output.device() == input.device(),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "linear_w8a16: input, weight and output must share an RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "linear_w8a16: input, weight and output must share a device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(weight.scalar_type() == at::kChar &&
                   output.scalar_type() == at::kHalf,
               "linear_w8a16: weight must be INT8 and output FP16");
@@ -4685,11 +5316,24 @@ Tensor rpu_linear_w8a16(const Tensor& input, const Tensor& weight,
 
 Tensor rpu_linear_w4a16(const Tensor& input, const Tensor& weight,
                        const Tensor& scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                       const c10::optional<Tensor>& bias, int64_t logical_out_features) {
+#else // RHINOFORGE_QWEN4_RUNTIME
                        const c10::optional<Tensor>& bias) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
   RECORD_FUNCTION("rpu::linear_w4a16", {});
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  check_linear_w4a16_operands(input, weight, scale, bias, NUM_CORES, logical_out_features);
+#else // RHINOFORGE_QWEN4_RUNTIME
   check_linear_w4a16_operands(input, weight, scale, bias);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   auto shape = input.sizes().vec();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const int64_t k = input.size(-1);
+  const int64_t n = logical_out_features < 0 ? weight.size(0) : logical_out_features;
+#else // RHINOFORGE_QWEN4_RUNTIME
   const int64_t k = input.size(-1), n = weight.size(0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const int64_t rows = input.numel() / k;
   shape.back() = n;
   auto aligned_scale = rpu_retain_linear_quant_scale(weight, scale);
@@ -4727,12 +5371,25 @@ int autotile_n_index(int n_tile) {
   }
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+KernelId autotile_linear_kernel_id(bool is_fp16, const rpu_pl_tiling::TilePick& tile) {
+  return parallel_linear_kernel_id(is_fp16 ? rpu_pl_tiling::WeightType::Fp16
+                                           : rpu_pl_tiling::WeightType::Int8,
+                                   false, tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
 KernelId autotile_linear_kernel_id(bool is_fp16, int n_tile) {
   return static_cast<KernelId>(
       static_cast<int>(KernelId::PL_AT_W8A16_M288N128) +
       (is_fp16 ? 7 : 0) + autotile_n_index(n_tile));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+KernelId autotile_linear_acc32_kernel_id(bool is_fp16, const rpu_pl_tiling::TilePick& tile) {
+  return parallel_linear_kernel_id(is_fp16 ? rpu_pl_tiling::WeightType::Fp16
+                                           : rpu_pl_tiling::WeightType::Int8,
+                                   true, tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
 KernelId autotile_linear_acc32_kernel_id(bool is_fp16, int n_tile) {
   return static_cast<KernelId>(
       static_cast<int>(KernelId::PL_AT_W8A16_ACC32_M192N128) +
@@ -4761,6 +5418,7 @@ KernelId autotile_uint4_pgrp_acc32_kernel_id(int n_tile) {
   return static_cast<KernelId>(
       static_cast<int>(KernelId::PL_AT_UINT4_PGRP_ACC32_M208N128) +
       autotile_n_index(n_tile));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 KernelId autotile_nvfp4_acc16_kernel_id(int n_tile) {
@@ -4804,7 +5462,12 @@ void rpu_launch_linear_spm_to_spm_kernel(
     int64_t K,                         // in_features
     int partition,                     // 0=row, 1=col
     int num_cores,                     // number of cores for partition (attn_tp or tp)
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t bias_spm_addr,
+    uint32_t input_m_byte_step)        // 0 = plain-GEMM pitch of local_k halves
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t bias_spm_addr)
+#endif // RHINOFORGE_QWEN4_RUNTIME
 {
   validate_parallel_linear_geometry(M, N, K, partition, num_cores);
 
@@ -4831,7 +5494,11 @@ void rpu_launch_linear_spm_to_spm_kernel(
   const size_t m_per_wrp = static_cast<size_t>(tile.m_tile);
   validate_parallel_linear_grid(local_m, local_n, m_per_wrp, n_per_wrp);
   const KernelId kernel_id =
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      autotile_linear_acc32_kernel_id(/*is_fp16=*/true, tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
       autotile_linear_acc32_kernel_id(/*is_fp16=*/true, tile.n_tile);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   // Weight in DDR
   c10::Half *wp = weight.data_ptr<c10::Half>();
@@ -4867,7 +5534,12 @@ void rpu_launch_linear_spm_to_spm_kernel(
           static_cast<uint32_t>(local_k),
           static_cast<uint16_t>(bias_spm_addr != 0),
           static_cast<uint16_t>(num_cores),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+          input_m_byte_step ? input_m_byte_step
+                            : static_cast<uint32_t>(local_k * dwidth),
+#else // RHINOFORGE_QWEN4_RUNTIME
           static_cast<uint32_t>(local_k * dwidth),
+#endif // RHINOFORGE_QWEN4_RUNTIME
           static_cast<uint32_t>(local_n * dwidth),
           0, static_cast<uint16_t>(partition), 2});
   register_writer.write(*kernel);
@@ -4881,6 +5553,7 @@ void rpu_launch_linear_spm_to_spm_kernel(
 
 // Exact core-0 Router fusion. Keep original ACC32 GEMM and FP16 logits;
 // BASE sigmoid consumes that retirement and writes the original Tp64 padding.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_lingbot2_router_sigmoid_pad_spm_kernel(
     uint32_t input_spm_addr, const at::Tensor& weight,
     uint32_t logits_spm_addr, uint32_t scores_spm_addr) {
@@ -4944,6 +5617,7 @@ void rpu_launch_lingbot2_router_sigmoid_pad_spm_kernel(
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {1, 1, 1}, {0});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_linear_spm_to_spm_acc32_out_bf16_kernel(
     uint32_t input_spm_addr,
@@ -4958,20 +5632,40 @@ void rpu_launch_linear_spm_to_spm_acc32_out_bf16_kernel(
 {
   const bool vision_profile =
       (M == 288 || M == 576) && N == 1280 && (K == 3456 || K == 3584);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const bool bf16_prefill_profile =
+#else // RHINOFORGE_QWEN4_RUNTIME
   const bool rtc_profile =
+#endif // RHINOFORGE_QWEN4_RUNTIME
       (M == 320 || M == 336) && N == 2048 && K == 11008;
   TORCH_CHECK(
       partition == 0 && num_cores == 8 &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+          (vision_profile || bf16_prefill_profile),
+#else // RHINOFORGE_QWEN4_RUNTIME
           (vision_profile || rtc_profile),
+#endif // RHINOFORGE_QWEN4_RUNTIME
       "Wall-OSS mixed Linear supports only Vision (288/576,1280,3456/3584) or "
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      "BF16 output Linear (320/336,2048,11008), row,tp=8; got M=",
+#else // RHINOFORGE_QWEN4_RUNTIME
       "RTC prefill (320/336,2048,11008), row,tp=8; got M=",
+#endif // RHINOFORGE_QWEN4_RUNTIME
       M, " N=", N, " K=", K, " partition=", partition,
       " num_cores=", num_cores);
   TORCH_CHECK(
       (vision_profile && bias_spm_addr != 0) ||
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+          (bf16_prefill_profile && bias_spm_addr == 0),
+#else // RHINOFORGE_QWEN4_RUNTIME
           (rtc_profile && bias_spm_addr == 0),
+#endif // RHINOFORGE_QWEN4_RUNTIME
       "Wall-OSS mixed Linear bias contract drifted for ",
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      vision_profile ? "Vision" : "BF16 output Linear");
+#else // RHINOFORGE_QWEN4_RUNTIME
       vision_profile ? "Vision" : "RTC");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(
       weight.scalar_type() == at::kHalf && weight.dim() == 2 &&
           weight.size(0) == N && weight.size(1) == K &&
@@ -4987,6 +5681,14 @@ void rpu_launch_linear_spm_to_spm_acc32_out_bf16_kernel(
       "Wall-OSS mixed Linear local K must be 16-aligned; got K=", K,
       " num_cores=", num_cores);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const auto selected = rpu_pi_wall::select(
+      rpu_pi_wall::Operation::Bf16Output, rpu_pl_tiling::WeightType::Fp16,
+      true, local_m, local_n, local_k);
+  const KernelId kernel_id = pi_wall_kernel_id(selected.ordinal);
+  const uint16_t grid_x = selected.grid_x;
+  const uint16_t grid_y = selected.grid_y;
+#else // RHINOFORGE_QWEN4_RUNTIME
   const KernelId kernel_id = vision_profile
       ? KernelId::PL_ACC32_OUT_BF16_M416N48
       : KernelId::PL_ACC32_OUT_BF16_M496N32;
@@ -4996,6 +5698,7 @@ void rpu_launch_linear_spm_to_spm_acc32_out_bf16_kernel(
       static_cast<uint16_t>(CeilDiv(local_n, static_cast<int64_t>(tile_n)));
   const uint16_t grid_y =
       static_cast<uint16_t>(CeilDiv(local_m, static_cast<int64_t>(tile_m)));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   auto register_writer =
       RpuKernelGraph::active().stage_kernel_ddr_registers(
@@ -5014,8 +5717,15 @@ void rpu_launch_linear_spm_to_spm_acc32_out_bf16_kernel(
   TORCH_CHECK(
       kernel != nullptr,
       "Wall-OSS mixed Linear kernel is unavailable for ",
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      vision_profile ? "Vision" : "BF16 output Linear",
+#else // RHINOFORGE_QWEN4_RUNTIME
       vision_profile ? "Vision" : "RTC",
+#endif // RHINOFORGE_QWEN4_RUNTIME
       "; install the combined expansion op library");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  kernel->reset_regs();
+#endif // RHINOFORGE_QWEN4_RUNTIME
   rpu_pl_tiling::set_parallel_linear_regs(
       *kernel,
       rpu_pl_tiling::ParallelLinearRegisterArgs{
@@ -5041,6 +5751,18 @@ void rpu_launch_linear_spm_to_spm_acc32_out_bf16_kernel(
 
 // =============================================================================
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+
+// One exact BASE FP16 ACC16 col tile (see rpu_kernel_decls.h)
+// =============================================================================
+
+bool rpu_linear_fp16_acc16_fixed_tile_exists(int tile_n, int tile_k) {
+  // Base Linear payloads are required library members, not optional capabilities.
+  return rpu_pl_tiling::detail::candidate_ordinal(
+             rpu_pl_tiling::WeightType::Fp16, /*acc32=*/false, tile_n, tile_k,
+             rpu_pl_tiling::Family::Parallel) >= 0;
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_vision_fc2_weight_outer_linear_w8a16_acc16_kernel(
     uint32_t input_spm_addr,const at::Tensor& weight,uint32_t output_spm_addr,
     uint32_t bias_spm_addr,const at::Tensor& scale) {
@@ -5084,8 +5806,15 @@ void rpu_launch_g05_vision_fc2_weight_outer_linear_w8a16_acc16_kernel(
       input_spm_addr,0,output_spm_addr,bias_spm_addr,768,1024,512,1,8,1024,2048,0,0,1});
   writer.write(*kernel);auto*queue=GET_QUEUE(8);queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel,{13,1,1},{0,1,2,3,4,5,6,7});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_launch_linear_fp16_acc16_fixed_tile_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t output_spm_addr,
+    int64_t M, int64_t N, int64_t K, int num_cores, int tile_n, int tile_k) {
+  validate_parallel_linear_geometry(M, N, K, /*partition=*/1, num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_wall_vision_row_weight_outer_w8a16_spm_kernel(
     uint32_t input_spm_addr, const at::Tensor& weight,
     uint32_t output_spm_addr, int64_t M, int64_t N, int64_t K,
@@ -5101,7 +5830,30 @@ void rpu_launch_wall_vision_row_weight_outer_w8a16_spm_kernel(
               "Wall Vision row weight-outer requires M1728 or cold small-grid "
               "M512/M768/M324 or padded-pair M672, N1280, "
               "K1280 or K3584, TP8 ACC16");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(weight.device().type() == c10::DeviceType::PrivateUse1 &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                  weight.scalar_type() == at::kHalf && weight.dim() == 2 &&
+                  weight.size(0) == N && weight.size(1) == K,
+              "Fixed-tile Linear requires an RPU FP16 [N,K] weight");
+  TORCH_CHECK(rpu_linear_fp16_acc16_fixed_tile_exists(tile_n, tile_k),
+              "No BASE FP16 ACC16 tile n", tile_n, " k", tile_k);
+  const int ordinal = rpu_pl_tiling::parallel_kernel_ordinal(
+      rpu_pl_tiling::WeightType::Fp16, /*acc32=*/false, tile_n, tile_k);
+  const auto& candidate = rpu_pl_tiling::detail::parallel_candidates[ordinal];
+  const auto tile = candidate.tile;
+  const int64_t local_n = N / num_cores;
+  TORCH_CHECK(M <= tile.m_tile, "Fixed-tile Linear rows exceed tile m", tile.m_tile);
+  const KernelId kernel_id =
+      parallel_linear_kernel_id(rpu_pl_tiling::WeightType::Fp16, /*acc32=*/false, tile);
+  auto writer = RpuKernelGraph::active().stage_kernel_ddr_registers(
+      kernel_id, std::vector<GraphDdrRegisterOperandSpec>{GraphDdrRegisterOperandSpec{
+          GraphDdrRegisterAbi{GraphDdrRegisterRole::ModelWeight,
+                              GraphDdrRegisterAccess::Read,
+                              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3},
+          weight}});
+  rpu_ddr_flush(weight.data_ptr<c10::Half>());
+#else // RHINOFORGE_QWEN4_RUNTIME
                   weight.scalar_type() == (fp16 ? at::kHalf : at::kChar) && weight.dim() == 2 &&
                   weight.size(0) == N && weight.size(1) == K &&
                   weight.is_contiguous(),
@@ -5151,19 +5903,43 @@ void rpu_launch_wall_vision_row_weight_outer_w8a16_spm_kernel(
     TORCH_CHECK(RpuGetDevAddr(tensor->data_ptr()) % 256 == 0,
                 "Wall Vision row weight-outer DDR operand must be aligned");
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   Kernel_t* kernel = GET_KERNEL(kernel_id);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(kernel != nullptr, "Failed to get fixed-tile Linear kernel ", candidate.name);
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(kernel != nullptr,
               "Wall Vision row weight-outer kernel missing from expansion ref");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   kernel->reset_regs();
   rpu_pl_tiling::set_parallel_linear_regs(
       *kernel, rpu_pl_tiling::ParallelLinearRegisterArgs{
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+          input_spm_addr, 0, output_spm_addr, 0, static_cast<uint32_t>(M),
+          static_cast<uint32_t>(local_n), static_cast<uint32_t>(K), 0,
+          static_cast<uint16_t>(num_cores), static_cast<uint32_t>(K * 2),
+          static_cast<uint32_t>(local_n * 2), 0, 1, 2});
+  writer.write(*kernel);
+  auto* queue = GET_QUEUE(num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
           input_spm_addr, 0, output_spm_addr, bias_spm_addr,
           static_cast<uint32_t>(M), static_cast<uint32_t>(N), local_k,
           1, NUM_CORES, local_k * 2, static_cast<uint32_t>(N * 2), 0, 0, 1});
   register_writer.write(*kernel);
   auto* queue = GET_QUEUE(NUM_CORES);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   queue->set_broadcast_mode(true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  std::vector<uint8_t> cores;
+  for (int i = 0; i < num_cores; ++i) cores.push_back(static_cast<uint8_t>(i));
+  queue->enqueu_kernel(
+      *kernel,
+      {static_cast<uint16_t>((local_n + tile.n_tile - 1) / tile.n_tile),
+       static_cast<uint16_t>((M + tile.m_tile - 1) / tile.m_tile), 1},
+      cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
   queue->enqueu_kernel(*kernel, {16, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Direct Address SPM-to-SPM Linear Kernel (ACC16 - FP16 accumulation)
@@ -5194,7 +5970,11 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
   validate_parallel_linear_geometry(M, N, K, partition, num_cores);
   const bool is_uint4 = negative_zero.defined() && negative_zero.numel() != 0;
   const bool packed_w4 = weight.scalar_type() == at::kByte &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      weight.dim() == 2 && weight.size(1) == K / 2 &&
+#else // RHINOFORGE_QWEN4_RUNTIME
       weight.dim() == 2 && weight.size(0) == N && weight.size(1) == K / 2 &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
       scale.defined() && scale.scalar_type() == at::kHalf;
   TORCH_CHECK(!is_uint4 || packed_w4,
               "negative_zero is only valid for packed W4 with FP16 scale");
@@ -5233,7 +6013,12 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         "W8A16 row weight reuse input/output SPM ranges must not overlap");
     TORCH_CHECK(
         KernelCache::instance().has_loaded(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            pi_wall_kernel_id(rpu_pi_wall::select(rpu_pi_wall::Operation::RowWeightReuse,
+                rpu_pl_tiling::WeightType::Int8, false, M, N, K / num_cores).ordinal)),
+#else // RHINOFORGE_QWEN4_RUNTIME
             KernelId::W8A16_ROW_WEIGHT_REUSE_M352N80K256),
+#endif // RHINOFORGE_QWEN4_RUNTIME
         "Selected W8A16 row weight reuse payload is not loaded");
   }
   const bool register_census_active =
@@ -5249,9 +6034,17 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
   if (register_census_active) {
     TORCH_CHECK(weight.scalar_type() == at::kHalf ||
                     weight.scalar_type() == at::kChar ||
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                    fp8_e4m3_weight || packed_w4,
+#else // RHINOFORGE_QWEN4_RUNTIME
                     fp8_e4m3_weight || is_uint4,
+#endif // RHINOFORGE_QWEN4_RUNTIME
                 "typed DDR-register census admits FP16 Linear, signed-int8 "
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "W8A16, full-byte E4M3 or packed I4/U4 weights");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "W8A16, full-byte E4M3 or packed UINT4 weights");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
 
   if (force_acc32) {
@@ -5358,6 +6151,17 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
 
     // Kernel + grid m/n-tiling come from the accumulator-specific rhino-ops
     // table. Fixed base kernels were retired; the current ref requires auto-tile.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const auto w8_type = is_fp8_e4m3 ? rpu_pl_tiling::WeightType::Fp8E4M3
+                                       : rpu_pl_tiling::WeightType::Int8;
+    const auto tp8 = rpu_pl_tiling::select_tile(
+        static_cast<int>(local_m), static_cast<int>(local_n),
+        static_cast<int>(local_k), w8_type, use_acc32);
+    const auto reuse = prefer_row_weight_reuse
+        ? rpu_pi_wall::select(rpu_pi_wall::Operation::RowWeightReuse,
+            rpu_pl_tiling::WeightType::Int8, false, local_m, local_n, local_k)
+        : rpu_pi_wall::Selection{};
+#else // RHINOFORGE_QWEN4_RUNTIME
     const auto tp8 = use_acc32
         ? rpu_pl_tiling::select_tile_acc32(
               static_cast<int>(local_m), static_cast<int>(local_n),
@@ -5365,23 +6169,41 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         : rpu_pl_tiling::select_tile_acc16(
               static_cast<int>(local_m), static_cast<int>(local_n),
               static_cast<int>(local_k), /*is_fp16=*/false);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const KernelId kernel_id8 = prefer_row_weight_reuse
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        ? pi_wall_kernel_id(reuse.ordinal)
+#else // RHINOFORGE_QWEN4_RUNTIME
         ? KernelId::W8A16_ROW_WEIGHT_REUSE_M352N80K256
+#endif // RHINOFORGE_QWEN4_RUNTIME
         : (qkv_planar_direct
             ? KernelId::QWEN3VL_PREFILL_QKV_PLANAR_DIRECT
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            : parallel_linear_kernel_id(w8_type, use_acc32, tp8));
+#else // RHINOFORGE_QWEN4_RUNTIME
             : (use_acc32
                 ? autotile_linear_acc32_kernel_id(/*is_fp16=*/false, tp8.n_tile)
                 : autotile_linear_kernel_id(
                       /*is_fp16=*/false, tp8.n_tile)));
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const uint16_t gx8 = static_cast<uint16_t>(CeilDiv(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        local_n, prefer_row_weight_reuse ? static_cast<size_t>(reuse.tile.n_tile)
+            : (qkv_planar_direct ? static_cast<size_t>(rpu_qwen3vl_linear::contract(KernelId::QWEN3VL_PREFILL_QKV_PLANAR_DIRECT).n)
+#else // RHINOFORGE_QWEN4_RUNTIME
         local_n, prefer_row_weight_reuse ? size_t{80}
             : (qkv_planar_direct ? size_t{64}
+#endif // RHINOFORGE_QWEN4_RUNTIME
                                 : static_cast<size_t>(tp8.n_tile))));
     // The reuse payload walks every M352 block internally while retaining W.
     // An ordinary grid.y would repeat that work and overwrite the same output.
     const uint16_t gy8 = prefer_row_weight_reuse ? uint16_t{1}
         : static_cast<uint16_t>(CeilDiv(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            local_m, qkv_planar_direct ? static_cast<size_t>(rpu_qwen3vl_linear::contract(KernelId::QWEN3VL_PREFILL_QKV_PLANAR_DIRECT).m)
+#else // RHINOFORGE_QWEN4_RUNTIME
             local_m, qkv_planar_direct ? size_t{448}
+#endif // RHINOFORGE_QWEN4_RUNTIME
                                        : static_cast<size_t>(tp8.m_tile)));
 
     GraphDdrRegisterAbi scale_abi8{
@@ -5389,10 +6211,12 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         GraphDdrRegisterAccess::Read,
         GraphDdrRegisterEncoding::DevAddrShift8LoHi,
         20, 21};
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     if (qkv_planar_direct) {
       scale_abi8.reg_lo = 16;
       scale_abi8.reg_hi = 17;
     }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     auto register_writer8 =
         RpuKernelGraph::active().stage_kernel_ddr_registers(
             kernel_id8,
@@ -5418,8 +6242,13 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
                 "autotile: failed to get ",
                 is_fp8_e4m3 ? "E4M3 " : "W8A16 ",
                 use_acc32 ? "ACC32" : "ACC16", " tile m", tp8.m_tile,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "n", tp8.n_tile, "k", tp8.k_tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "n", tp8.n_tile, "k128");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     kernel8->reset_regs();
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     if (qkv_planar_direct) {
       // The specialized planar-output expansion kernel retains its
       // generated 0..19 register ABI; ordinary Linear continues with the
@@ -5436,6 +6265,7 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
       kernel8->set_regs(18, static_cast<uint16_t>(partition));
       kernel8->set_regs(19, static_cast<uint16_t>(1));
     } else {
+#endif // RHINOFORGE_QWEN4_RUNTIME
       rpu_pl_tiling::set_parallel_linear_regs(
           *kernel8,
           rpu_pl_tiling::ParallelLinearRegisterArgs{
@@ -5447,7 +6277,9 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
               static_cast<uint32_t>(local_n * dwidth),
               0, static_cast<uint16_t>(partition),
               static_cast<uint16_t>(is_fp8_e4m3 ? 5 : 1)});
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     register_writer8.write(*kernel8);
 
     auto* wq8 = GET_QUEUE(num_cores);
@@ -5581,18 +6413,36 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
                   scale.numel(), " elements, expected ", expected_scale_elements,
                   " for localG=", local_g, " localN=", local_n,
                   " cores=", num_cores);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      const size_t physical_n = CeilDiv(local_n, size_t{32}) * 32;
+      const size_t expected_weight_bytes = physical_n * local_k * num_cores / 2;
+      TORCH_CHECK(static_cast<size_t>(weight.numel()) == expected_weight_bytes,
+                  "pgrp W4: expected N32K32 packed bytes ", expected_weight_bytes,
+                  ", got ", weight.numel());
+#else // RHINOFORGE_QWEN4_RUNTIME
       TORCH_CHECK(weight.numel() == N * K / 2, "pgrp int4: packed weight numel ",
                   weight.numel(), " != N*K/2=", N * K / 2);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      {
+#else // RHINOFORGE_QWEN4_RUNTIME
       // UINT4 alone uses the shared main payload and its typed metadata ABI.
       if (is_uint4) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
         TORCH_CHECK(weight.device().type() == c10::DeviceType::PrivateUse1 &&
                         weight.is_contiguous() && scale.device() == weight.device(),
                     "pgrp W4 requires contiguous device weight and scale");
         TORCH_CHECK(local_m <= UINT16_MAX && local_k <= UINT16_MAX &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                        local_k % 32 == 0 && local_n % 16 == 0,
+                    "pgrp W4 requires uint16 localM/localK, K%32 and N%16");
+        if (is_uint4) {
+#else // RHINOFORGE_QWEN4_RUNTIME
                         local_k % 64 == 0 && local_n % 16 == 0,
                     "pgrp W4 requires uint16 localM/localK, K%64 and N%16");
         {
+#endif // RHINOFORGE_QWEN4_RUNTIME
           TORCH_CHECK(negative_zero.device() == weight.device() &&
                           negative_zero.scalar_type() == at::kHalf &&
                           negative_zero.is_contiguous() &&
@@ -5602,6 +6452,15 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         const size_t scale_alignment =
             static_cast<size_t>(num_cores) * kScaleStripeBytes;
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        const auto wtype = is_uint4 ? rpu_pl_tiling::WeightType::Uint4
+                                   : rpu_pl_tiling::WeightType::Int4;
+        const auto tp = rpu_pl_tiling::select_tile(
+            static_cast<int>(local_m), static_cast<int>(physical_n),
+            static_cast<int>(local_k), wtype, use_acc32,
+            rpu_pl_tiling::Family::Parallel, static_cast<int>(k_bs));
+        const KernelId pgrp_kernel_id = parallel_linear_kernel_id(wtype, use_acc32, tp);
+#else // RHINOFORGE_QWEN4_RUNTIME
         const auto tp = use_acc32
             ? rpu_pl_tiling::select_tile_int4_acc32(
                   static_cast<int>(local_m), static_cast<int>(local_n),
@@ -5612,13 +6471,23 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         const KernelId pgrp_kernel_id = use_acc32
             ? autotile_uint4_pgrp_acc32_kernel_id(tp.n_tile)
             : autotile_uint4_pgrp_kernel_id(tp.n_tile);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         std::vector<GraphDdrRegisterOperandSpec> operands{
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            {{is_uint4 ? GraphDdrRegisterRole::PackedUint4ModelWeight
+                        : GraphDdrRegisterRole::PackedInt4ModelWeight,
+#else // RHINOFORGE_QWEN4_RUNTIME
             {{GraphDdrRegisterRole::PackedUint4ModelWeight,
+#endif // RHINOFORGE_QWEN4_RUNTIME
               GraphDdrRegisterAccess::Read,
               GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, weight},
             {{GraphDdrRegisterRole::PerGroupScale, GraphDdrRegisterAccess::Read,
               GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, scale}};
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        if (is_uint4) {
+#else // RHINOFORGE_QWEN4_RUNTIME
         {
+#endif // RHINOFORGE_QWEN4_RUNTIME
           operands.push_back({
               {GraphDdrRegisterRole::NegativeZeroPoint, GraphDdrRegisterAccess::Read,
                GraphDdrRegisterEncoding::DevAddrShift8LoHi, 22, 23}, negative_zero});
@@ -5645,7 +6514,18 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         Kernel_t *kpg = GET_KERNEL(pgrp_kernel_id);
         TORCH_CHECK(kpg != nullptr, "pgrp int4: failed to get ",
                     use_acc32 ? "ACC32" : "ACC16", " tile m", tp.m_tile,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                    "n", tp.n_tile, "k", tp.k_tile);
+        // IN-KERNEL bias (rhino-ops 3187afe1 / rhinoOpLib c33d2bc8 fixed the pgrp
+        // bias-broadcast loop to iterate over N_V16 with unit step — the old stride-16 form was
+        // the col+bias cos ~0.72 bug). reg6/7 = bias SPM addr lo/hi as a RAW per-core
+        // SPM byte address (same space as in/out regs 0/1,4/5 — NOT >>8-shifted).
+        // Scale uses regs 20/21 and bias uses reg14. Only col-partition +bias is
+        // exercised by Wall-OSS int4 qkv/gate/up; o/down are bias-free.
+        // Row+bias stays out-of-envelope (needs core-0-only bias staging, unvalidated).
+#else // RHINOFORGE_QWEN4_RUNTIME
                     "n", tp.n_tile, "k128");
+#endif // RHINOFORGE_QWEN4_RUNTIME
         kpg->reset_regs();
         rpu_pl_tiling::set_parallel_linear_w4_group_regs(
             *kpg,
@@ -5662,7 +6542,11 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
                     static_cast<uint16_t>(partition), 1},
                 static_cast<uint16_t>(k_bs),
                 static_cast<uint16_t>(local_g),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                sgblock_byte_step, 0, is_uint4});
+#else // RHINOFORGE_QWEN4_RUNTIME
                 sgblock_byte_step, 0, true});
+#endif // RHINOFORGE_QWEN4_RUNTIME
         uint16_t gxg = (uint16_t)CeilDiv(local_n, (size_t)tp.n_tile);
         uint16_t gyg = (uint16_t)CeilDiv(local_m, (size_t)tp.m_tile);
         kpg->set_regs(64, gxg);
@@ -5678,6 +6562,7 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
         return;
       }
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
       uint8_t *wpg = weight.data_ptr<uint8_t>();
       c10::Half *spg = scale.data_ptr<c10::Half>();
       rpu_ddr_flush(wpg);
@@ -5691,7 +6576,9 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
                   "pgrp int4: scale DDR address must be aligned to cores*512=",
                   scale_alignment, " bytes, got 0x", std::hex, s_addr_g,
                   std::dec);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
       const auto tp = use_acc32
           ? rpu_pl_tiling::select_tile_int4_acc32(
                 static_cast<int>(local_m), static_cast<int>(local_n),
@@ -5752,14 +6639,43 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
       for (int i = 0; i < num_cores; ++i) core_list_g.push_back(i);
       wqg->enqueu_kernel(*kpg, {gxg, gyg, (uint16_t)1}, core_list_g);
       return;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
   }
 
   // Weight in DDR
   c10::Half *wp = weight.data_ptr<c10::Half>();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const auto tp = [&] {
+    // Measured FP16 ACC16 geometry refinements. Use actual rows and TP;
+    // allocation capacity and other model/component shapes keep auto ranking.
+    int measured_n_tile = 0;
+    if (M == 201 && num_cores == 4 && weight.scalar_type() == at::kHalf &&
+        !use_acc32 && bias_spm_addr != 0 && !prefer_gemv &&
+        !qkv_planar_direct && !prefer_row_weight_reuse) {
+      if (N == 768 && K == 768) {
+        measured_n_tile = partition == 1 ? 112 : 48;
+      } else if ((N == 3072 && K == 768 && partition == 1) ||
+                 (N == 768 && K == 3072 && partition == 0)) {
+        measured_n_tile = 80;
+      }
+    }
+    if (measured_n_tile != 0) {
+      return rpu_pl_tiling::select_tile(
+          static_cast<int>(local_m), static_cast<int>(local_n),
+          static_cast<int>(local_k), rpu_pl_tiling::WeightType::Fp16,
+          false, rpu_pl_tiling::Family::Parallel, 0, 2,
+          measured_n_tile, 128);
+    }
+    return rpu_pl_tiling::select_tile_acc16(
+        static_cast<int>(local_m), static_cast<int>(local_n),
+        static_cast<int>(local_k), /*is_fp16=*/true);
+  }();
+#else // RHINOFORGE_QWEN4_RUNTIME
   const auto tp = rpu_pl_tiling::select_tile_acc16(
       static_cast<int>(local_m), static_cast<int>(local_n),
       static_cast<int>(local_k), /*is_fp16=*/true);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const size_t at_n = static_cast<size_t>(tp.n_tile);
   const size_t at_m = static_cast<size_t>(tp.m_tile);
   validate_parallel_linear_grid(local_m, local_n, at_m, at_n);
@@ -5770,7 +6686,11 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
   };
 
   const KernelId kernel_id =
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      autotile_linear_kernel_id(/*is_fp16=*/true, tp);
+#else // RHINOFORGE_QWEN4_RUNTIME
       autotile_linear_kernel_id(/*is_fp16=*/true, tp.n_tile);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   auto register_writer =
       RpuKernelGraph::active().stage_kernel_ddr_registers(
@@ -5787,7 +6707,11 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
 
   Kernel_t* kernel = GET_KERNEL(kernel_id);
   TORCH_CHECK(kernel != nullptr, "autotile: failed to get FP16 ACC16 tile m",
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              at_m, "n", at_n, "k", tp.k_tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
               at_m, "n", at_n, "k128");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   kernel->reset_regs();
   rpu_pl_tiling::set_parallel_linear_regs(
       *kernel,
@@ -5811,6 +6735,7 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
 
 // Exact Vision FC1 + BASE tanh-GELU. Preserve each current ACC16 auto tile,
 // FP16 bias retirement, unchanged packed owners and typed DDR register ABI.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_lingbot2_vision_fc1_gelu_spm_kernel(
     uint32_t input_spm_addr, const at::Tensor& weight,
     uint32_t output_spm_addr, uint32_t bias_spm_addr,
@@ -5908,9 +6833,11 @@ void rpu_launch_lingbot2_vision_fc1_gelu_spm_kernel(
       {static_cast<uint16_t>(fp16 ? 6 : 7), 2, 1},
       {0, 1, 2, 3, 4, 5, 6, 7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Action T51/H768/Q4096/KV1024/TP8 QKV dispatch. Each branch retains
 // the current auto ACC16 tile, independent swizzled owners and bias order.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_lingbot2_qkv_multibase_t51_spm_kernel(
     uint32_t input_spm_addr,
     const at::Tensor& q_weight, const at::Tensor& k_weight,
@@ -6033,9 +6960,11 @@ void rpu_launch_lingbot2_qkv_multibase_t51_spm_kernel(
   queue->enqueu_kernel(*kernel,
       {static_cast<uint16_t>(fp16 ? 10 : 17), 1, 1}, {0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact no-bias M224/H2560/Q4096/KV1024/TP8 language prefill.
 // Only dispatch is combined; both original K128/ACC16 bodies are retained.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_lingbot2_prefill_qkv_m224_spm_kernel(
     uint32_t input_spm_addr,
     const at::Tensor& q_weight, const at::Tensor& k_weight,
@@ -6152,9 +7081,11 @@ void rpu_launch_lingbot2_prefill_qkv_m224_spm_kernel(
   queue->enqueu_kernel(*kernel,
       {static_cast<uint16_t>(fp16 ? 10 : 11), 1, 1}, {0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact biased Vision M768/H1024/QKV1024/TP8 ACC16 dispatch.
 // Preserve independent packed owners, per-channel scales and bias retirement.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_lingbot2_vision_qkv_joint_spm_kernel(
     uint32_t input_spm_addr,
     const at::Tensor& q_weight, const at::Tensor& k_weight,
@@ -6279,6 +7210,7 @@ void rpu_launch_lingbot2_vision_qkv_joint_spm_kernel(
       {static_cast<uint16_t>(fp16 ? 6 : 3),
        static_cast<uint16_t>(fp16 ? 2 : 3), 1}, {0,1,2,3,4,5,6,7});
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 static void check_wall_action_spm_weight_range(
     uint32_t weight_spm_addr,
@@ -6299,12 +7231,14 @@ static void check_wall_action_spm_weight_range(
 
 // HyVLA's M51 Gate/Up pair uses the reviewed runtime-M Wall SPM payload.
 // Keep the separate Wall launcher and its M20 owner contract unchanged.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_hyvla_gateup_resident_spm_kernel(
     uint32_t input_spm, uint32_t gate_output_spm, uint32_t up_output_spm,
     uint32_t gate_weight_spm, uint32_t up_weight_spm, int64_t rows) {
   launch_hyvla_gateup_resident_spm(input_spm, gate_output_spm, up_output_spm,
       gate_weight_spm, up_weight_spm, rows, false);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
     uint32_t input_spm_addr,
@@ -6316,7 +7250,11 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
     const at::Tensor& up_scale,
     uint32_t gate_weight_spm_addr,
     uint32_t up_weight_spm_addr,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting, int64_t rows) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting, int64_t rows) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const bool fp16 = gate_weight.scalar_type() == at::kHalf;
   TORCH_CHECK(!fp16 || (sorting.fp16_transfer_mask & 4u),
               "Wall FP16 Action transfer requires its cold opt-in");
@@ -6373,6 +7311,10 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
               "Wall Action gate+up multibase requires non-zero distinct "
               "gate/up SPM outputs");
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const auto selected = rpu_pi_wall::select((use_spm_weight ? rpu_pi_wall::Operation::SharedRawSpmWeight : rpu_pi_wall::Operation::SharedRaw), (fp16 ? rpu_pl_tiling::WeightType::Fp16 : rpu_pl_tiling::WeightType::Int8), false, rows, kNPerCore, kK);
+  const auto kernel_id = pi_wall_kernel_id(selected.ordinal);
+#else // RHINOFORGE_QWEN4_RUNTIME
   const bool w16_reuse = use_spm_weight && sorting.action_activation_reuse;
   const KernelId legacy_kernel_id = use_spm_weight
       ? KernelId::WALL_ACTION_GATE_UP_W8A16_MULTIBASE_M592N32_SPM_WEIGHT
@@ -6386,6 +7328,7 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
       : w16_reuse
           ? KernelId::WALL_ACTION_GATE_UP_W8A16_A16RESIDENT_SPM_WEIGHT_M20N32K1024
           : legacy_kernel_id;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   std::vector<GraphDdrRegisterOperandSpec> operands;
   if (!use_spm_weight) {
     operands.push_back(GraphDdrRegisterOperandSpec{
@@ -6406,14 +7349,22 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
         GraphDdrRegisterAbi{
             GraphDdrRegisterRole::Int8ModelWeight,
             GraphDdrRegisterAccess::Read,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            GraphDdrRegisterEncoding::DevAddrShift8LoHi, 32, 33},
+#else // RHINOFORGE_QWEN4_RUNTIME
             GraphDdrRegisterEncoding::DevAddrShift8LoHi, 24, 25},
+#endif // RHINOFORGE_QWEN4_RUNTIME
         up_weight});
   }
   operands.push_back(GraphDdrRegisterOperandSpec{
       GraphDdrRegisterAbi{
           GraphDdrRegisterRole::PerChannelScale,
           GraphDdrRegisterAccess::Read,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+          GraphDdrRegisterEncoding::DevAddrShift8LoHi, 34, 35},
+#else // RHINOFORGE_QWEN4_RUNTIME
           GraphDdrRegisterEncoding::DevAddrShift8LoHi, 26, 27},
+#endif // RHINOFORGE_QWEN4_RUNTIME
       up_scale});
   auto register_writer =
       wall_precision_registers(
@@ -6437,6 +7388,9 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
   }
 
   Kernel_t* kernel = GET_KERNEL(kernel_id);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(kernel != nullptr, "Current shared-input Action kernel is absent");
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(
       kernel != nullptr,
       w16_reuse ? KERNEL_ID_NAMES[static_cast<size_t>(kernel_id)] : use_spm_weight
@@ -6444,6 +7398,7 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
             "from expansion ref"
           : "gate_up_parallel_w8a16_multibase_m592n32k128 missing from "
             "expansion ref");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   kernel->reset_regs();
   rpu_pl_tiling::set_parallel_linear_regs(
       *kernel,
@@ -6452,25 +7407,43 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
           static_cast<uint32_t>(kM), static_cast<uint32_t>(kNPerCore),
           static_cast<uint32_t>(kK), 0, NUM_CORES,
           static_cast<uint32_t>(kK * sizeof(c10::Half)),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+          static_cast<uint32_t>(kNPerCore * sizeof(c10::Half)), 0, 1, static_cast<uint16_t>(fp16 ? 2 : 1)});
+#else // RHINOFORGE_QWEN4_RUNTIME
           static_cast<uint32_t>(kNPerCore * sizeof(c10::Half)), 0, 1, 1});
+#endif // RHINOFORGE_QWEN4_RUNTIME
   if (use_spm_weight) {
     rpu_pl_tiling::set_u32_reg_pair(*kernel, 2, gate_weight_spm_addr);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    rpu_pl_tiling::set_u32_reg_pair(*kernel, 32, up_weight_spm_addr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     rpu_pl_tiling::set_u32_reg_pair(*kernel, 24, up_weight_spm_addr);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  kernel->set_regs(36, static_cast<uint16_t>(up_output_spm_addr));
+  kernel->set_regs(37, static_cast<uint16_t>(up_output_spm_addr >> 16));
+#else // RHINOFORGE_QWEN4_RUNTIME
   kernel->set_regs(30, static_cast<uint16_t>(up_output_spm_addr));
   kernel->set_regs(31, static_cast<uint16_t>(up_output_spm_addr >> 16));
+#endif // RHINOFORGE_QWEN4_RUNTIME
   register_writer.write(*kernel);
 
   auto* queue = GET_QUEUE(NUM_CORES);
   queue->set_broadcast_mode(true);
   const std::vector<uint8_t> cores{0, 1, 2, 3, 4, 5, 6, 7};
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  queue->enqueu_kernel(*kernel, {selected.grid_x, selected.grid_y, 1}, cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
   if (w16_reuse) {
     queue->enqueu_kernel(*kernel, {8, 1, 1}, cores);
   } else {
     queue->enqueu_kernel(*kernel, {16, 1, 1}, cores);
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_wall_action_linear_ring_postnorm_spm_kernel(
     uint32_t input_spm_addr,
     const at::Tensor& weight,
@@ -6698,6 +7671,7 @@ void rpu_launch_wall_action_linear_ring_postnorm_spm_kernel(
   const std::vector<uint8_t> cores{0, 1, 2, 3, 4, 5, 6, 7};
   queue->enqueu_kernel(*kernel, {8, 1, 1}, cores);
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_qwen3vl_4b_prefill_gate_up_swiglu_w8a16_spm_kernel(
     uint32_t input_spm_addr,
@@ -6753,8 +7727,14 @@ void rpu_launch_qwen3vl_4b_prefill_gate_up_swiglu_w8a16_spm_kernel(
               "Qwen3-VL 4B Prefill fused gate+up requires disjoint, "
               "256-byte-aligned in-range absolute SPM operands");
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const auto selected = rpu_pi_wall::select(rpu_pi_wall::Operation::SharedSilu,
+      rpu_pl_tiling::WeightType::Int8, false, rows, kNPerCore, kK);
+  const KernelId kernel_id = pi_wall_kernel_id(selected.ordinal);
+#else // RHINOFORGE_QWEN4_RUNTIME
   const KernelId kernel_id =
       KernelId::WALL_PREFILL_GATE_UP_SWIGLU_W8A16_M320N112;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   auto register_writer =
       RpuKernelGraph::active().stage_kernel_ddr_registers(
           kernel_id,
@@ -6772,12 +7752,20 @@ void rpu_launch_qwen3vl_4b_prefill_gate_up_swiglu_w8a16_spm_kernel(
               {GraphDdrRegisterAbi{
                    GraphDdrRegisterRole::Int8ModelWeight,
                    GraphDdrRegisterAccess::Read,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                   GraphDdrRegisterEncoding::DevAddrShift8LoHi, 32, 33},
+#else // RHINOFORGE_QWEN4_RUNTIME
                    GraphDdrRegisterEncoding::DevAddrShift8LoHi, 24, 25},
+#endif // RHINOFORGE_QWEN4_RUNTIME
                up_weight},
               {GraphDdrRegisterAbi{
                    GraphDdrRegisterRole::PerChannelScale,
                    GraphDdrRegisterAccess::Read,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                   GraphDdrRegisterEncoding::DevAddrShift8LoHi, 34, 35},
+#else // RHINOFORGE_QWEN4_RUNTIME
                    GraphDdrRegisterEncoding::DevAddrShift8LoHi, 26, 27},
+#endif // RHINOFORGE_QWEN4_RUNTIME
                up_scale}});
   for (const at::Tensor* tensor :
        {&gate_weight, &up_weight, &gate_scale, &up_scale}) {
@@ -6789,7 +7777,11 @@ void rpu_launch_qwen3vl_4b_prefill_gate_up_swiglu_w8a16_spm_kernel(
   }
   Kernel_t* kernel = GET_KERNEL(kernel_id);
   TORCH_CHECK(kernel != nullptr,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "Current Qwen3-VL prefill SwiGLU kernel missing from expansion ref");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "fused_gate_up_swiglu_w8a16_m320n112k128 missing from expansion ref");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   kernel->reset_regs();
   rpu_pl_tiling::set_parallel_linear_regs(
       *kernel, rpu_pl_tiling::ParallelLinearRegisterArgs{
@@ -6804,12 +7796,70 @@ void rpu_launch_qwen3vl_4b_prefill_gate_up_swiglu_w8a16_spm_kernel(
   auto* queue = GET_QUEUE(NUM_CORES);
   queue->set_broadcast_mode(true);
   const std::vector<uint8_t> cores{0, 1, 2, 3, 4, 5, 6, 7};
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  queue->enqueu_kernel(*kernel, {selected.grid_x, selected.grid_y, 1}, cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
   queue->enqueu_kernel(*kernel, {11, 1, 1}, cores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // The FP16 payload uses runtime M/N/K and retires each N tile independently.
 // Unlike its W8 counterpart it does not read the external scratch registers.
 template <int64_t Rows, int64_t Hidden, int64_t Intermediate>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// Generic W8A8 tile, column partition without bias: FP16 X is replicated at
+// full K on every lane, the kernel quantizes it per row, and the FP32 scale is
+// [N] in channel order. M/N/K come from the caller's owner; the tile from the
+// selector.
+void rpu_launch_linear_w8a8_spm_to_spm_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t output_spm_addr,
+    const at::Tensor& scale, int64_t M, int64_t N, int64_t K, int num_cores) {
+  validate_parallel_linear_geometry(M, N, K, /*partition=*/1, num_cores);
+  TORCH_CHECK(weight.defined() && weight.device().type() == at::kPrivateUse1 &&
+                  weight.scalar_type() == at::kChar && weight.is_contiguous() &&
+                  weight.storage_offset() == 0 &&
+                  weight.sizes() == at::IntArrayRef({N, K}),
+              "W8A8 Linear requires installed RPU int8 weight [N,K]");
+  TORCH_CHECK(scale.defined() && scale.device().type() == at::kPrivateUse1 &&
+                  scale.scalar_type() == at::kFloat && scale.is_contiguous() &&
+                  scale.storage_offset() == 0 &&
+                  scale.sizes() == at::IntArrayRef({N}),
+              "W8A8 Linear requires cold promoted RPU FP32 scale [N]");
+  TORCH_CHECK(SPM_ALLOC.is_initialized(), "W8A8 Linear requires initialized SPM");
+  const int64_t local_n = N / num_cores;
+  const uint64_t input_bytes = static_cast<uint64_t>(M) * K * 2;
+  const uint64_t output_bytes = static_cast<uint64_t>(M) * local_n * 2;
+  const uint32_t spm_base = SPM_ALLOC.addr(0, 0);
+  for (const auto& range : std::array<std::pair<uint32_t, uint64_t>, 2>{{
+           {input_spm_addr, input_bytes}, {output_spm_addr, output_bytes}}}) {
+    TORCH_CHECK(range.first >= spm_base && range.first % 256 == 0 &&
+                    range.second <= SpmAllocator::SPM_USABLE &&
+                    static_cast<uint64_t>(range.first - spm_base) <=
+                        SpmAllocator::SPM_USABLE - range.second,
+                "W8A8 Linear requires aligned bounded local SPM ranges");
+#else // RHINOFORGE_QWEN4_RUNTIME
 static void launch_hyvla_gateup_swiglu_fp16(
     uint32_t input_spm, const at::Tensor& gate_weight,
     const at::Tensor& up_weight, uint32_t output_spm, int64_t rows) {
@@ -6826,7 +7876,18 @@ static void launch_hyvla_gateup_swiglu_fp16(
                 "HyVLA fused SwiGLU requires exact contiguous FP16 device weights");
     TORCH_CHECK(RpuGetDevAddr(weight->data_ptr()) % 256 == 0,
                 "HyVLA fused SwiGLU requires aligned DDR weights");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(input_spm_addr + input_bytes <= output_spm_addr ||
+                  output_spm_addr + output_bytes <= input_spm_addr,
+              "W8A8 Linear input and output must be disjoint");
+  const auto selected = rpu_pi_wall::select(
+      rpu_pi_wall::Operation::A8Online, rpu_pl_tiling::WeightType::Int8,
+      /*acc32=*/true, static_cast<int>(M), static_cast<int>(local_n),
+      static_cast<int>(K));
+  const KernelId id = pi_wall_kernel_id(selected.ordinal);
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(gate_weight.device() == up_weight.device(),
               "HyVLA fused SwiGLU weights must share a device");
   const std::array<std::pair<uint32_t, uint64_t>, 2> regions{{
@@ -6933,8 +7994,21 @@ static void launch_wall_base_prefill_gate_up_shared(
       : fuse_silu ? KernelId::WALL_BASE_PREFILL_GATE_UP_SHARED_SILU_M384N48K128
                   : KernelId::WALL_BASE_PREFILL_GATE_UP_SHARED_A_M384N48K128;
   TORCH_CHECK(KernelCache::instance().has_loaded(id), "Wall shared-input Prefill payload unavailable");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   auto writer = RpuKernelGraph::active().stage_kernel_ddr_registers(id,
       std::vector<GraphDdrRegisterOperandSpec>{
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        {{GraphDdrRegisterRole::Int8ModelWeight, GraphDdrRegisterAccess::Read,
+          GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, weight},
+        {{GraphDdrRegisterRole::Fp32PerChannelScale, GraphDdrRegisterAccess::Read,
+          GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, scale}});
+  for (const auto* tensor : {&weight, &scale}) {
+    const uint64_t address = RpuGetDevAddr(tensor->data_ptr());
+    TORCH_CHECK(address && address % 256 == 0 && (address >> 8) <= UINT32_MAX,
+                "W8A8 Linear DDR operand exceeds the aligned shift8 ABI");
+    rpu_ddr_flush(tensor->data_ptr());
+  }
+#else // RHINOFORGE_QWEN4_RUNTIME
           {{GraphDdrRegisterRole::Int8ModelWeight, GraphDdrRegisterAccess::Read,
             GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, gate_weight},
           {{GraphDdrRegisterRole::PerChannelScale, GraphDdrRegisterAccess::Read,
@@ -6944,18 +8018,53 @@ static void launch_wall_base_prefill_gate_up_shared(
           {{GraphDdrRegisterRole::PerChannelScale, GraphDdrRegisterAccess::Read,
             GraphDdrRegisterEncoding::DevAddrShift8LoHi, 26, 27}, up_scale}});
   for (const auto* t : tensors) rpu_ddr_flush(t->data_ptr());
+#endif // RHINOFORGE_QWEN4_RUNTIME
   auto* kernel = GET_KERNEL(id);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(kernel != nullptr,
+              rpu_pi_wall::candidate_names[selected.ordinal],
+              " missing from the selected operator ref");
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(kernel, "Wall shared-input Prefill kernel missing");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   kernel->reset_regs();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  rpu_pl_tiling::set_parallel_linear_regs(
+      *kernel, rpu_pl_tiling::ParallelLinearRegisterArgs{
+                   input_spm_addr, RpuGetDevAddr(weight.data_ptr()),
+                   output_spm_addr, 0,
+                   static_cast<uint32_t>(M), static_cast<uint32_t>(local_n),
+                   static_cast<uint32_t>(K), 0,
+                   static_cast<uint16_t>(num_cores),
+                   static_cast<uint32_t>(K * 2),
+                   static_cast<uint32_t>(local_n * 2),
+                   RpuGetDevAddr(scale.data_ptr()),
+                   /*partition=*/1, /*dtype_mode=*/1, /*x_dtype=*/2});
+  kernel->set_regs(50, static_cast<uint16_t>(0x57f0));
+  kernel->set_regs(51, static_cast<uint16_t>(0xd7f0));
+  kernel->set_regs(64, selected.grid_x);
+  kernel->set_regs(65, selected.grid_y);
+  kernel->set_regs(66, static_cast<uint16_t>(1));
+#else // RHINOFORGE_QWEN4_RUNTIME
   rpu_pl_tiling::set_parallel_linear_regs(*kernel, {
       input, 0, gate, 0, static_cast<uint32_t>(rows), kLocalN, kK, 0, kCores,
       kK * 2, kLocalN * 2, 0, 1, 1});
   TORCH_CHECK(kernel->set_regs(28, static_cast<uint16_t>(up)) == 0 &&
                   kernel->set_regs(29, static_cast<uint16_t>(up >> 16)) == 0,
               "Wall shared-input Prefill Up address write failed");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   writer.write(*kernel);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  auto* queue = GET_QUEUE(num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
   auto* queue = GET_QUEUE(kCores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   queue->set_broadcast_mode(true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  std::vector<uint8_t> core_list;
+  for (int i = 0; i < num_cores; ++i) core_list.push_back(static_cast<uint8_t>(i));
+  queue->enqueu_kernel(*kernel, {selected.grid_x, selected.grid_y, static_cast<uint16_t>(1)}, core_list);
+#else // RHINOFORGE_QWEN4_RUNTIME
   queue->enqueu_kernel(*kernel, {29, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
 
@@ -6981,9 +8090,67 @@ void rpu_launch_wall_base_prefill_gate_up_shared_silu_no_up_spm_kernel(
     const at::Tensor& gate_scale, const at::Tensor& up_scale) {
   launch_wall_base_prefill_gate_up_shared(input, gate_weight, up_weight, gate, up,
                                           rows, gate_scale, up_scale, true, true);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+static ActionNvfp4V2Plan plan_action_nvfp4_v2(
+    const at::Tensor& weight, const at::Tensor& scale, int64_t rows, int64_t n,
+    int64_t k, int partition, int cores, bool linear_acc32, bool pi05,
+    const at::Tensor& tile_scale, uint32_t spm_scale, int db_candidate) {
+  const bool col = partition == 1;
+  TORCH_CHECK(cores == 4 || cores == 6 || cores == 8,
+              "Action NVFP4 v2 requires 4, 6 or 8 lanes");
+  // Q/O keep 2048; the MLP is 4096, or its zero-padded six-lane width.
+  const int64_t mlp = v3::pi05_mlp_physical_size(
+      4096, cores, v3::Pi05ReducedPrecision::NVFP4);
+  const int64_t ln = col ? n / cores : n, lk = col ? k : k / cores;
+  // An explicit DB candidate (1, or 2 for a full tile-contiguous scale owner)
+  // names its payload instead of the Pi routing below.
+  const bool candidate_tscale = db_candidate == 2;
+  TORCH_CHECK(db_candidate >= 0 && db_candidate <= 2 &&
+                  (db_candidate == 0 || (!linear_acc32 && cores == 8 &&
+                   rows > 0 && rows <= 64 && ln % 64 == 0 && lk % 128 == 0)),
+              "Pi DB candidate requires ACC16/TP8/M<=64 and full N64/K128 tiles");
+  TORCH_CHECK((col && k == 1024 && (n == 2048 || n == mlp) && n % (cores * 16) == 0) ||
+                  (partition == 0 && n == 1024 && (k == 2048 || k == mlp) &&
+                   k % (cores * 64) == 0),
+              "Action NVFP4 v2 requires admitted projection geometry");
+  TORCH_CHECK(weight.scalar_type() == at::kByte && scale.scalar_type() == at::kByte &&
+                  weight.device().type() == at::kPrivateUse1 && scale.device() == weight.device() &&
+                  weight.is_contiguous() && scale.is_contiguous() &&
+                  weight.sizes() == at::IntArrayRef({n, k / 2}) &&
+                  (candidate_tscale
+                      ? scale.sizes() == at::IntArrayRef({ln / 64, lk / 128, 8, 512})
+                      : scale.sizes() == at::IntArrayRef({k / 16, n})),
+              "Action NVFP4 v2 packed weight/FP8 scale shape, dtype or device mismatch");
+  if (candidate_tscale) {
+    TORCH_CHECK(RpuGetDevAddr(scale.data_ptr()) % 4096 == 0,
+                "Pi tile-contiguous scale requires a 4096-byte aligned full owner");
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_wall_base_prefill_gate_up_shared_fp16_spm_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate, int64_t rows) {
@@ -6997,7 +8164,47 @@ void rpu_launch_wall_base_prefill_gate_up_shared_fp16_spm_kernel(
                     t->scalar_type() == at::kHalf && t->is_contiguous() &&
                     t->storage_offset() == 0 && t->sizes() == at::IntArrayRef({kN, kK}),
                 "Wall FP16 shared-input Prefill requires exact FP16 weights");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const bool gate_up = col && n == mlp;
+  const auto tile = db_candidate ? rpu_pl_tiling::TilePick{64, 64, 128} : linear_acc32
+      ? rpu_pl_tiling::TilePick{gate_up ? 48 : 64, gate_up ? 384 : 320}
+      : rpu_pl_tiling::select_tile_nvfp4_acc16(rows, ln, lk);
+  // Pi rows <= 64 on the M320N64 tile may take its double-buffered sibling,
+  // which has the same register ABI and output bytes.
+  const bool double_buffered = !db_candidate && pi05 && !linear_acc32 && cores == 8 &&
+      ln % 64 == 0 && lk % 128 == 0 && tile.n_tile == 64 && tile.m_tile == 320 &&
+      pi05_nvfp4_acc16_linear_double_buffered(rows);
+  // That sibling reads the same scales from a tile-contiguous companion when
+  // the caller installed one (rpu_pack_pi05_nvfp4_tile_scale).
+  const bool tile_scaled = double_buffered && tile_scale.defined();
+  TORCH_CHECK(!tile_scaled ||
+                  (tile_scale.scalar_type() == at::kByte && tile_scale.device() == scale.device() &&
+                   tile_scale.is_contiguous() && tile_scale.sizes() == scale.sizes() &&
+                   lk % 128 == 0 && ln % 64 == 0),
+              "Action NVFP4 v2 tile-scale companion shape, dtype or device mismatch");
+  // Its SPM-scale sibling reads this core's tiles of the same companion from
+  // the slab at spm_scale, which the caller filled.
+  const bool spm_scaled = spm_scale != 0;
+  TORCH_CHECK(!spm_scaled ||
+                  (tile_scaled && SPM_ALLOC.is_initialized() &&
+                   spm_scale >= SPM_ALLOC.addr(0, 0) && spm_scale % 256 == 0 &&
+                   uint64_t{spm_scale - SPM_ALLOC.addr(0, 0)} + k / 16 * n / cores <= SpmAllocator::SPM_USABLE),
+              "Action NVFP4 v2 SPM scale requires the tile-scale payload and an in-range slab");
+  const uint16_t nt = tile.n_tile, mt = double_buffered ? 64 : tile.m_tile;
+  const auto id = db_candidate
+      ? (candidate_tscale ? KernelId::PI05_NVFP4_LINEAR_DB_TSCALE : KernelId::PI05_NVFP4_LINEAR_DB)
+      : linear_acc32
+      ? (gate_up ? KernelId::PARALLEL_LINEAR_NVFP4_V2_M384N48
+                 : KernelId::PARALLEL_LINEAR_NVFP4_V2_M320N64)
+      : spm_scaled ? KernelId::PI05_NVFP4_LINEAR_DB_SSPM
+      : tile_scaled ? KernelId::PI05_NVFP4_LINEAR_DB_TSCALE
+      : double_buffered ? KernelId::PI05_NVFP4_LINEAR_DB
+                        : autotile_nvfp4_acc16_kernel_id(tile.n_tile);
+  return {id, spm_scaled, tile_scaled ? &tile_scale : &scale, ln, lk,
+          static_cast<uint16_t>((ln + nt - 1) / nt), static_cast<uint16_t>((rows + mt - 1) / mt)};
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(SPM_ALLOC.is_initialized(), "Wall FP16 Prefill requires initialized SPM");
   const uint64_t base = SPM_ALLOC.addr(0, 0);
   const std::pair<uint64_t, uint64_t> slabs[] = {
@@ -7047,8 +8254,19 @@ void rpu_launch_wall_base_prefill_gate_up_shared_fp16_spm_kernel(
   auto* queue = GET_QUEUE(kCores);
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {18, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Registers 0..27 of the plan's payload; the DDR writer fills 2/3 (and 20/21
+// unless the scales are in SPM).
+template <typename Kernel>
+static void write_action_nvfp4_v2_regs(
+    Kernel& kernel, const ActionNvfp4V2Plan& plan, uint32_t input, uint32_t output,
+    int64_t rows, int partition, int cores, uint32_t tensor_scale, uint16_t layer,
+    uint32_t spm_scale) {
+  const auto u16 = [&](int reg, uint16_t value) { kernel.set_regs(reg, value); };
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_lingbot2_prefill_gate_up_shared_a_w8_m224_spm_kernel(
     uint32_t input_spm_addr,
     const at::Tensor& gate_weight,
@@ -9072,8 +10290,18 @@ static void launch_pi05_denoise_gate_up_geglu_nvfp4_m50(
   TORCH_CHECK(kernel, "Pi NVFP4 GeGLU kernel missing from expansion REF");
   kernel->reset_regs();
   const auto u16 = [&](int reg, uint16_t value) { kernel->set_regs(reg, value); };
+#endif // RHINOFORGE_QWEN4_RUNTIME
   const auto u32 = [&](int reg, uint32_t value) { u16(reg, value & 0xffff); u16(reg + 1, value >> 16); };
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  const int64_t ln = plan.ln, lk = plan.lk;
+#endif // RHINOFORGE_QWEN4_RUNTIME
   u32(0, input); u32(4, output); u32(6, 0);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  u16(8, rows); u32(10, ln); u16(12, lk); u16(13, lk / 64);
+  u16(14, 0); u16(15, cores); u32(16, lk * 2); u32(18, ln * 2);
+  u32(22, cores * ln * 2); u32(24, tensor_scale); u16(26, partition == 1); u16(27, layer);
+  if (plan.spm_scaled) u32(20, spm_scale);
+#else // RHINOFORGE_QWEN4_RUNTIME
   u16(8, kM); u32(10, kLocalN); u16(12, kK); u16(13, kK / 64);
   u16(14, 0); u16(15, NUM_CORES); u32(16, kK * 2); u32(18, kLocalN * 2);
   u32(22, NUM_CORES * kLocalN * 2); u32(24, gate_tensor_scale);
@@ -9765,12 +10993,40 @@ void rpu_launch_wall_base_nvfp4_qkv_bias_spm_kernel(
   auto* queue = GET_QUEUE(NUM_CORES);
   queue->set_broadcast_mode(true);
   queue->enqueu_kernel(*kernel, {4, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 static void launch_action_nvfp4_v2_kernel(
     uint32_t input, const at::Tensor& weight, uint32_t output,
     int64_t rows, int64_t n, int64_t k, int partition, int cores,
     const at::Tensor& scale, uint32_t tensor_scale, uint16_t layer,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool linear_acc32, bool pi05 = false, const at::Tensor& tile_scale = at::Tensor(),
+    uint32_t spm_scale = 0, const Pi05SplitKvMerge* merge = nullptr, int db_candidate = 0) {
+  const auto plan = plan_action_nvfp4_v2(weight, scale, rows, n, k, partition, cores,
+                                         linear_acc32, pi05, tile_scale, spm_scale,
+                                         db_candidate);
+  const at::Tensor& block_scale = *plan.block_scale;
+  // A merge left by the split-KV attention writes this launch's input rows.
+  // The one-row-block SPM-scale payload has a merge + O sibling, which runs
+  // the merge on blocks [0, merge grid) and this Linear's N64 blocks after
+  // them; any other payload runs after the merge.
+  const bool merge_o = merge != nullptr && plan.id == KernelId::PI05_NVFP4_LINEAR_DB_SSPM &&
+                       plan.gy == 1 && partition == 0;
+  if (merge != nullptr && !merge_o) rpu_launch_pi05_split_kv_merge(*merge);
+  const KernelId id = !merge_o ? plan.id
+      : merge->rot_ov ? KernelId::PI05_SPLIT_KV_MERGE_ROT_OV_O_NVFP4_ACC16_M64N64K128_DB_SSPM
+                      : KernelId::PI05_SPLIT_KV_MERGE_O_NVFP4_ACC16_M64N64K128_DB_SSPM;
+  std::vector<GraphDdrRegisterOperandSpec> ddr_operands{
+      {{GraphDdrRegisterRole::PackedFp4ModelWeight, GraphDdrRegisterAccess::Read,
+        GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, weight}};
+  if (!plan.spm_scaled) {
+    ddr_operands.push_back(
+        {{GraphDdrRegisterRole::Fp8BlockScale, GraphDdrRegisterAccess::Read,
+          GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, block_scale});
+  }
+  auto writer = RpuKernelGraph::active().stage_kernel_ddr_registers(id, std::move(ddr_operands));
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool linear_acc32) {
   const bool col = partition == 1;
   TORCH_CHECK((col && k == 1024 && (n == 2048 || n == 4096)) ||
@@ -9798,11 +11054,28 @@ static void launch_action_nvfp4_v2_kernel(
             GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, weight},
           {{GraphDdrRegisterRole::Fp8BlockScale, GraphDdrRegisterAccess::Read,
             GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, scale}});
+#endif // RHINOFORGE_QWEN4_RUNTIME
   rpu_ddr_flush(weight.data_ptr());
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  rpu_ddr_flush(block_scale.data_ptr());
+#else // RHINOFORGE_QWEN4_RUNTIME
   rpu_ddr_flush(scale.data_ptr());
+#endif // RHINOFORGE_QWEN4_RUNTIME
   auto* kernel = GET_KERNEL(id);
   TORCH_CHECK(kernel, "Action NVFP4 v2 kernel missing: install the striped-v2 expansion REF");
   kernel->reset_regs();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  write_action_nvfp4_v2_regs(*kernel, plan, input, output, rows, partition, cores,
+                             tensor_scale, layer, spm_scale);
+  uint16_t gx = plan.gx;
+  if (merge_o) {
+    // The Linear's blocks wait at core counter 0 for every merge block.
+    gx += pi05_split_kv_write_merge_o_regs(kernel, *merge);
+    kernel->set_regs(128, uint32_t{0});
+    kernel->set_regs(130, uint32_t{0});
+  }
+  kernel->set_regs(64, gx); kernel->set_regs(65, plan.gy); kernel->set_regs(66, uint16_t{1});
+#else // RHINOFORGE_QWEN4_RUNTIME
   const auto u16 = [&](int reg, uint16_t value) { kernel->set_regs(reg, value); };
   const auto u32 = [&](int reg, uint32_t value) { u16(reg, value & 0xffff); u16(reg + 1, value >> 16); };
   u32(0, input); u32(4, output); u32(6, 0);
@@ -9811,10 +11084,17 @@ static void launch_action_nvfp4_v2_kernel(
   u32(22, cores * ln * 2); u32(24, tensor_scale); u16(26, col); u16(27, layer);
   const uint16_t gx = (ln + nt - 1) / nt, gy = (rows + mt - 1) / mt;
   u16(64, gx); u16(65, gy); u16(66, 1);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   writer.write(*kernel);
   auto* queue = GET_QUEUE(cores);
   queue->set_broadcast_mode(true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  std::vector<uint8_t> core_list;
+  for (int core = 0; core < cores; ++core) core_list.push_back(core);
+  queue->enqueu_kernel(*kernel, {gx, plan.gy, uint16_t{1}}, core_list);
+#else // RHINOFORGE_QWEN4_RUNTIME
   queue->enqueu_kernel(*kernel, {gx, gy, uint16_t{1}}, {0,1,2,3,4,5,6,7});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 
@@ -9822,10 +11102,26 @@ void rpu_launch_pi05_nvfp4_v2_kernel(
     uint32_t input, const at::Tensor& weight, uint32_t output,
     int64_t rows, int64_t n, int64_t k, int partition, int cores,
     const at::Tensor& scale, uint32_t tensor_scale, uint16_t layer,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool linear_acc32, const at::Tensor& tile_scale, uint32_t spm_scale,
+    const Pi05SplitKvMerge* merge) {
+  TORCH_CHECK((cores == 4 || cores == 6 || cores == 8) && rows > 0 && rows <= 64 &&
+                  layer < 18 && tensor_scale != 0 &&
+                  (cores == 8 || (!tile_scale.defined() && spm_scale == 0 && merge == nullptr)),
+              "Pi05 NVFP4 v2 requires 4, 6 or 8 lanes, <=64 action rows, layer<18 and tensor-scale SPM");
+  TORCH_CHECK(merge == nullptr ||
+                  (cores == 8 && merge->plan.seq_q == rows && SPM_ALLOC.addr(0, merge->output_off) == input),
+              "Pi05 NVFP4 v2 input rows differ from the deferred merge's output");
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool linear_acc32) {
   TORCH_CHECK(cores == 8 && rows > 0 && rows <= 64 && layer < 18 && tensor_scale != 0,
               "Pi05 NVFP4 v2 requires TP8, <=64 action rows, layer<18 and tensor-scale SPM");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   launch_action_nvfp4_v2_kernel(input, weight, output, rows, n, k, partition,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                               cores, scale, tensor_scale, layer, linear_acc32,
+                               /*pi05=*/true, tile_scale, spm_scale, merge);
+#else // RHINOFORGE_QWEN4_RUNTIME
                                cores, scale, tensor_scale, layer, linear_acc32);
 }
 
@@ -9976,6 +11272,7 @@ void rpu_launch_g05_gate_up_swiglu_nvfp4_acc32_kernel(
   launch_g05_gate_up_nvfp4_typed(input, gate_weight, up_weight, gate_output, up_output,
       gate_scale, up_scale, gate_tensor_scale, up_tensor_scale, layer,
       KernelId::G05_GATE_UP_SWIGLU_NVFP4_ACC32_M32N512K1024_N128);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 

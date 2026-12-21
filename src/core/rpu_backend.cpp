@@ -7,9 +7,14 @@
 
 #include <ATen/native/TensorShape.h>
 #include <ATen/Parallel.h>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <ATen/record_function.h>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <ATen/ops/view.h>
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <ATen/ops/as_strided_native.h>
 #include <ATen/ops/squeeze_native.h>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <c10/util/Half.h>
 #include <pybind11/pybind11.h>
 #if defined(__aarch64__)
@@ -18,9 +23,18 @@
 
 #include "rpu_ops.h"
 #include "rpu_host_argmax.h"
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "rpu_host_sample.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_tensor_ops.h"
 #include "rpu_profile.h"
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "rpu_worker_pool.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "graph/execution_coordinator.h"
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "graph/graph_async_end.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include "rpu_runtime_state.h"  // v5-07: g_chunk_size_override + g_debug_tensors + 9 accessors (D-06)
 
@@ -49,6 +63,9 @@ void graph_clear_passthrough_kernel_queues();
 #include "fused_model_base.h"    // v3::detail::prefer_balanced_chunk (chunk_helpers)
 #include "graph/graph_pybind.h"  // P5: expose Graph / GraphCache / GraphSignature to Python
 #include <algorithm>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <array>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -56,8 +73,10 @@ void graph_clear_passthrough_kernel_queues();
 #include <unordered_map>
 #include <atomic>
 #include <filesystem>
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <unistd.h>
 #include "rhino_launch_def.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <mutex>
 
 using namespace at;
@@ -372,6 +391,171 @@ void rpu_qwen3vl_publish_inputs(at::TensorList tensors) {
   }
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen35_vla_copy_prefix_(
+    at::TensorList source_k, at::TensorList source_v,
+    at::TensorList destination_k, at::TensorList destination_v,
+    int64_t prefix_len, int64_t bucket_len) {
+  constexpr const char* operation = "qwen35_vla_copy_prefix_";
+  // This is host transport between completed graphs, never a captured op.
+  // Keep the process claim through the flushes and copies so another Graph
+  // cannot begin between admission and these host-visible DDR writes.
+  RpuExecutionCleanupGuard transport_guard(operation);
+  TORCH_CHECK(prefix_len >= 1 && prefix_len <= 384 &&
+                  (bucket_len == prefix_len ||
+                   bucket_len == ((prefix_len + 63) / 64) * 64),
+              operation, ": prefix/bucket must be exact or the next 64-row bucket");
+  TORCH_CHECK(source_k.size() == 6 && source_v.size() == 6 &&
+                  destination_k.size() == 6 && destination_v.size() == 6,
+              operation, ": expected six source and destination K/V caches");
+
+  // [1, blocks, 1, head_dim/16=16, cores=8, 16, 16], FP16.
+  constexpr size_t block_elements = 16 * 8 * 16 * 16;
+  constexpr size_t block_bytes = block_elements * sizeof(c10::Half);
+  const int64_t copy_blocks = (prefix_len + 15) / 16;
+  const int64_t write_blocks = (bucket_len + 15) / 16;
+  const size_t copy_bytes = static_cast<size_t>(copy_blocks) * block_bytes;
+  const size_t write_bytes = static_cast<size_t>(write_blocks) * block_bytes;
+  std::array<const at::Tensor*, 12> sources{}, destinations{};
+  for (size_t layer = 0; layer < 6; ++layer) {
+    sources[2 * layer] = &source_k[layer];
+    sources[2 * layer + 1] = &source_v[layer];
+    destinations[2 * layer] = &destination_k[layer];
+    destinations[2 * layer + 1] = &destination_v[layer];
+  }
+  for (size_t index = 0; index < sources.size(); ++index) {
+    for (bool destination : {false, true}) {
+      const auto& tensor = *(destination ? destinations[index] : sources[index]);
+      TORCH_CHECK(tensor.defined() &&
+                      tensor.device().type() == c10::DeviceType::PrivateUse1 &&
+                      tensor.scalar_type() == at::kHalf && tensor.dim() == 7 &&
+                      tensor.is_contiguous() && !tensor.requires_grad(),
+                  operation, ": caches must be contiguous inference RPU FP16 7D tensors");
+      TORCH_CHECK(tensor.size(0) == 1 && tensor.size(2) == 1 &&
+                      tensor.size(3) == 16 && tensor.size(4) == 8 &&
+                      tensor.size(5) == 16 && tensor.size(6) == 16 &&
+                      tensor.size(1) >= (destination
+                          ? (bucket_len + 32 + 15) / 16 : copy_blocks),
+                  operation, ": cache topology or prefix/action capacity mismatch");
+    }
+  }
+  // Validate the complete batch before any flush, write, or version bump.
+  // Cross-layer aliases matter: an early destination may alias a later source.
+  // A destination may instead be exactly its own source, for every layer or
+  // none: the Action stage then reads the base prefix in place, and only the
+  // padding rows [prefix_len, bucket_len) are written here.
+  const auto same_cache = [](const at::Tensor& lhs, const at::Tensor& rhs) {
+    return lhs.data_ptr() == rhs.data_ptr() && lhs.nbytes() == rhs.nbytes();
+  };
+  const bool in_place = same_cache(*destinations[0], *sources[0]);
+  for (size_t index = 0; index < destinations.size(); ++index) {
+    TORCH_CHECK(same_cache(*destinations[index], *sources[index]) == in_place,
+                operation, ": every destination must be its own source, or none");
+    for (size_t source = 0; source < sources.size(); ++source) {
+      if (in_place && source == index) continue;
+      TORCH_CHECK(!rpu_host_tensor_byte_ranges_overlap(
+                      *destinations[index], *sources[source]),
+                  operation, ": destination overlaps a source cache");
+    }
+    for (size_t earlier = 0; earlier < index; ++earlier) {
+      TORCH_CHECK(!rpu_host_tensor_byte_ranges_overlap(
+                      *destinations[index], *destinations[earlier]),
+                  operation, ": destination caches overlap");
+    }
+  }
+
+  // In place an exact prefix writes nothing.
+  if (in_place && prefix_len == bucket_len) return;
+
+  const bool flush_enabled = g_rpu_ddr_flush_force_enabled;
+  // In place, writes start at the block holding prefix_len.
+  const int64_t first_block = in_place ? prefix_len / 16 : 0;
+  std::array<void*, 12> source_ptrs{}, destination_ptrs{}, publish_ptrs{};
+  std::array<size_t, 12> source_sizes{}, publish_sizes{};
+  for (size_t index = 0; index < sources.size(); ++index) {
+    source_ptrs[index] = sources[index]->data_ptr();
+    destination_ptrs[index] = destinations[index]->data_ptr();
+    source_sizes[index] = copy_bytes;
+    publish_ptrs[index] = static_cast<uint8_t*>(destination_ptrs[index]) +
+        static_cast<size_t>(first_block) * block_bytes;
+    publish_sizes[index] = write_bytes - static_cast<size_t>(first_block) * block_bytes;
+  }
+  // The CPU reads every copied source row; in place it reads none.
+  if (flush_enabled && !in_place) {
+    RECORD_FUNCTION("qwen35_vla_prefix::source_visibility", {});
+    rhino_lkn::RpuDdrFlushBatch(source_ptrs.data(), source_sizes.data(), source_ptrs.size());
+  }
+  {
+    RECORD_FUNCTION("qwen35_vla_prefix::copy_padding_and_publish", {});
+    for (size_t index = 0; index < destinations.size(); ++index) {
+      if (!destinations[index]->is_inference()) {
+        destinations[index]->unsafeGetTensorImpl()->bump_version();
+      }
+    }
+    // All tensor/alias validation and source visibility precede the workers.
+    // Each worker copies and publishes only its disjoint destination ranges.
+    // RpuDdrFlushBatch performs range-local cache maintenance and a completion
+    // barrier, without queue, allocation-registry, or tensor operations. Keep
+    // publication on the writer and join every worker before returning to the
+    // Action graph. Respect the caller's CPU thread budget; ATen's header-only
+    // parallel_for is serial in extensions built without OpenMP, and a thread
+    // start per request would cost as much as the writes.
+    const auto copy_range = [&](int64_t begin, int64_t end) {
+      if (in_place && flush_enabled && begin < end) {
+        // The partial block shares cache lines with device-written prefix
+        // rows: drop stale CPU copies before rewriting those lines.
+        rhino_lkn::RpuDdrFlushBatch(
+            publish_ptrs.data() + begin, publish_sizes.data() + begin,
+            static_cast<size_t>(end - begin));
+      }
+      for (int64_t index = begin; index < end; ++index) {
+        auto* destination = static_cast<c10::Half*>(destination_ptrs[index]);
+        if (!in_place) std::memcpy(destination, source_ptrs[index], copy_bytes);
+        if (prefix_len == bucket_len) continue;
+        int64_t block = prefix_len / 16;
+        const int64_t tail = prefix_len % 16;
+        if (tail != 0) {
+          auto* partial = destination + static_cast<size_t>(block) * block_elements;
+          if (index % 2 == 0) {
+            // K: [head_dim/16, core, token-within-block, dim-within-tile].
+            for (size_t tile = 0; tile < 16 * 8; ++tile) {
+              std::memset(partial + tile * 256 + tail * 16, 0,
+                          static_cast<size_t>(16 - tail) * 16 * sizeof(c10::Half));
+            }
+          } else {
+            // V transposes the final two axes, so tokens are the innermost axis.
+            for (size_t row = 0; row < 16 * 8 * 16; ++row) {
+              std::memset(partial + row * 16 + tail, 0,
+                          static_cast<size_t>(16 - tail) * sizeof(c10::Half));
+            }
+          }
+          ++block;
+        }
+        const int64_t zero_blocks = bucket_len / 16 - block;
+        if (zero_blocks > 0) {
+          std::memset(destination + static_cast<size_t>(block) * block_elements, 0,
+                      static_cast<size_t>(zero_blocks) * block_bytes);
+        }
+      }
+      if (flush_enabled && begin < end) {
+        rhino_lkn::RpuDdrFlushBatch(
+            publish_ptrs.data() + begin, publish_sizes.data() + begin,
+            static_cast<size_t>(end - begin));
+      }
+    };
+    const int threads = at::in_parallel_region()
+        ? 1 : std::max(1, std::min(4, at::get_num_threads()));
+    const int64_t count = static_cast<int64_t>(destinations.size());
+    // The pool joins every step before this returns: a failure cannot leave
+    // writes running after the tensors or execution claim are released.
+    rpu_workers::parallel_steps(
+        static_cast<size_t>(count), threads, [&](size_t index) {
+          copy_range(static_cast<int64_t>(index), static_cast<int64_t>(index) + 1);
+        });
+  }
+}
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // =============================================================================
 // Global Debug and Profile Switches - 默认关闭
 // =============================================================================
@@ -602,7 +786,11 @@ at::Tensor host_top1_impl(
 
 at::Tensor rpu_lm_head_logits_top1(const at::Tensor& logits) {
   TORCH_CHECK(logits.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "lm_head_logits_top1: logits must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "lm_head_logits_top1: logits must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   return host_top1_impl(logits, /*copy_result_to_rpu=*/true);
 }
 
@@ -614,6 +802,173 @@ at::Tensor rpu_argmax_lastdim_host(const at::Tensor& logits) {
               "argmax_lastdim_host expects 2-D [rows, cols] logits, got ",
               logits.dim(), "-D");
   return host_top1_impl(logits, /*copy_result_to_rpu=*/false);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+}
+
+std::tuple<at::Tensor, at::Tensor> rpu_argmax_lastdim_host_values(
+    const at::Tensor& logits) {
+  const bool on_rpu = logits.device().type() == c10::DeviceType::PrivateUse1;
+  TORCH_CHECK(on_rpu || logits.device().is_cpu(),
+              "argmax_lastdim_host_values: logits must be on CPU or RPU, got ",
+              logits.device());
+  TORCH_CHECK(logits.dim() == 2,
+              "argmax_lastdim_host_values expects 2-D [rows, cols] logits, got ",
+              logits.dim(), "-D");
+  TORCH_CHECK(logits.scalar_type() == at::kHalf ||
+                  (!on_rpu && logits.scalar_type() == at::kFloat),
+              "argmax_lastdim_host_values: logits must be fp16 (or CPU fp32), got ",
+              logits.scalar_type());
+  TORCH_CHECK(logits.is_contiguous(),
+              "argmax_lastdim_host_values: logits must be contiguous");
+  TORCH_CHECK(logits.size(1) > 0,
+              "argmax_lastdim_host_values: empty last dimension");
+  if (on_rpu) {
+    const at::Tensor cpu_logits = rpu_to_cpu_zerocopy(logits, /*flush=*/false);
+    if (logits.nbytes() != 0) {
+      rpu_ddr_flush_force_sized(logits.data_ptr(), logits.nbytes());
+    }
+    return rpu::host_argmax::reduce_cpu_rows_with_values(cpu_logits);
+  }
+  return rpu::host_argmax::reduce_cpu_rows_with_values(logits);
+}
+
+at::Tensor rpu_argmax_lastdim_finite_host(const at::Tensor& logits) {
+  const bool on_rpu = logits.device().type() == c10::DeviceType::PrivateUse1;
+  TORCH_CHECK(on_rpu || logits.device().is_cpu(),
+              "argmax_lastdim_finite_host: logits must be on CPU or RPU, got ",
+              logits.device());
+  TORCH_CHECK(logits.dim() == 2,
+              "argmax_lastdim_finite_host expects 2-D [rows, cols] logits, got ",
+              logits.dim(), "-D");
+  TORCH_CHECK(logits.scalar_type() == at::kHalf ||
+                  (!on_rpu && logits.scalar_type() == at::kFloat),
+              "argmax_lastdim_finite_host: logits must be fp16 (or CPU fp32), got ",
+              logits.scalar_type());
+  TORCH_CHECK(logits.is_contiguous(),
+              "argmax_lastdim_finite_host: logits must be contiguous");
+  TORCH_CHECK(logits.size(1) > 0,
+              "argmax_lastdim_finite_host: empty last dimension");
+  if (on_rpu) {
+    const at::Tensor cpu_logits = rpu_to_cpu_zerocopy(logits, /*flush=*/false);
+    if (logits.nbytes() != 0) {
+      rpu_ddr_flush_force_sized(logits.data_ptr(), logits.nbytes());
+    }
+    return rpu::host_argmax::reduce_cpu_rows_finite(cpu_logits);
+  }
+  return rpu::host_argmax::reduce_cpu_rows_finite(logits);
+}
+
+at::Tensor rpu_fp16_softcap_to_f32_host(
+    const at::Tensor& logits, int64_t cols, double softcap) {
+  const bool on_rpu = logits.device().type() == c10::DeviceType::PrivateUse1;
+  TORCH_CHECK(on_rpu || logits.device().is_cpu(),
+              "fp16_softcap_to_f32_host: logits must be on CPU or RPU, got ",
+              logits.device());
+  TORCH_CHECK(logits.dim() == 2 && logits.scalar_type() == at::kHalf &&
+                  logits.is_contiguous(),
+              "fp16_softcap_to_f32_host expects contiguous 2-D FP16 [rows, phys_cols] logits");
+  const int64_t rows = logits.size(0);
+  const int64_t phys_cols = logits.size(1);
+  const int64_t out_cols = cols < 0 ? phys_cols : cols;
+  TORCH_CHECK(out_cols > 0 && out_cols <= phys_cols,
+              "fp16_softcap_to_f32_host: invalid cols=", cols,
+              " for phys_cols=", phys_cols);
+  if (rows == 0) {
+    return at::empty(
+        {0, out_cols}, at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
+  }
+
+  static std::mutex lut_mu;
+  static std::vector<std::pair<uint64_t, std::shared_ptr<std::array<float, 65536>>>> lut_cache;
+  const double key_val = (softcap > 0.0) ? softcap : 0.0;
+  uint64_t key_bits = 0;
+  std::memcpy(&key_bits, &key_val, sizeof(key_bits));
+
+  std::shared_ptr<std::array<float, 65536>> lut;
+  {
+    std::lock_guard<std::mutex> lock(lut_mu);
+    for (const auto& entry : lut_cache) {
+      if (entry.first == key_bits) {
+        lut = entry.second;
+        break;
+      }
+    }
+    if (!lut) {
+      auto built = std::make_shared<std::array<float, 65536>>();
+      auto table_h = at::empty(
+          {65536}, at::TensorOptions().dtype(at::kHalf).device(at::kCPU));
+      auto* raw_u16 = reinterpret_cast<uint16_t*>(table_h.data_ptr<c10::Half>());
+      for (uint32_t i = 0; i < 65536; ++i) {
+        raw_u16[i] = static_cast<uint16_t>(i);
+      }
+      auto table_f = table_h.to(at::kFloat);
+      if (key_val > 0.0) {
+        table_f.div_(key_val).tanh_().mul_(key_val);
+      }
+      std::memcpy(built->data(), table_f.data_ptr<float>(), 65536 * sizeof(float));
+      if (lut_cache.size() >= 8) {
+        lut_cache.erase(lut_cache.begin());
+      }
+      lut_cache.emplace_back(key_bits, built);
+      lut = std::move(built);
+    }
+  }
+
+  at::Tensor cpu_view = logits;
+  if (on_rpu) {
+    cpu_view = rpu_to_cpu_zerocopy(logits, /*flush=*/false);
+    if (logits.nbytes() != 0) {
+      rpu_ddr_flush_force_sized(logits.data_ptr(), logits.nbytes());
+    }
+  }
+  at::Tensor out = at::empty(
+      {rows, out_cols}, at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
+  const auto* src = reinterpret_cast<const uint16_t*>(cpu_view.data_ptr<c10::Half>());
+  float* dst = out.data_ptr<float>();
+  const float* lut_ptr = lut->data();
+  const int64_t total = rows * out_cols;
+  at::parallel_for(0, total, 16384, [&](int64_t begin, int64_t end) {
+    if (out_cols == phys_cols) {
+      for (int64_t idx = begin; idx < end; ++idx) {
+        dst[idx] = lut_ptr[src[idx]];
+      }
+    } else {
+      for (int64_t idx = begin; idx < end; ++idx) {
+        const int64_t r = idx / out_cols;
+        const int64_t c = idx % out_cols;
+        dst[idx] = lut_ptr[src[r * phys_cols + c]];
+      }
+    }
+  });
+  return out;
+}
+
+at::Tensor rpu_sample_topk_lastdim_host(
+    const at::Tensor& logits, double temperature, int64_t top_k,
+    std::optional<at::Generator> generator) {
+  if (logits.device().is_cpu()) {
+    return rpu::host_sample::sample_topk_lastdim_cpu(
+        logits, temperature, top_k, std::move(generator));
+  }
+  TORCH_CHECK(logits.device().type() == c10::DeviceType::PrivateUse1,
+              "host topk sample: logits must be on CPU or RPU, got ",
+              logits.device());
+  // The RPU side is read in place as FP16, as the greedy top1 route is; FP32 is
+  // the CPU compatibility entry the fixed TTS recipe actually hands over.
+  TORCH_CHECK(logits.scalar_type() == at::kHalf,
+              "host topk sample: RPU logits must be fp16, got ",
+              logits.scalar_type());
+  TORCH_CHECK(logits.dim() == 2,
+              "sample_topk_lastdim_host expects 2-D [rows, cols] logits, got ",
+              logits.dim(), "-D");
+  TORCH_CHECK(logits.is_contiguous(), "host topk sample: logits must be contiguous");
+  const at::Tensor cpu_logits = rpu_to_cpu_zerocopy(logits, /*flush=*/false);
+  if (logits.nbytes() != 0) {
+    rpu_ddr_flush_force_sized(logits.data_ptr(), logits.nbytes());
+  }
+  return rpu::host_sample::sample_topk_lastdim_cpu(
+      cpu_logits, temperature, top_k, std::move(generator));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_zero_contiguous_tensor_blocks_sized(
@@ -741,6 +1096,12 @@ at::Tensor rpu_lm_head_logits_top2_rescore_cpu(
 // =============================================================================
 // HW perf trace global config — see rpu_profile.h for design notes.
 // =============================================================================
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+static std::mutex g_hw_perf_mu;
+static HwPerfConfig g_hw_perf_cfg{};
+static std::atomic<int64_t>  g_hw_perf_dumps_left{0};
+static std::atomic<uint64_t> g_hw_perf_dump_seq{0};
+#else // RHINOFORGE_QWEN4_RUNTIME
 namespace {
 std::mutex g_hw_perf_mu;
 HwPerfConfig g_hw_perf_cfg{};
@@ -762,6 +1123,7 @@ bool rpu_hw_perf_runtime_compatible() noexcept {
       (rhino_lkn::rhino_launch_runtime_capabilities() & kSanitizedChrome) != 0 &&
       (rhino_lkn::rhino_launch_runtime_capabilities() & kDevelopmentApi) == 0;
 }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 HwPerfConfig rpu_hw_perf_snapshot() {
   std::lock_guard<std::mutex> lock(g_hw_perf_mu);
@@ -771,11 +1133,13 @@ HwPerfConfig rpu_hw_perf_snapshot() {
 void rpu_set_hw_perf_trace(bool enabled,
                            const std::string& output_dir,
                            int64_t max_dumps) {
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     if (enabled) {
         TORCH_CHECK(rpu_hw_perf_runtime_compatible(),
                     "set_hw_perf_trace: loaded Rhino Launch is not the sanitized Release runtime");
     }
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
     {
         std::lock_guard<std::mutex> lock(g_hw_perf_mu);
         g_hw_perf_cfg.enabled = enabled;
@@ -784,7 +1148,9 @@ void rpu_set_hw_perf_trace(bool enabled,
     }
     // Reset dump budget so each setter call refreshes the per-process limit.
     g_hw_perf_dumps_left.store(max_dumps, std::memory_order_relaxed);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     g_hw_perf_enabled_fast.store(enabled, std::memory_order_release);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Directory creation is best-effort; the writer reports any failure.
     if (enabled && !output_dir.empty()) {
@@ -798,24 +1164,44 @@ void rpu_set_hw_perf_trace(bool enabled,
     }
 }
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 bool rpu_hw_perf_enabled_fast() noexcept {
   return g_hw_perf_enabled_fast.load(std::memory_order_acquire);
 }
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
 bool rpu_get_hw_perf_trace() {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    std::lock_guard<std::mutex> lock(g_hw_perf_mu);
+    return g_hw_perf_cfg.enabled;
+#else // RHINOFORGE_QWEN4_RUNTIME
   return rpu_hw_perf_enabled_fast();
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 bool rpu_hw_perf_try_consume_dump() {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t old = g_hw_perf_dumps_left.load(std::memory_order_relaxed);
+    while (old > 0) {
+        if (g_hw_perf_dumps_left.compare_exchange_weak(
+                old, old - 1, std::memory_order_relaxed)) {
+            return true;
+        }
+#else // RHINOFORGE_QWEN4_RUNTIME
   int64_t remaining =
       g_hw_perf_dumps_left.load(std::memory_order_relaxed);
   while (remaining > 0) {
     if (g_hw_perf_dumps_left.compare_exchange_weak(
             remaining, remaining - 1, std::memory_order_relaxed)) {
       return true;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    return false;
+#else // RHINOFORGE_QWEN4_RUNTIME
   }
   return false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 uint64_t rpu_hw_perf_next_dump_seq() {
@@ -865,8 +1251,10 @@ static void initialize_rpu_backend_runtime() {
         g_rpu_backend_lifecycle == RpuBackendLifecycleState::kCold,
         "device backend runtime cannot be reinitialized after shutdown");
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(rpu_hw_perf_runtime_compatible(),
                 "RhinoForge requires the sanitized Release Rhino Launch runtime");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     initialize_rpu_tensor_runtime();
     KernelCache::instance().initialize();
     g_rpu_backend_lifecycle = RpuBackendLifecycleState::kReady;

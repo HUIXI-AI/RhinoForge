@@ -14,9 +14,16 @@
 #include "rpu_helpers.h"  // SdpaKernelType
 #include "rpu_eltwise.h"  // ValuOpType
 #include "rpu_kvinsert_segment_plan.h"
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "rpu_wall_compact_route_config.h"
+#else // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_wall_sorting_config.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_math_precision.h"
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+enum class KernelId : uint16_t;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 class GraphDmaSemanticEndpoint;
 struct GraphStats;
 namespace v3 {
@@ -162,31 +169,69 @@ at::Tensor rpu_linear_with_accumulation(
     const at::Tensor& input, const at::Tensor& weight,
     const c10::optional<at::Tensor>& bias_opt,
     int64_t partition, int64_t num_cores, bool linear_acc32,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const c10::optional<at::Tensor>& scale_opt,
+    int64_t logical_out_features = -1, bool gelu_erf = false);
+
+// Dilation-1 1-D convolution over a compact [L, C] activation, folding the
+// im2col into the GEMM kernel's row addressing. `weight` must be TAP-MAJOR
+// (`k = t*C + c`) col-swizzled FP16 — see LinearConv1dSlab below.
+at::Tensor rpu_conv1d_slab_with_accumulation(
+    const at::Tensor& input, const at::Tensor& weight,
+    const c10::optional<at::Tensor>& bias_opt,
+    int64_t taps, int64_t dilation, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const c10::optional<at::Tensor>& scale_opt);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 at::Tensor rpu_tts_codec_conv_pair(
     const at::Tensor& input, const at::Tensor& first_weight, const at::Tensor& affine,
     const at::Tensor& second_weight, const at::Tensor& second_bias,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t dilation, int64_t channels, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t dilation, int64_t channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_conv1d_spm(
     const at::Tensor& input, const at::Tensor& weight,
     const c10::optional<at::Tensor>& bias,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t kernel, int64_t dilation, int64_t out_channels, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t kernel, int64_t dilation, int64_t out_channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_residual_unit(
     const at::Tensor& input, const at::Tensor& first_weight,
     const at::Tensor& affine, const at::Tensor& second_weight,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t dilation, int64_t channels, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t dilation, int64_t channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_residual_unit_complete(
     const at::Tensor& input, const at::Tensor& first_weight,
     const at::Tensor& affine, const at::Tensor& second_weight,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t dilation, int64_t channels, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t dilation, int64_t channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_residual_unit_padded_rows(
     const at::Tensor& input, const at::Tensor& first_weight, const at::Tensor& affine,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& second_weight, int64_t dilation, int64_t channels,
+    int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& second_weight, int64_t dilation, int64_t channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_residual_unit_rows(
     const at::Tensor& input, const at::Tensor& first_weight,
     const at::Tensor& affine, const at::Tensor& second_weight,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t dilation, int64_t channels, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t dilation, int64_t channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_snake(
     const at::Tensor& input, const at::Tensor& affine, int64_t channels);
 at::Tensor rpu_tts_codec_convnext_block(
@@ -194,25 +239,132 @@ at::Tensor rpu_tts_codec_convnext_block(
     const at::Tensor& depthwise_bias, const at::Tensor& norm_weight,
     const at::Tensor& norm_bias, const at::Tensor& first_weight,
     const at::Tensor& first_bias, const at::Tensor& second_weight,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& second_bias, const at::Tensor& gamma, double eps,
+    int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& second_bias, const at::Tensor& gamma, double eps);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_conv1d(
     const at::Tensor& input, const at::Tensor& weight,
     const c10::optional<at::Tensor>& bias,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t kernel, int64_t dilation, int64_t out_channels, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t kernel, int64_t dilation, int64_t out_channels);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_conv_transpose1d_device_post(
     const at::Tensor& input, const at::Tensor& weight, const c10::optional<at::Tensor>& bias,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t channels, int64_t kernel, int64_t stride, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t channels, int64_t kernel, int64_t stride);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_tts_codec_transpose_overlap(
     const at::Tensor& projected, const c10::optional<at::Tensor>& bias,
     int64_t channels, int64_t kernel, int64_t stride);
 at::Tensor rpu_tts_codec_conv_transpose1d(
     const at::Tensor& input, const at::Tensor& weight,
     const c10::optional<at::Tensor>& bias,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t out_channels, int64_t kernel, int64_t stride, int64_t num_cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t out_channels, int64_t kernel, int64_t stride);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_linear_into(const at::Tensor &input, const at::Tensor &weight,
                      const c10::optional<at::Tensor> &bias_opt,
                      at::Tensor &output, bool linear_acc32 = true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// Current W8A8 ABI only. Weights are already TP-swizzled signed INT8 [N,K]
+// with per-channel FP16 [N] scales; dimensions describe physical padded storage.
+// Eager entry quantizes FP16 activations on device and includes row reduction.
+at::Tensor rpu_linear_w8a8(const at::Tensor& input, const at::Tensor& weight,
+    const at::Tensor& scale, const c10::optional<at::Tensor>& bias,
+    int64_t partition = 1, int64_t num_cores = 8);
+void rpu_launch_llama32_mlp_spm_kernel(
+    uint32_t residual, uint32_t gamma, uint32_t workspace, uint32_t gate,
+    uint32_t up, uint32_t down, const at::Tensor& gate_w, const at::Tensor& gate_s,
+    const at::Tensor& up_w, const at::Tensor& up_s,
+    const at::Tensor& down_w, const at::Tensor& down_s);
+void rpu_require_llama32_mlp_w8a8_kernels();
+
+void rpu_require_forge_kernel_loaded(KernelId id, const char* route);
+void rpu_launch_forge_online_sdpa_shd_spm(
+    int64_t q, int64_t k, int64_t v, int64_t o, int64_t sequence);
+void rpu_launch_forge_gdn_recurrent_spm(
+    int64_t q, int64_t k, int64_t v, int64_t state,
+    int64_t gexp, int64_t beta, int64_t out,
+    int64_t heads, int64_t generation, int64_t num_cores);
+void rpu_launch_forge_gdn_chunk_step_spm(
+    int64_t qc, int64_t kc, int64_t vc, int64_t state,
+    int64_t kcdc, int64_t decc, int64_t outc, int64_t gc, int64_t gexpc,
+    int64_t heads, int64_t generation, int64_t num_cores);
+
+void rpu_launch_qwen35_mlp_projection(
+    uint32_t input, uint32_t sx, const at::Tensor& weight,
+    const at::Tensor& scale, uint32_t output, bool down, int hidden, int rows);
+
+void rpu_launch_qwen35_mlp_quantize(uint32_t input, uint32_t gamma_or_up,
+                                       uint32_t output_q, uint32_t output_sx,
+                                       bool rms, int model_hidden, int rows);
+
+void rpu_launch_linear_w8a8_spm_kernel(
+    uint32_t input_int8_spm, uint32_t row_scale_spm,
+    const at::Tensor& weight, const at::Tensor& scale, uint32_t output_spm,
+    int64_t m, int64_t n, int64_t k, int partition, int num_cores,
+    uint32_t bias_spm = 0);
+// Finite FP16 inputs only. Outputs compact signed INT8 and padded FP16 SX.
+void rpu_launch_dynamic_quantize_w8a8_spm_kernel(
+    uint32_t input_spm, uint32_t output_int8_spm, uint32_t row_scale_spm,
+    int64_t m, int64_t local_k, int num_cores);
+// Exact Qwen3 M256 (A16/A8) or M512 (A8)/H5120/I25600/TP8 Up. Gate is SiLU FP16 and
+// is read then overwritten by the rounded Up * Gate result. No full Up root.
+void rpu_launch_qwen3_up_mul_w8a16_spm_kernel(
+    uint32_t input_spm, const at::Tensor& weight, const at::Tensor& scale,
+    uint32_t gate_spm, int64_t rows);
+void rpu_launch_qwen3_up_mul_w8a8_spm_kernel(
+    uint32_t input_spm, uint32_t row_scale_spm,
+    const at::Tensor& weight, const at::Tensor& scale,
+    uint32_t gate_spm, int64_t rows);
+void rpu_launch_mul_quantize_w8a8_spm_kernel(
+    uint32_t gate_spm, uint32_t up_spm, uint32_t output_int8_spm,
+    uint32_t row_scale_spm, int64_t rows, int64_t local_k, int num_cores);
+// Exact H5120 M128/M192/M256, H4096 M128/M256 or H2560 M256, TP8, epsilon 1e-6.
+// Original V32_GRID8 FP16 RMSNorm
+// retirement followed by compact A8. X/Q/SX/gamma are disjoint, aligned SPM
+// spans; finite FP16 X and gamma are preserved. No intermediate FP16 output.
+void rpu_launch_qwen3_c192_all_reduce_residual_inplace_kernel(
+    uint32_t partial_spm, uint32_t residual_output_spm, int64_t rows);
+// TP8/M256/H5120 FP16. Only the 32 rows owned by each core are reduced in place.
+void rpu_launch_qwen35_27b_owner_rows_kernel(uint32_t partial, uint32_t residual);
+void rpu_launch_vl32_reduce_scatter_residual_spm_kernel(
+    uint32_t partial_spm, uint32_t compact_residual_spm, uint32_t output_spm);
+void rpu_launch_qwen3_c512_all_reduce_residual_local_spm_kernel(
+    uint32_t partial_spm, uint32_t compact_residual_spm, uint32_t output_spm);
+
+void rpu_launch_rms_norm_quantize_w8a8_spm_kernel(
+    uint32_t input_spm, uint32_t output_int8_spm, uint32_t row_scale_spm,
+    uint32_t gamma_spm, int64_t m, double eps, int num_cores, int64_t hidden_size = 5120);
+// H1152 affine LayerNorm with the main FP16 arithmetic, followed by the same
+// quantization. All five operands are disjoint SPM ranges; M is 1..768.
+void rpu_launch_layer_norm_quantize_w8a8_spm_kernel(
+    uint32_t input_spm, uint32_t output_int8_spm, uint32_t row_scale_spm,
+    uint32_t gamma_spm, uint32_t beta_spm,
+    int64_t m, double eps, int num_cores);
+// H544 local rows: original TANH GELU FP16 retirement followed by compact A8.
+// Input, Q and padded SX must be disjoint; the producer input is preserved.
+void rpu_launch_gelu_tanh_quantize_w8a8_spm_kernel(
+    uint32_t input_spm, uint32_t output_int8_spm, uint32_t row_scale_spm,
+    int64_t m, int num_cores);
+// Original owner reduce/residual/LayerNorm followed by compact Q/SX gather.
+// Q may reuse the exact partial base after reduction; compact raw is preserved.
+void rpu_launch_pi05_vision_owner_layernorm_quantize_w8a8_spm_kernel(
+    uint32_t partial, uint32_t residual, uint32_t compact_raw,
+    uint32_t output_int8, uint32_t row_scale, uint32_t gamma, uint32_t beta,
+    double eps, int64_t rows);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Eager W8A16 projections: TP8 col-swizzled INT8 weight, natural FP16 [N] scale.
 // The returning form owns fresh output storage; neither form may be captured.
@@ -227,7 +379,21 @@ void rpu_linear_w8a16_into(const at::Tensor& input, const at::Tensor& weight,
 // Returns fresh output and rejects graph capture, matching the W8 DDR boundary.
 at::Tensor rpu_linear_w4a16(const at::Tensor& input, const at::Tensor& weight,
                           const at::Tensor& scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                          const c10::optional<at::Tensor>& bias,
+                          int64_t logical_out_features = -1);
+
+// A 1-D convolution the DDR linear launcher performs over a compact activation.
+// See the `conv_slab` paragraph on rpu_launch_linear_ddr_kernel below for the
+// address identity that makes this a register change rather than a new kernel.
+struct LinearConv1dSlab {
+  int64_t channels;  // C: halves per compact row, and that row's pitch
+  int64_t taps;      // convolution width; only 7 is admitted today
+  int64_t dilation;  // only 1 is admitted (see the launcher's refusal)
+};
+#else // RHINOFORGE_QWEN4_RUNTIME
                           const c10::optional<at::Tensor>& bias);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // `live_dst_base` (optional): when non-null, the col-partition write-back DMAs
 // bind their DDR destination through the caller-owned live base instead of
@@ -253,7 +419,13 @@ void rpu_launch_linear_ddr_kernel(const at::Tensor &input, const at::Tensor &wei
                                   const uint64_t *live_bias_base = nullptr,
                                   int num_cores = 8,
                                   const at::Tensor& weight_scale = {},
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                                  c10::optional<bool> linear_acc32 = c10::nullopt,
+                                  const LinearConv1dSlab *conv_slab = nullptr,
+                                  GeluMode epilogue_gelu = GeluMode::NONE);
+#else // RHINOFORGE_QWEN4_RUNTIME
                                   c10::optional<bool> linear_acc32 = c10::nullopt);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // SDPA (Scaled Dot Product Attention) Kernels
@@ -427,6 +599,23 @@ void rpu_launch_partial_mrope_spm_kernel(
     const at::Tensor& cos,
     const at::Tensor& sin,
     int64_t pos_offset,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t seq_len,
+    int64_t local_heads,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    int num_cores);
+
+// SPM-table variant (is_freq_in_ddr = 0): token t reads row t of the
+// [seq_len, rotary_dim/2] FP16 cos/sin rows at the local SPM byte addresses
+// cos_spm_addr/sin_spm_addr, which the caller staged from the tables' rows
+// [position, position + seq_len). No DDR operand.
+void rpu_launch_partial_mrope_spm_table_kernel(
+    uint32_t x_spm_addr,
+    uint32_t y_spm_addr,
+    uint32_t cos_spm_addr,
+    uint32_t sin_spm_addr,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t seq_len,
     int64_t local_heads,
     int64_t head_dim,
@@ -641,6 +830,37 @@ void rpu_launch_fla_conv1d_spm_kernel(uint32_t cs_spm_addr, uint32_t x_spm_addr,
                                       c10::Half* weight_ddr, int64_t B,
                                       int64_t local_d, int64_t Kc, int num_cores);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// The complete register image and grid of one launch. A launcher writes exactly
+// these registers after reset_regs, so a retained Graph can be moved to other
+// arguments by rewriting them, without a re-emission.
+struct KernelRegisterImage {
+    std::array<std::pair<uint32_t, uint16_t>, 24> regs{};
+    size_t count = 0;
+    std::array<uint16_t, 3> grid{};
+    void set(uint32_t reg, uint16_t value) { regs.at(count++) = {reg, value}; }
+};
+
+// Register image of rpu_launch_fla_conv1d_prefill_noinplace_spm_kernel for a
+// weight already resolved to its device address; checks its geometry the same way.
+KernelRegisterImage fla_conv1d_prefill_noinplace_registers(
+    uint32_t pad_spm_addr, uint32_t out_spm_addr, uint32_t cs_out_spm_addr,
+    uint64_t weight_dev_addr, int64_t B, int64_t local_d, int64_t Kc, int64_t L);
+
+// The same kernel over the leading `channels` columns of a pitched
+// pad=[cs_init(3);x(L)] [3+L,pitch]. d_v16 sets the input, y and cs_out row step
+// together while the DDR weight row step is its own register, so y[L,pitch] and
+// cs_out[3,pitch] keep the pitch and the columns past `channels` stay unwritten.
+// The weight is [core,Kc,channels]. This is a register change, not another kernel.
+KernelRegisterImage fla_conv1d_prefill_noinplace_pitched_registers(
+    uint32_t pad_spm_addr, uint32_t out_spm_addr, uint32_t cs_out_spm_addr,
+    uint64_t weight_dev_addr, int64_t pitch, int64_t channels, int64_t Kc, int64_t L);
+void rpu_launch_fla_conv1d_prefill_noinplace_pitched_spm_kernel(
+    uint32_t pad_spm_addr, uint32_t out_spm_addr, uint32_t cs_out_spm_addr,
+    c10::Half* weight_ddr, int64_t pitch, int64_t channels, int64_t Kc, int64_t L,
+    int num_cores);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Qwen3.5 GDN prefill: causal dwconv1d over a chunk. The input
 // pad=[cs_init(3);x(L)] [B,3+L,D] remains intact; y[B,L,D] and cs_out[B,3,D]
 // are written to separate buffers. N = 8 if L>=32 else 1 segments.
@@ -663,7 +883,11 @@ void rpu_emit_gdn_recurrent_multihead_seq(
     uint32_t a_Al, uint32_t a_a, uint32_t a_b, uint32_t a_dt,
     uint32_t a_gexp, uint32_t a_beta, uint32_t a_gs,
     uint32_t a_out, int64_t H, int64_t Dk, int64_t Dv,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int num_cores = 1, int64_t forge_mode = 0);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int num_cores = 1);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 
 // Isolated partial_mrope (prefill) test harness (single-core).
@@ -893,7 +1117,11 @@ inline RpuMixedRmsNormSpmRoute rpu_resolve_mixed_rmsnorm_spm_route(
         (rows == 576 && cols == 1280) ||
             ((rows == 320 || rows == 336) && cols == 2048),
         "Wall-OSS mixed RMSNorm supports only Vision (576,1280) or "
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        "BF16 prefill (320/336,2048); got rows=", rows, " cols=", cols);
+#else // RHINOFORGE_QWEN4_RUNTIME
         "RTC prefill (320/336,2048); got rows=", rows, " cols=", cols);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return rows == 336 ? RpuMixedRmsNormSpmRoute::V16
                        : RpuMixedRmsNormSpmRoute::V32;
 }
@@ -964,6 +1192,9 @@ void rpu_launch_grouped_parallel_linear_spm_kernel(
     int64_t group,
     bool is_col_parallel,
     int num_cores,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t total_m,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t weight_dtype_mode = -1,
     bool linear_acc32 = false,
     bool expert_parallel_y4 = false);
@@ -1034,9 +1265,22 @@ at::Tensor rpu_grouped_parallel_linear_test(
     int64_t local_k, bool is_col_parallel, int64_t num_cores,
     int64_t weight_dtype_mode, bool linear_acc32);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Returns {N_TILE, M_TILE, K_TILE} from the current grouped candidate catalog.
+std::array<int64_t, 3> rpu_select_grouped_parallel_linear_uint4_tile(
+    int64_t m_total, int64_t num_experts, int64_t local_n, int64_t local_k,
+    int64_t group_size = 32, bool force_acc32 = false);
+
+// TP8 Qwen4 only. Input IDs are sorted U16 Top8 indices from route_one_row.
+void rpu_launch_qwen4_m1_indexed_uint4_spm_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t sorted_ids,
+    const at::Tensor& scale, const at::Tensor& zero, uint32_t output_spm_addr,
+    bool gate_up);
+#else // RHINOFORGE_QWEN4_RUNTIME
 // Returns {N_TILE, M_TILE}, using total routed rows for generated selection.
 std::array<int64_t, 2> rpu_select_grouped_parallel_linear_uint4_tile(
     int64_t m_total, int64_t num_experts, int64_t local_n, int64_t local_k);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
     uint32_t input_spm_addr,
@@ -1051,7 +1295,11 @@ void rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
     bool is_col_parallel,
     int num_cores,
     int64_t group_size,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t m_total, bool force_acc32 = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t m_total);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact E32/T51/Tp64/K4 selector mask [E,Tp] -> raw U16 expert/token
 // IDs [204] and counts [32]. Absolute core-0 SPM byte addresses, disjoint
@@ -1100,6 +1348,27 @@ void rpu_launch_moe_topk_by_kvsort_fp16_spm_kernel(
     int64_t n,
     int64_t c,
     int64_t k,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool descending,
+    int num_cores = 1);
+
+// Complete one-row KVSort using the existing main-library kvsort_dir_v1 ABI.
+// The returned pair is {input_elements, output_elements} for EACH key/value
+// buffer. Values are opaque raw 16-bit payloads; keys are finite FP16 values.
+// All four buffers must be distinct, 32-byte-aligned core-0 SPM intervals.
+// The launcher fills input padding with the sort-direction sentinel and zero
+// values; only the first c output elements are logical results. Internal VLM
+// padding does not increase single-warp SPM capacity (6144 -> {6144,6144}).
+// Multi-warp sort uses the larger output extent as merge workspace.
+std::pair<int64_t, int64_t> rpu_moe_kvsort_fp16_spm_sizes(int64_t c);
+
+void rpu_launch_moe_kvsort_fp16_spm_kernel(
+    uint32_t input_key_spm_addr,
+    uint32_t input_value_spm_addr,
+    uint32_t output_key_spm_addr,
+    uint32_t output_value_spm_addr,
+    int64_t c,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     bool descending,
     int num_cores = 1);
 
@@ -1162,7 +1431,12 @@ void rpu_launch_scatternd_add_u16_fp16_spm_kernel(
 // All addresses are absolute per-core SPM; supports M1..64 and 1 or 8 cores.
 void rpu_launch_pi05_adarms_norm_shift_spm_kernel(
     uint32_t input_spm, uint32_t output_spm, uint32_t scale_spm,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t shift_spm, int64_t rows, double eps, int cores = 8,
+    bool denoise_siblings = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t shift_spm, int64_t rows, double eps, int cores = 8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact LingBot2 H768/M51/TP8/eps1e-6 norm-shift. The cold owner may select
 // the optional bit-diagonal shuffle; the default retains the original payload.
@@ -1177,9 +1451,35 @@ void rpu_launch_pi05_gated_residual_spm_kernel(
     uint32_t input_spm, uint32_t residual_spm, uint32_t gate_spm,
     uint32_t output_spm, int64_t rows, int cores = 8);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+struct G05RingSplitOperands {
+    uint32_t first_gate;
+    uint32_t second_gate;
+    int64_t split_rows;
+};
+
+struct G05RingSplitNormOperands {
+    uint32_t first_scale, first_shift, second_scale, second_shift;
+    double eps;
+};
+
+bool rpu_g05_ring_split_admitted(
+    uint32_t input_spm, uint32_t residual_spm, uint32_t output_spm);
+
+void rpu_launch_g05_ring_split_epilogue_spm(
+    uint32_t input_spm, uint32_t residual_spm, uint32_t output_spm,
+    const G05RingSplitOperands& split,
+    const G05RingSplitNormOperands* norm = nullptr);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Exact G05 Action composition: original M32/H1024 TP8 nopace ring, then
 // separately rounded FP16 SUB/MUL/ADD on owners before the unchanged gather.
 // The model COMPLETE route proves residual/gates replicated across all cores.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_launch_g05_ring_allreduce_split_sub_gated_residual_spm_kernel(
+    uint32_t input_spm, uint32_t residual_spm, uint32_t gate_spm,
+    uint32_t output_spm, int cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
 // Exact RTC Action tail. Norm overwrites dead full residual; raw remains full.
 void rpu_launch_g05_action_tail_spm_kernel(
     uint32_t input, uint32_t residual, uint32_t raw,
@@ -1190,20 +1490,25 @@ void rpu_launch_g05_action_tail_spm_kernel(
 void rpu_launch_g05_ring_rtc_residual_spm_kernel(
     uint32_t input_spm, uint32_t residual_spm, uint32_t clean_gate_spm,
     uint32_t noisy_gate_spm, uint32_t output_spm, int64_t clean_rows, int cores=8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Optional G05: FP16 SUB, separately-rounded MUL, then original residual ADD.
 // Absolute local SPM, M1..64/H1024, cores1/8; no additional SPM scratch.
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_rtc_sub_gated_residual_spm_kernel(
     uint32_t input_spm, uint32_t residual_spm, uint32_t clean_gate_spm,
     uint32_t noisy_gate_spm, uint32_t output_spm, int64_t clean_rows, int cores=8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_sub_gated_residual_spm_kernel(
     uint32_t input_spm, uint32_t residual_spm, uint32_t gate_spm,
     uint32_t output_spm, int64_t rows, int cores = 8);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 // Optional G05 RTC M32/H1024, cores8, clean_rows in [0,32]. BASE norm math.
 void rpu_launch_g05_rtc_adarms_norm_shift_spm_kernel(
     uint32_t input_spm, uint32_t output_spm, uint32_t clean_scale_spm,
     uint32_t clean_shift_spm, uint32_t noisy_scale_spm, uint32_t noisy_shift_spm,
     int64_t clean_rows, double eps, int cores = 8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Wall-OSS RTC Vision/prefill: BF16 residual input, FP16 gamma/output.
 // The COMPLETE descriptor supplies V32 for M576/M320 and V16 for M336.
@@ -1246,27 +1551,128 @@ void rpu_launch_pi05_gate_up_geglu_w8a16_spm_kernel(
     const at::Tensor& gate_scale,
     const at::Tensor& up_scale);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Pi0.5 action horizon. H50 is M50 with a P64 physical KV insert, H10 is M10
+// with P16. Defined in rpu_pi05_denoise_step_model.cpp; the Action Linear
+// launchers below check the same set because each reads M from a register.
+bool pi05_action_rows_admitted(int64_t rows);
+int64_t pi05_kv_insert_rows(int64_t rows);
+// True when the ACC16 NVFP4 GeGLU at `rows` uses the double-buffered M <= 64
+// payload instead of the M320 one. Planning and dispatch both ask this.
+bool pi05_nvfp4_acc16_geglu_double_buffered(int64_t rows);
+// True when a Pi ACC16 NVFP4 v2 projection at `rows` that selects the M320N64
+// tile uses its double-buffered M <= 64 sibling instead.
+bool pi05_nvfp4_acc16_linear_double_buffered(int64_t rows);
+// True when the cold expansion REF also carries the tile-contiguous-scale
+// sibling, so installing the Q/O/Down tile-scale companions pays.
+bool pi05_nvfp4_acc16_linear_tile_scale();
+// The same for the double-buffered GeGLU and its Gate/Up companions. When it
+// holds, the double-buffered GeGLU always takes the tile-scale payload.
+bool pi05_nvfp4_acc16_geglu_tile_scale();
+// True when the W8A16 KV1 pair owner at `rows` uses its double-buffered
+// M <= 64 sibling. Planning and dispatch both ask this.
+bool pi05_kv1_pair_owner_w8_double_buffered(int64_t rows);
+// True when the KV1 direct cache at `rows` uses its load-overlapped sibling,
+// which serves both horizons. Planning and dispatch both ask this.
+bool pi05_kv1_direct_cache_overlapped(int64_t rows);
+// True when it uses the slot-rotated writer instead (pi05_split_kv_rotated(rows)),
+// the overlapped stream with a param25 skip mask. Planning and dispatch both
+// ask this before pi05_kv1_direct_cache_overlapped.
+bool pi05_kv1_direct_cache_rotated(int64_t rows);
+// True when the rotated writer at `rows` is the fused direct cache + query
+// RoPE pack payload, which also packs the split-KV query rows when the layer's
+// launch passes them (rpu_launch_pi05_kv1_direct_cache_m50d256p64_kernel's
+// `q_pack`). At most 16 rows it replaces the overlapped writer, with mask 0.
+// Planning and dispatch both ask this before pi05_kv1_direct_cache_rotated.
+bool pi05_kv1_direct_cache_q_rope_pack(int64_t rows);
+// True when the cold expansion REF has that payload's SPM-RoPE sibling, whose
+// writer reads its cos/sin rows from the pack's SPM rows instead of the DDR
+// tables. Only a launch that packs takes it; the route keeps the fused
+// payload's KernelId, and a launch without a pack keeps the fused payload.
+bool pi05_kv1_direct_cache_spm_rope();
+// True when the cold expansion REF runs the SPM-scale NVFP4 Q projection and
+// the double-buffered W8 KV1 pair owner at `rows` as one launch.
+bool pi05_q_kv1_pair_owner_fused(int64_t rows);
+// True when the cold expansion REF runs the H1024 AdaRMS norm + shift of
+// `rows` (9..16, where that norm runs as the row pair) and the SPM-scale NVFP4
+// Gate/Up/GeGLU that reads its output as one launch (Pi05AdaRmsNormOperands
+// below).
+bool pi05_adarms_geglu_fused(int64_t rows);
+// True when the cold expansion REF provides the Gate/Up split sibling (grid 16,
+// the same registers and bytes) of the SPM-scale NVFP4 GeGLU payload, or with
+// `norm` of the AdaRMS norm one; planning and dispatch both ask this.
+bool pi05_nvfp4_geglu_split(bool norm);
+
+// Exact Pi Denoise H1024/I4096, TP8 NVFP4 striped-v2, `rows` action rows. The
+// historical launcher retains the ACC32 producer; ACC16 has a separate payload
+// identity. `rows` is never defaulted: a defaulted row count lets the planned
+// and the dispatched route disagree (RPU_PLANNER_REJECT:EXACT_MISMATCH).
+#else // RHINOFORGE_QWEN4_RUNTIME
 // Exact Pi Denoise M50/H1024/I4096, TP8 NVFP4 striped-v2. The historical
 // launcher retains the ACC32 producer; ACC16 has a separate payload identity.
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_pi05_denoise_gate_up_geglu_nvfp4_m50_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t output, const at::Tensor& gate_scale, const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    int64_t rows);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// The AdaRMS norm + shift a GeGLU launch applies first: the rows at `input`
+// normalized (eps), times `scale`, plus `shift`, into the GeGLU's input rows;
+// the arithmetic of rpu_launch_pi05_adarms_norm_shift_spm_kernel.
+struct Pi05AdaRmsNormOperands {
+    uint32_t input = 0, scale = 0, shift = 0;
+    double eps = 0;
+};
+
+// `gate_tile_scale`/`up_tile_scale` are the layer's tile-layout companions
+// (rpu_pack_pi05_nvfp4_tile_scale), required when
+// pi05_nvfp4_acc16_geglu_tile_scale() selects that payload and ignored otherwise.
+// `norm` (SPM scales only, pi05_adarms_geglu_fused(rows)) folds the norm that
+// writes `input` into this launch.
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_pi05_denoise_gate_up_geglu_nvfp4_acc16_m50_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t output, const at::Tensor& gate_scale, const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    int64_t rows, const at::Tensor& gate_tile_scale, const at::Tensor& up_tile_scale,
+    uint32_t gate_spm_scale = 0, uint32_t up_spm_scale = 0,
+    const Pi05AdaRmsNormOperands* norm = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_launch_pi05_denoise_gate_up_geglu_w4a16_pgrp_m50n64_kernel(
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_pi05_denoise_gate_up_geglu_wint4a16_pgrp_m50n64_kernel(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     uint32_t input_spm_addr, const at::Tensor& gate_weight,
     const at::Tensor& up_weight, uint32_t output_spm_addr,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& gate_scale, const at::Tensor& up_scale, int64_t rows);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& gate_scale, const at::Tensor& up_scale);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_launch_pi05_denoise_gate_up_geglu_w4a16_pgrp_m50_kernel(
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_pi05_denoise_gate_up_geglu_wint4a16_pgrp_m50_kernel(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     uint32_t input_spm_addr, const at::Tensor& gate_weight,
     const at::Tensor& up_weight, uint32_t output_spm_addr,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& gate_scale, const at::Tensor& up_scale, int64_t rows);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& gate_scale, const at::Tensor& up_scale);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_pi05_denoise_gate_up_geglu_w8a16_m50_kernel(
     uint32_t input_spm_addr,
@@ -1274,7 +1680,12 @@ void rpu_launch_pi05_denoise_gate_up_geglu_w8a16_m50_kernel(
     const at::Tensor& up_weight,
     uint32_t output_spm_addr,
     const at::Tensor& gate_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& up_scale,
+    int64_t rows);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& up_scale);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Pi Prefill P800/C400x2 Gate+Up+GeGLU. One Gate and one Up weight
 // sweep serve two disjoint full SPM inputs; the outputs remain Down-ready.
@@ -1287,6 +1698,13 @@ void rpu_launch_pi05_prefill_gate_up_geglu_weight_outer_w8a16_c400x2_kernel(
     uint32_t output1_spm_addr,
     const at::Tensor& gate_scale,
     const at::Tensor& up_scale, int64_t rows = 400);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// Generic W8A8 tile (no bias, column partition) on num_cores lanes.
+void rpu_launch_linear_w8a8_spm_to_spm_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t output_spm_addr,
+    const at::Tensor& scale, int64_t M, int64_t N, int64_t K, int num_cores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Experimental P800 full-K INT8 GateUp; FP32 scales are exact promotions of
 // the installed FP16 W8 scales. Two independent C400 outputs feed original Down.
@@ -1301,7 +1719,12 @@ void rpu_launch_pi05_prefill_gate_up_geglu_w8a8_split_kernel(
     uint32_t a8, uint32_t row_scale, uint32_t stage,
     const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t output0, uint32_t output1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& gate_scale, const at::Tensor& up_scale, int64_t rows = 400,
+    bool panel512 = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& gate_scale, const at::Tensor& up_scale, int64_t rows = 400);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // LayerNorm SPM (direct address)
@@ -1429,6 +1852,15 @@ void rpu_launch_insert_kvcache_spm_unified_with_plan(
     const KvInsertSegmentPlan& plan,
     bool trace = false);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Exact VLA Action M32/D256/TP8 K and V cache rows at a 16-aligned position:
+// the two V16 writers above as one launch, the caches as typed DDR writes.
+void rpu_launch_qwen35_vla_action_insert_kvcache_spm_with_plan(
+    at::Tensor& key_cache, at::Tensor& value_cache,
+    uint32_t key_spm_offset, uint32_t value_spm_offset,
+    const KvInsertSegmentPlan& plan);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_insert_kcache_spm_unified(
     at::Tensor &k_cache, int64_t position,
     uint32_t k_off,
@@ -1544,7 +1976,12 @@ void rpu_launch_sdpa_spm_dispatch(
     uint32_t q_off, uint32_t output_off, uint32_t sdpa_tmp_off, uint32_t sdpa_mask_off,
     int64_t seq_q, int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
     int64_t kv_seq_len, int num_cores = 8, int virtual_num_cores = -1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t cache_batch_offset_elems = 0,
+    bool allow_kv_subrange_rebind = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t cache_batch_offset_elems = 0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // SDPA SPM Unified Kernel V2
@@ -1562,7 +1999,113 @@ void rpu_launch_sdpa_spm_unified_kernel_v2(
     int virtual_num_cores = -1,
     int64_t cache_batch_offset_elems = 0,
     bool use_16b = false,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool qwen3vl_tm160 = false,
+    bool allow_kv_subrange_rebind = false);
+
+// Pi0.5 Action split-KV attention (8 Q heads, one KV head, D256, TP8, 2D mask;
+// rhino-ops rasm/pi05_split_kv_attn). Groups of `group` consecutive cores share
+// the key blocks of one head: pack copies the group's query rows into every
+// member, h*T + t; attention runs core k = core % group over key blocks
+// [k*b + min(k, r), +b + (k < r)) of (b, r) = divmod(blocks, group) and keeps
+// m and l per row; merge combines the group's partials of the core's own head.
+struct Pi05SplitKvPlan {
+    int64_t seq_q = 0, seq_k = 0, group = 0, rows = 0, blocks = 0, width = 0;
+    int64_t tile_m_v16 = 0, tile_k_v16 = 0, grid_x = 0, rows_pad = 0;
+    int64_t merge_rows = 0;
+    int64_t qp_bytes() const;    // packed rows [rows, 256]
+    int64_t part_bytes() const;  // partial output [rows, 256], then m and l
+    int64_t tmp_bytes() const;   // attention scratch
+    int64_t mask_bytes() const;  // one core's slice [rows_pad, 16 * width]
+    int64_t share_bytes() const; // one core's K/V share: width blocks of K, then of V
+};
+// Empty unless all three payloads are loaded and the shape is admitted. Layout
+// and launch both ask this with the same (seq_q, kv_seq_len). The KV cache holds
+// one copy per core of kv_source_heads checkpoint heads; only 1 is admitted.
+std::optional<Pi05SplitKvPlan> pi05_split_kv_attention_plan(
+    int64_t seq_q, int64_t kv_seq_len, int64_t num_q_heads,
+    int64_t kv_source_heads, int64_t head_dim, int num_cores);
+// Writes every core's mask slice into `slot` ([8, rows_pad, 16 * width] FP16
+// on the device): the columns of its key range, values below -30000 clamped
+// to -30000 so a row with no visible key in a range stays finite there and
+// gets merge weight 0, tiled over the group's heads, padding rows zero.
+void pi05_split_kv_prepare_mask(const at::Tensor& attn_mask,
+                                const Pi05SplitKvPlan& plan, at::Tensor& slot);
+// True when the split-KV pack of seq_q unrotated query rows can apply the
+// query RoPE itself (PI05_SPLIT_KV_PACK_Q_ROPE loaded, seq_q <= 127). Layer
+// emission and the launcher both ask this.
+bool pi05_split_kv_rope_pack(int64_t seq_q);
+// True when PI05_FLASH_ATTN_SPLIT_KV_SPM_DP is loaded: the attention can keep
+// each core's K/V blocks in a local SPM share across the denoise bodies.
+bool pi05_split_kv_spm_share();
+// True when seq_q > 16 and the cold expansion REF carries both slot-rotated
+// split-KV attention payloads (core c reads key block b from head slot
+// (c + b - S) mod 8, S the first block of its key range) and their
+// direct-cache writer. The attention over seq_q query rows then takes the
+// rotated payload, which gives the same bytes while every slot of a block
+// holds the same head, and the denoise direct cache of those rows (at most 64)
+// takes the writer. Shorter chunks keep all three published kernels.
+bool pi05_split_kv_rotated(int64_t seq_q);
+// The rotated writer's param25 for one write of cache blocks
+// [first_block, end_block) that `plan` reads back: bit (c - S) mod 8 is clear
+// for every core c whose key range [S, E) holds a written block, every other
+// bit set, so the writer skips only slots no reader of these blocks uses.
+uint16_t pi05_split_kv_rotated_skip_mask(const Pi05SplitKvPlan& plan,
+                                         int64_t first_block, int64_t end_block);
+// A split-KV merge the attention launcher left to the next launch: its plan,
+// its partials and output rows, and whether it is the overlapped rotated
+// sibling (PI05_SPLIT_KV_MERGE_ROT_OV) or the published merge.
+struct Pi05SplitKvMerge {
+    Pi05SplitKvPlan plan;
+    uint32_t part_off = 0, output_off = 0;
+    bool rot_ov = false;
+};
+// With `rope_cos` defined the query rows at q_off are unrotated and the pack
+// applies the partial_mrope RoPE (rotary = head_dim = 256) at logical positions
+// rope_position + t from the FP16 DDR tables rope_cos/rope_sin [rows, 128];
+// q_off keeps the unrotated rows. With rope_rows_off >= 0 instead (rope_cos
+// undefined) the pack reads row t of cos at rope_rows_off + 256 * t and of sin
+// 256 * seq_q bytes further, rows this core's SPM already holds.
+// With share_off >= 0 the attention keeps this core's K/V blocks in the local
+// share at share_off (plan.share_bytes(), 32-byte aligned): it copies blocks
+// [max(S, refetch_block), E) of its range [S, E) from the cache first, and
+// reads blocks [S, refetch_block) from the share, which must still hold them
+// from an earlier launch over the same cache prefix and plan.
+// With q_packed the qp_off rows are already packed (and rotated): the direct
+// cache's fused launch ran the pack, so the launcher skips it, and the RoPE
+// arguments must be absent.
+// With defer_merge the launcher may leave its last launch, the merge, to the
+// O linear that reads the merged rows: when the cold expansion REF carries the
+// merge + O sibling of the merge it would take, it fills *defer_merge, does
+// not enqueue the merge and returns true. The caller must then hand
+// *defer_merge to the next launch, rpu_launch_pi05_nvfp4_v2_kernel.
+bool rpu_launch_pi05_split_kv_attention(
+    const at::Tensor& key, const at::Tensor& value,
+    uint32_t q_off, uint32_t output_off, uint32_t qp_off, uint32_t part_off,
+    uint32_t tmp_off, uint32_t mask_off, const Pi05SplitKvPlan& plan,
+    const at::Tensor& rope_cos = at::Tensor(), const at::Tensor& rope_sin = at::Tensor(),
+    int64_t rope_position = 0, int64_t share_off = -1, int64_t refetch_block = 0,
+    int64_t rope_rows_off = -1, bool q_packed = false,
+    Pi05SplitKvMerge* defer_merge = nullptr);
+// Enqueues the merge as the attention launcher would have.
+void rpu_launch_pi05_split_kv_merge(const Pi05SplitKvMerge& merge);
+// Writes the merge's register image into a merge + O payload: params 0, 1, 2,
+// 3, 6, 8, 9 at 28..34, param35 = its grid, its SCM slots; returns the grid.
+uint16_t pi05_split_kv_write_merge_o_regs(::rhino_lkn::Kernel_t* kernel,
+                                          const Pi05SplitKvMerge& merge);
+// The split-KV query RoPE pack as another payload runs it, with the SPM
+// cos/sin rows at rope_rows_off: the check rejects what the attention
+// launcher's pack would, less its own row admission; the writer checks again, writes the pack's register
+// image (params 0..14) and SCM slot 0 into `kernel` and returns the pack's
+// block count 2 * ceil(T / 16). The fused payload hands its blocks to the
+// pack as (b & 1, b >> 1).
+void pi05_split_kv_check_rope_pack_spm(const Pi05SplitKvPlan& plan, int64_t rope_rows_off);
+uint16_t pi05_split_kv_write_rope_pack_spm_regs(
+    ::rhino_lkn::Kernel_t* kernel, int64_t rope_rows_off, uint32_t q_off, uint32_t qp_off,
+    const Pi05SplitKvPlan& plan);
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool qwen3vl_tm160 = false);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Bounded T51 Action tail SDPA; optional payload and typed allocator offsets.
 bool rpu_lingbot2_sdpa_tail_t51_key_rows_supported(int64_t key_rows);
@@ -1742,6 +2285,123 @@ void rpu_launch_lingbot2_attn_all_reduce_adarms_norm_shift_spm_kernel(
 void rpu_launch_wall_vision_all_reduce_sum_residual_m576_inplace_kernel(
     uint32_t partial_output_spm,
     uint32_t residual_spm);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// Exact GDN local [2,64] last-value subtraction (FP16) followed by EXP.
+void rpu_launch_qwen35_vla_gdn_last_sub_exp_kernel(
+    uint32_t gc_spm, uint32_t output_spm);
+
+// Exact retained-Graph TP8: gexp[2,64] is read-only; state[2,128,128]
+// is scaled in place by each head's final gexp value. Full aligned, disjoint SPM.
+void rpu_launch_qwen35_vla_gdn_state_scale_kernel(
+    uint32_t gexp_spm, uint32_t state_spm);
+
+// Exact retained-Graph TP8 GDN prefill sub-chunk step (FP16, Hc=2, C=64,
+// Dk=Dv=128), one warp per head. Byte-identical to the ten-launch chain:
+//   v -= kcd@state; out = q@state + decay@v; state *= gexp[:,63];
+//   gexp = exp(gc[:,63] - gc); k *= gexp; state += k^T@v.
+// q/kcd/decay/gc are read-only; v, out, gexp, k and state are written in
+// place. All nine operands are full, aligned, disjoint absolute SPM ranges.
+void rpu_launch_qwen35_vla_gdn_chunk_step_kernel(
+    uint32_t q_spm, uint32_t k_spm, uint32_t v_spm, uint32_t kcd_spm,
+    uint32_t decay_spm, uint32_t gc_spm, uint32_t gexp_spm,
+    uint32_t out_spm, uint32_t state_spm);
+
+// Exact retained-Graph TP8 GDN prefill chunk preparation (FP16, Hc=2, C=64,
+// Dk=Dv=128) over all HN = Hc*N (head, sub-chunk) groups, one warp per group.
+// Byte-identical to build_gdn's 22-launch chain (phases 9-15 plus the VLA
+// state-free ops): q scale, beta products, g cumsum, decay mask, the unit
+// lower-triangular solve, vnew/kcd, q k^T * decay and q * gexp. Groups run
+// concurrently, so every operand range is full, aligned and disjoint from all
+// others; tril/strict are read-only masks and ws is the cumsum scratch.
+struct VlaGdnPrepOperands {
+    uint32_t q, k, v, beta, g, gc, ws, decay, tril, strict, kbeta, attn, gexp,
+        vnew, kcd;
+};
+void rpu_launch_qwen35_vla_gdn_prep_kernel(const VlaGdnPrepOperands& spm,
+                                            int64_t hn, c10::Half qk_scale);
+
+// Exact retained-Graph TP8 VLA packed GDN head split (FP16, C=64, D=128, hc
+// heads per core). `src` is the packed front's pitched conv output, rows of
+// 4*hc blocks [q | k | v | z], not yet SiLU'd, with its padding rows already
+// zeroed. One launch writes q_h = l2norm(SiLU(q)), k_h = l2norm(SiLU(k)) and
+// v_h = SiLU(v), each N-major [rows/64, hc, 64, 128], byte-identical to the BASE
+// unary SiLU, permute4d_0213, three slices and two l2norm launches (eps 1e-6).
+void rpu_launch_qwen35_vla_gdn_heads_kernel(uint32_t src_spm,
+                                             const std::array<uint32_t, 3>& heads_spm,
+                                             int64_t rows, int64_t hc);
+
+// Exact retained-Graph TP8 VLA packed GDN beta/g gate (FP16, C=64, hc value
+// heads per core). `pack` is the packed b|a projection [rows, pitch] with b in
+// columns [0, hc) and a in [hc, 2*hc); `dt` and `neg_exp_A` are [hc]. One
+// launch writes beta_h = sigmoid(b) and g_h = neg_exp_A * softplus(dt + a),
+// N-major [rows/64, hc, 64], with +0 for the
+// tokens at or past `valid`, byte-identical to the BASE two slices, SIGMOID, 1xC
+// ADD, SOFTPLUS, 1xC MUL, two padding fills and two [N,C,hc]->[N,hc,C]
+// transposes. The token-major beta/g buffers are not written.
+struct VlaGdnGateOperands {
+    uint32_t pack = 0, dt = 0, neg_exp_a = 0, beta_h = 0, g_h = 0;
+};
+// The register image of that launch; `valid` is the only register that follows
+// the request length, so a retained Graph moves between lengths by rewriting it.
+KernelRegisterImage qwen35_vla_gdn_gate_registers(const VlaGdnGateOperands& spm,
+                                                   int64_t rows, int64_t valid, int64_t hc,
+                                                   int64_t pitch);
+void rpu_launch_qwen35_vla_gdn_gate_kernel(const VlaGdnGateOperands& spm,
+                                            int64_t rows, int64_t valid, int64_t hc,
+                                            int64_t pitch);
+
+// Exact retained-Graph TP8 VLA Text GDN gated output norm (FP16, C=64, two
+// value heads per core, Dv=128, eps 1e-6). `coreout` is the chunk recurrence's
+// N-major [rows/64, 2, 64, 128] output, `z` the token-major [rows, 256] gate and
+// `gamma` the [128] norm weight. One launch writes the token-major
+// out = silu(z) * rms_norm(coreout^T) * gamma, [rows, 256], byte-identical to
+// the BASE permute4d_0213, V32_GRID8 RMS norm (2*rows rows), unary SILU of z
+// and binary MUL. z is read, not rewritten.
+struct VlaGdnGatedNormOperands {
+    uint32_t coreout = 0, z = 0, gamma = 0, out = 0;
+};
+KernelRegisterImage qwen35_vla_gdn_gated_norm_registers(const VlaGdnGatedNormOperands& spm,
+                                                         int64_t rows);
+void rpu_launch_qwen35_vla_gdn_gated_norm_kernel(const VlaGdnGatedNormOperands& spm,
+                                                  int64_t rows);
+
+// Exact M384/H2048/TP8, eps1e-6. Raw output retains only each core's48-row
+// owner shard; normalized output overwrites the original residual and is fully
+// gathered. All operands are SPM; the caller binds this contract in COMPLETE.
+void rpu_launch_qwen35_vla_all_reduce_owner_rms_kernel(
+    uint32_t input_spm, uint32_t residual_spm, uint32_t raw_spm,
+    uint32_t weight_spm);
+
+// Exact packed3x196/H1024/TP8 Graph-only reduction; complete disjoint SPM operands.
+void rpu_launch_qwen35_vla_all_reduce_three_images_kernel(
+    uint32_t input_spm, uint32_t residual_spm, uint32_t output_spm);
+
+// Exact VLA Action M32/H1024/TP8. Preserve the shared ring reduction and
+// all-gather; its owner applies separately rounded FP16 MUL then ADD first.
+// Gate and skip must be replicated on all eight cores; all ranges disjoint.
+void rpu_launch_qwen35_vla_ring_gated_residual_kernel(
+    uint32_t input_spm, uint32_t zero_spm, uint32_t gate_spm,
+    uint32_t skip_spm, uint32_t output_spm);
+
+// The same ring-gated reduction followed, inside the launch, by the next
+// row-local norm of its owner rows (M32/TP8: four whole rows per core). The
+// gated owner shard lands in `raw` (only those rows are written); `norm` gets
+// the normalized rows on every core through the ring's all-gather.
+//   identity == false: norm = norm_shift(raw; mod_a scale, shift)
+//   identity == true:  raw += mod_a gate * norm_shift(raw; mod_a scale, shift)
+//                      in place, then norm = norm_shift(raw; mod_b scale, shift)
+// mod_a/mod_b are [scale, shift, gate] modulation rows. raw and norm are
+// distinct; skip may equal raw or norm. Every operand is a replicated absolute
+// SPM address; the caller binds this contract in COMPLETE.
+struct VlaRingNormOperands {
+    uint32_t input = 0, zero = 0, gate = 0, skip = 0, raw = 0, norm = 0;
+    uint32_t mod_a = 0, mod_b = 0;
+    bool identity = false;
+    double eps = 0.0;
+};
+void rpu_launch_qwen35_vla_ring_norm_kernel(const VlaRingNormOperands& spm);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Existing all-reduce kernel with an opaque FMB-authorized terminal target.
 // The overload adds Graph provenance only; it does not introduce a new
@@ -1925,12 +2585,25 @@ void rpu_launch_wall_base_prefill_o_owner_ring_norm_m224_kernel(
 // 8 DDR controllers. W8 and NVFP4 scales are returned unchanged.
 at::Tensor rpu_retain_linear_quant_scale(
     const at::Tensor& weight,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& scale, int64_t num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& scale);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact LingBot2 core-0 Router: FP16 packed [32,768], ACC32 -> FP16 logits,
 // BASE SIGMOID19 and thirteen FP16-one padding rows. Absolute disjoint SPM:
 // input [51,768], logits [64,32] (only first51rows written), scores [64,32].
 // Optional expansion payload; missing symbols fail before typed staging.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// One VLA packed FP16 Gate/Up GEMM and its exact SwiGLU as one launch that
+// stores only the product: Action M32 ACC32 or Text M320 ACC16. packed_weight
+// is the col-swizzled [gate, up] tensor. Output must not overlap input.
+void rpu_launch_qwen35_vla_gate_up_swiglu_kernel(
+    uint32_t input_spm_addr, const at::Tensor& packed_weight,
+    uint32_t product_spm_addr, int64_t rows, bool action);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_lingbot2_router_sigmoid_pad_spm_kernel(
     uint32_t input_spm_addr, const at::Tensor& weight,
     uint32_t logits_spm_addr, uint32_t scores_spm_addr);
@@ -1942,7 +2615,12 @@ void rpu_launch_linear_spm_to_spm_kernel(
     int64_t M, int64_t N, int64_t K,
     int partition,
     int num_cores = 8,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t bias_spm_addr = 0,
+    uint32_t input_m_byte_step = 0);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t bias_spm_addr = 0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Fixed Wall-OSS Vision block-17 / RTC expert-0 layer-2 down projection: FP16
 // input/weight, FP32 accumulation and BF16 raw 16-bit output. Bias is FP16 and
@@ -2007,38 +2685,135 @@ void rpu_launch_pi05_nvfp4_v2_kernel(
     uint32_t input, const at::Tensor& weight, uint32_t output,
     int64_t rows, int64_t n, int64_t k, int partition, int cores,
     const at::Tensor& scale, uint32_t tensor_scale, uint16_t layer,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool linear_acc32, const at::Tensor& tile_scale = at::Tensor(),
+    uint32_t spm_scale = 0, const Pi05SplitKvMerge* merge = nullptr);
+// Cold byte permutation of an installed striped FP8 scale [K/16, N] of the Pi
+// Q, O, Down, Gate or Up projection into the tile-contiguous layout read by
+// parallel_linear_wnvfp4a16_acc16_m64n64k128_db_tscale and
+// pi05_denoise_gate_up_geglu_nvfp4_acc16_m64n64k128_db_tscale, 4096-byte
+// aligned. Passing it as `tile_scale` makes the double-buffered Linear read it.
+at::Tensor rpu_pack_pi05_nvfp4_tile_scale(
+    const at::Tensor& scale, int64_t n, int64_t k, int partition);
+// Cold DDR source of a per-core SPM scale slab: row c of the FP16-typed
+// [cores, total / 2] result is the concatenation, in order, of core c's
+// 512-byte tiles of every tile-contiguous companion in `tile_scales`, which
+// is what parallel_linear_wnvfp4a16_acc16_m64n64k128_db_sspm and
+// pi05_denoise_gate_up_geglu_nvfp4_acc16_m64n64k128_db_sspm read from their
+// absolute SPM address (`spm_scale`). Only bytes move.
+at::Tensor rpu_pack_pi05_nvfp4_spm_scale(at::TensorList tile_scales, int64_t cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool linear_acc32);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Exact G0.5 24L Action, 24-layer striped-v2 NVFP4, per-handle ACC16/ACC32.
+// Explicit candidate probes only. Existing model routes retain their selection.
+// Tile-scale owners use [local_N/64, local_K/128,8,512] uint8 storage,
+// obtained once from repack_nvfp4_tile_scales; striped 2D owners are rejected.
+at::Tensor rpu_retain_nvfp4_tile_scale_candidate(const at::Tensor& scale);
+void rpu_launch_pi05_nvfp4_db_candidate_kernel(
+    uint32_t input, const at::Tensor& weight, uint32_t output,
+    int64_t rows, int64_t n, int64_t k, int partition, int cores,
+    const at::Tensor& scale, uint32_t tensor_scale, uint16_t layer,
+    bool tile_contiguous);
+void rpu_launch_pi05_nvfp4_geglu_db_candidate_kernel(
+    uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
+    uint32_t output, const at::Tensor& gate_scale, const at::Tensor& up_scale,
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    bool tile_contiguous);
+// Explicit SSPM candidates: scales are uint8 [8,local_N/64,local_K/128,512].
+// Each call validates all spans, retains the source, records fenced per-core
+// scale DMA, then computes. The caller retains independent SPM slabs through
+// the entire BUILD/REPLAY lifecycle. Only packed weights are DDR registers.
+void rpu_launch_pi05_nvfp4_sspm_candidate_kernel(
+    uint32_t input, const at::Tensor& weight, uint32_t output,
+    int64_t rows, int64_t n, int64_t k, int partition, int cores,
+    const at::Tensor& per_core_scale, uint32_t block_scale,
+    uint32_t tensor_scale, uint16_t layer);
+void rpu_launch_pi05_nvfp4_geglu_sspm_candidate_kernel(
+    uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
+    uint32_t output, const at::Tensor& gate_per_core_scale, const at::Tensor& up_per_core_scale,
+    uint32_t gate_block_scale, uint32_t up_block_scale,
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+// Explicit current-ABI Q(NVFP4) + KV1(W8A16) fusion. TP8/M1..64 only.
+// Preloads per-core Q scales and records one grid(6,1,1) compute node.
+void rpu_launch_pi05_q_kv1_sspm_candidate_kernel(
+    uint32_t input, const at::Tensor& query_weight,
+    const at::Tensor& query_per_core_scale, uint32_t query_block_scale,
+    uint32_t query_tensor_scale, uint32_t query_output,
+    const at::Tensor& key_weight, const at::Tensor& key_scale, uint32_t key_output,
+    const at::Tensor& value_weight, const at::Tensor& value_scale, uint32_t value_output,
+    int64_t rows, uint16_t layer);
+void rpu_launch_pi05_kv_owner_db_candidate_kernel(
+    uint32_t input, const at::Tensor& k_weight, const at::Tensor& k_scale,
+    uint32_t k_output, const at::Tensor& v_weight, const at::Tensor& v_scale,
+    uint32_t v_output);
+
+#else // RHINOFORGE_QWEN4_RUNTIME
 // Exact G0.5 K1 Action, 24-layer striped-v2 NVFP4, per-handle ACC16/ACC32.
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_nvfp4_v2_kernel(
     uint32_t input, const at::Tensor& weight, uint32_t output,
     int64_t rows, int64_t n, int64_t k, int partition, int cores,
     const at::Tensor& scale, uint32_t tensor_scale, uint16_t layer,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool linear_acc32, int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool linear_acc32);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Same exact Action scope; independent FP16 Gate/Up retirement before BASE SiLU.
 void rpu_launch_g05_gate_up_paired_nvfp4_acc16_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output,
     const at::Tensor& gate_scale, const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_gate_up_paired_nvfp4_acc32_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output,
     const at::Tensor& gate_scale, const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Same owners/SPM roots; original FP16-rounded BASE SiLU/Mul retires in Gate.
 void rpu_launch_g05_gate_up_swiglu_nvfp4_acc16_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output,
     const at::Tensor& gate_scale, const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_gate_up_swiglu_nvfp4_acc32_kernel(
     uint32_t input, const at::Tensor& gate_weight, const at::Tensor& up_weight,
     uint32_t gate_output, uint32_t up_output,
     const at::Tensor& gate_scale, const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer,
+    int64_t num_layers);
+
+// One exact BASE FP16 ACC16 col tile, for a COMPLETE route whose result is bound
+// to that tile's K split: ACC16 reduces per K tile, so the auto-tile pick for a
+// wider N would change the bytes. Availability is the cold has_loaded probe.
+bool rpu_linear_fp16_acc16_fixed_tile_exists(int tile_n, int tile_k);
+void rpu_launch_linear_fp16_acc16_fixed_tile_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t output_spm_addr,
+    int64_t M, int64_t N, int64_t K, int num_cores, int tile_n, int tile_k);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t gate_tensor_scale, uint32_t up_tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_linear_spm_to_spm_acc16_kernel(
     uint32_t input_spm_addr,
@@ -2234,24 +3009,59 @@ at::Tensor rpu_pack_g05_o_resident_w8a16(at::TensorList weights);
 std::pair<at::Tensor, at::Tensor> rpu_pack_g05_o_resident_nvfp4(
     at::TensorList weights, at::TensorList scales);
 void rpu_launch_g05_o_resident_nvfp4_preload(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& packed, uint32_t destination, int64_t family,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& packed, uint32_t destination, int64_t family);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_o_resident_nvfp4_acc16_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t scale, uint32_t tensor_scale, uint16_t layer,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t scale, uint32_t tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_o_resident_nvfp4_acc32_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t scale, uint32_t tensor_scale, uint16_t layer,
+    int64_t num_layers);
+// Cold striped-v2 resident Down: preserve every installed FP4/FP8 byte, core then layer.
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t scale, uint32_t tensor_scale, uint16_t layer);
 // Cold striped-v2 first10 Down: preserve every installed FP4/FP8 byte, core then layer.
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::pair<at::Tensor, at::Tensor> rpu_pack_g05_down_resident_nvfp4(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    at::TensorList weights, at::TensorList scales, int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     at::TensorList weights, at::TensorList scales);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_down_resident_nvfp4_preload(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const at::Tensor& packed, uint32_t destination, int64_t family,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& packed, uint32_t destination, int64_t family);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_down_resident_nvfp4_acc16_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t scale, uint32_t tensor_scale, uint16_t layer,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t scale, uint32_t tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_down_resident_nvfp4_acc32_kernel(
     uint32_t input, uint32_t weight, uint32_t output,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t scale, uint32_t tensor_scale, uint16_t layer,
+    int64_t num_layers);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t scale, uint32_t tensor_scale, uint16_t layer);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Exact ACC16 layer0 Down: first672 channels in SPM, remaining352 in original DDR.
 at::Tensor rpu_pack_g05_down_partial_w8a16(const at::Tensor& weight);
 void rpu_launch_g05_down_partial_w8a16_preload(
@@ -2313,6 +3123,26 @@ void rpu_launch_pi05_kv1_stripe_w8a16_m592n32_kernel(
     uint32_t output_spm_addr,
     const at::Tensor& compact_scale);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// The layer's Q projection, run by the pair owner below in the same launch:
+// the arguments rpu_launch_pi05_nvfp4_v2_kernel would take for the SPM-scale
+// Linear, which reads the pair owner's input.
+struct Pi05Nvfp4QProjection {
+    uint32_t output;
+    const at::Tensor& weight;
+    const at::Tensor& scale;
+    const at::Tensor& tile_scale;
+    int64_t n;
+    int64_t k;
+    uint32_t tensor_scale;
+    uint16_t layer;
+    uint32_t spm_scale;
+    // Absolute core-0 SPM address of the layer's per-core Q weight run, or 0
+    // for the DDR weight.
+    uint32_t spm_weight = 0;
+};
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Exact pair-owner projection boundary. The four tensors are the installed
 // full replicated TP8 W8A16 owners; both outputs are core-0 absolute SPM byte
 // addresses and receive each core's pair-mapped [50,2,16] compact result.
@@ -2323,7 +3153,13 @@ void rpu_launch_pi05_kv1_pair_owner_w8a16_m50n32x2k1024_kernel(
     uint32_t k_output_spm_addr,
     const at::Tensor& v_full_weight,
     const at::Tensor& v_full_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t v_output_spm_addr,
+    int64_t rows = 50,
+    const Pi05Nvfp4QProjection* q = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t v_output_spm_addr);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Pi0.5 prefill pair-owner projection. The input and compact outputs are
 // core-0 absolute SPM byte addresses. The installed full K/V W8A16 owners are
@@ -2340,6 +3176,21 @@ void rpu_launch_pi05_prefill_kv1_pair_owner_w8a16_m400n32x2k2048_kernel(
 
 // Exact direct-cache boundary. k/v offsets are typed FMB addr_offset values;
 // the launcher converts each exactly once to a core-0 absolute SPM address.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// `rotated_skip_mask` is the slot-rotated writer's param25
+// (pi05_split_kv_rotated_skip_mask); nonzero only when that writer runs.
+// With `q_pack` the fused payload (pi05_kv1_direct_cache_q_rope_pack) also
+// runs the split-KV query RoPE pack of the same rows, with SPM cos/sin rows;
+// the layer's split-KV attention then skips its pack (q_packed). The packed
+// rows must stay clear of the compact K/V rows, which the cache body reads
+// while the pack writes.
+struct Pi05SplitKvRopePack {
+    uint32_t q_off;
+    uint32_t qp_off;
+    int64_t rope_rows_off;
+    const Pi05SplitKvPlan& plan;
+};
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_pi05_kv1_direct_cache_m50d256p64_kernel(
     uint32_t k_compact_spm_offset,
     uint32_t v_compact_spm_offset,
@@ -2348,7 +3199,13 @@ void rpu_launch_pi05_kv1_direct_cache_m50d256p64_kernel(
     const at::Tensor& cos,
     const at::Tensor& sin,
     int64_t logical_rope_position,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const KvInsertSegmentPlan& plan,
+    uint16_t rotated_skip_mask = 0,
+    const Pi05SplitKvRopePack* q_pack = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const KvInsertSegmentPlan& plan);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Pi0.5 prefill direct-cache boundary. The compact inputs stay typed as
 // FMB offsets across the call; this launcher alone converts each once to its
@@ -2378,7 +3235,11 @@ void rpu_launch_wall_vision_row_weight_outer_w8a16_spm_kernel(
     uint32_t input_spm_addr, const at::Tensor& weight,
     uint32_t output_spm_addr, int64_t M, int64_t N, int64_t K,
     uint32_t bias_spm_addr, const at::Tensor& scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_hyvla_vlm_gateup_swiglu_fp16_spm_kernel(
     uint32_t input_spm, const at::Tensor& gate_weight,
@@ -2404,7 +3265,11 @@ void rpu_launch_wall_action_gate_up_w8a16_multibase_spm_kernel(
     const at::Tensor& up_scale,
     uint32_t gate_weight_spm_addr = 0,
     uint32_t up_weight_spm_addr = 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {}, int64_t rows = 20);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {}, int64_t rows = 20);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall Action M20 or opted-in M32 row-parallel producer followed by the row-aligned
 // 8-core ring, residual add, raw compact carry, and RMSNorm. A full residual
@@ -2421,7 +3286,11 @@ void rpu_launch_wall_action_linear_ring_postnorm_spm_kernel(
     bool residual_local_shard,
     double eps,
     uint32_t weight_spm_addr = 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {}, int64_t rows = 20);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {}, int64_t rows = 20);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Ordinary Qwen3-VL-4B prefill TP8 W8A16 Gate/Up/SwiGLU: fixed K2560/N9728,
 // no bias, 16-aligned rows in [16,256], and existing COL-swizzled weights.
@@ -2528,7 +3397,11 @@ void rpu_launch_wall_prefill_gate_up_swiglu_w8a16_spm_kernel(
     int64_t rows,
     const at::Tensor& gate_scale,
     const at::Tensor& up_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall Prefill P640 Down. Reads one TP8 row-swizzled W8 weight/scale
 // stream and writes the two C320 FP16 partial outputs to independent SPM slabs.
@@ -2538,7 +3411,11 @@ void rpu_launch_wall_prefill_down_w8a16_c320x2_spm_kernel(
     uint32_t output0_spm_addr,
     uint32_t output1_spm_addr,
     const at::Tensor& scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall Prefill P640 O-proj. Reads two contiguous C320 local-K inputs,
 // reuses one TP8 row-swizzled W8 weight/scale stream, and writes two independent
@@ -2549,7 +3426,11 @@ void rpu_launch_wall_prefill_oproj_w8a16_c320x2_spm_kernel(
     uint32_t output0_spm_addr,
     uint32_t output1_spm_addr,
     const at::Tensor& scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall Vision M576 W8A16 gate+up+SwiGLU. Four non-zero extra bases select
 // the three-image weight-outer kernel; all-zero extras retain the single-image
@@ -2568,7 +3449,11 @@ void rpu_launch_wall_vision_gate_up_swiglu_w8a16_spm_kernel(
     uint32_t input2_spm_addr = 0,
     uint32_t output1_spm_addr = 0,
     uint32_t output2_spm_addr = 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {}, int64_t rows = 576);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {}, int64_t rows = 576);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall P640 W8A16 QKV for one C320 half or both packed C320 halves.
 // Reads the independent Q/K/V weights and scales from DDR and writes the
@@ -2589,7 +3474,11 @@ void rpu_launch_wall_qkv_w8a16_multibase_spm_kernel(
     const at::Tensor& v_scale,
     int64_t rows,
     bool kv_tile_owner = false,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall Prefill P640 owner K/V path. K owners remote-read their peer
 // D64 half, apply partial M-RoPE and write the replicated K cache; V owners
@@ -2625,7 +3514,11 @@ void rpu_launch_wall_action_qkv_w8a16_multibase_spm_kernel(
     uint32_t k_weight_spm_addr = 0,
     uint32_t v_weight_spm_addr = 0,
     bool kv_owner_fanout = false,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {}, int64_t rows = 20);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {}, int64_t rows = 20);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Exact Wall Vision 3x576 W8A16 QKV. Reads the existing independent
 // M1728/K1280/N1280 projections and writes three packed row-major SPM buffers.
@@ -2643,7 +3536,11 @@ void rpu_launch_wall_vision_qkv_w8a16_multibase_spm_kernel(
     const at::Tensor& q_scale,
     const at::Tensor& k_scale,
     const at::Tensor& v_scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const RpuWallCompactRouteConfig& sorting = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     const WallSortingConfig& sorting = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // SPM Binary Kernels
@@ -2665,6 +3562,12 @@ void rpu_launch_eltwise_binary_scalar_spm_kernel(
     int64_t num_elements,
     ValuOpType op_type,
     int num_cores = 8);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+enum class Q3527GdnArithmetic { HeadBias, HeadScale, DecayDifference, StateScale };
+void rpu_launch_q3527_gdn_arithmetic_spm_kernel(
+    Q3527GdnArithmetic op, uint32_t broadcast_spm, uint32_t inplace_spm);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(
     uint32_t a_spm_addr,
@@ -2702,17 +3605,30 @@ void rpu_launch_eltwise_binary_Bx1xC_BxNxC_spm_kernel(
 // Convenience wrappers
 void rpu_launch_eltwise_mul_spm_kernel(
     uint32_t a_spm_addr, uint32_t b_spm_addr,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t output_spm_addr, int64_t num_elements,
+    int num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t output_spm_addr, int64_t num_elements);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_eltwise_add_spm_kernel(
     uint32_t a_spm_addr, uint32_t b_spm_addr,
     uint32_t output_spm_addr, int64_t num_elements,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    c10::Half alpha = c10::Half(1.0), int num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     c10::Half alpha = c10::Half(1.0));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_eltwise_sub_spm_kernel(
     uint32_t a_spm_addr, uint32_t b_spm_addr,
     uint32_t output_spm_addr, int64_t num_elements,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    c10::Half alpha = c10::Half(1.0), int num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     c10::Half alpha = c10::Half(1.0));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_eltwise_div_spm_kernel(
     uint32_t a_spm_addr, uint32_t b_spm_addr,
@@ -2755,7 +3671,11 @@ void rpu_causal_decoder_set_wall_prefill_routes(
 // Set model weights on the given instance (marks C++ preload/allocation state dirty;
 // the owning adapter is responsible for invalidating/re-warming captured graphs).
 // Phase 1: final_norm_w is required (fused into last layer's build_layer_subgraph)
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_causal_decoder_set_wall_compact_routes(
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_causal_decoder_set_wall_sorting_routes(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle, int64_t mask, bool m224, bool silu, bool action_reuse,
     bool prefill_row, bool prefill_mlp, bool paired);
 
@@ -2909,6 +3829,7 @@ at::Tensor rpu_qwen3_5_spm_z2_pipeline_forward(
     int64_t plan_hash);
 at::Tensor rpu_qwen3_5_spm_z2_export_image_slice(
     int64_t epoch, int64_t plan_hash);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 int64_t rpu_wall_oss_spm_z1_prepare(
     int64_t vision_handle, int64_t text_handle,
     int64_t num_patches, int64_t execution_len,
@@ -3108,6 +4029,7 @@ at::Tensor rpu_qwen3vl_pooler_spm_z1_pipeline_forward(
     const at::Tensor& position_ids,
     int64_t epoch,
     int64_t plan_hash);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen3_5_set_weights(
     int64_t handle,
     at::TensorList q_w_list, at::TensorList k_w_list,
@@ -3156,13 +4078,42 @@ void rpu_qwen3_5_stage_prefill_execution_controls(
     int64_t max_kv_len, int64_t envelope_chunk);
 void rpu_qwen3_5_set_chunk_envelope(int64_t handle, int64_t max_kv_len,
                                     int64_t chunk);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_enable_long_mlp_w8a8(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen3_5_set_linear_acc32(int64_t handle, bool enabled);
 void rpu_qwen3_5_set_high_precision(int64_t handle, bool enabled);
 void rpu_qwen3_5_set_fast_replay(int64_t handle, bool enabled);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_set_initial_prefill_state_flush_skip(int64_t handle, bool enabled);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen3_5_set_retained_prefill_graph(
     int64_t handle, bool enabled);
 void rpu_qwen3_5_enable_action_mode(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_enable_vla_action_mode(int64_t handle, at::IntArrayRef full_layers);
+void rpu_qwen3_5_set_vla_prefill_buckets(int64_t handle, bool enabled);
+void rpu_qwen3_5_set_vla_prefill_kv_only(int64_t handle, bool enabled);
+void rpu_qwen3_5_set_vla_text_packed_mlp(int64_t handle, bool enabled);
+void rpu_qwen3_5_set_vla_action_resident_gate_up(int64_t handle, int64_t layers);
+void rpu_qwen3_5_set_vla_action_resident_down(int64_t handle, int64_t layers);
+void rpu_qwen3_5_set_vla_action_gated_residual(int64_t handle, bool enabled);
+void rpu_qwen3_5_set_vla_action_norm_shift(int64_t handle, bool enabled);
+void rpu_qwen3_5_set_vla_action_prefix_bucket(int64_t handle, int64_t prefix_len, int64_t bucket_len);
+void rpu_qwen3_5_set_vla_action_async_independent(
+    int64_t handle, std::vector<std::string> graph_ids);
+at::Tensor rpu_qwen3_5_vla_action_loop(
+    int64_t handle, const at::Tensor& action, const at::Tensor& keep_mask,
+    const at::Tensor& padding_velocity, at::Tensor action_out, double delta_t,
+    const at::Tensor& adaptive_mod, at::TensorList k_caches, at::TensorList v_caches,
+    at::IntArrayRef prefix_lens, int64_t num_steps,
+    at::IntArrayRef planned_stage_descriptor);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen3_5_set_action_chunk_size(int64_t handle, int64_t chunk_size);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_set_action_valid_len(int64_t handle, int64_t valid_len);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen3_5_stage_action_chunk_size(
     int64_t handle, int64_t token, int64_t chunk_size);
 void rpu_qwen3_5_enable_execution_reconfigure(int64_t handle);
@@ -3183,7 +4134,11 @@ int64_t rpu_qwen3_5_resolve_prefill_chunk_size(
     int64_t handle, int64_t execution_len);
 std::vector<int64_t> rpu_qwen3_5_resolve_prefill_stage_domain(
     int64_t handle, int64_t execution_len, int64_t logical_len,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t planning_chunk_size_override = -1, bool plain_text_prefill = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t planning_chunk_size_override = -1);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_qwen3_5_resolve_decode_stage_descriptor(
     int64_t handle);
 at::Tensor rpu_qwen3_5_forward(
@@ -3197,7 +4152,11 @@ at::Tensor rpu_qwen3_5_forward(
     int64_t position,
     bool is_causal,
     int64_t planned_chunk_size = 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    at::IntArrayRef planned_stage_descriptor = {}, bool plain_text_prefill = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     at::IntArrayRef planned_stage_descriptor = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Independent Qwen3.5 sparse-MoE text model. Keep this dispatcher ABI limited
 // to install, planner, retained-graph and forward operations.
@@ -3251,11 +4210,20 @@ void rpu_qwen3_5_moe_set_prefill_rope(
 void rpu_qwen3_5_moe_set_valid_prefill_len(int64_t handle, int64_t n);
 void rpu_qwen3_5_moe_set_mrope_position_delta(int64_t handle, int64_t d);
 void rpu_qwen3_5_moe_set_chunk_size_cap(int64_t handle, int64_t cap);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_moe_set_resident_uint4_n32k32_weights(
+    int64_t handle, at::TensorList gate, at::TensorList up, at::TensorList down);
+void rpu_qwen3_5_moe_set_resident_prefill(int64_t handle, bool enabled);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen3_5_moe_set_prefill_chunk_size(
     int64_t handle, int64_t chunk_size);
 void rpu_qwen3_5_moe_set_linear_acc32(int64_t handle, bool enabled);
 void rpu_qwen3_5_moe_set_retained_prefill_graph(
     int64_t handle, bool enabled);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_moe_set_forge_gdn_recurrent(int64_t handle, int64_t mode);
+void rpu_qwen3_5_moe_set_forge_gdn_chunk(int64_t handle, int64_t mode);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 int64_t rpu_qwen3_5_moe_resolve_prefill_chunk_size(
     int64_t handle, int64_t execution_len);
 std::vector<int64_t> rpu_qwen3_5_moe_resolve_prefill_stage_domain(
@@ -3296,6 +4264,7 @@ at::Tensor rpu_qwen3_5_action_step_forward(
     at::IntArrayRef prefix_lens,
     int64_t num_steps,
     at::IntArrayRef planned_stage_descriptor);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 at::Tensor rpu_qwen3_5_action_rtc_step_forward(
     int64_t handle,
     const at::Tensor& action,
@@ -3328,6 +4297,7 @@ at::Tensor rpu_qwen3_5_action_rtc_trace_forward(
     at::Tensor trace_velocity,
     at::Tensor trace_post_action,
     at::IntArrayRef planned_stage_descriptor);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Phase 2.5: per-instance fused lm_head 入口
 //   set_lm_head:   注入 [vocab, hidden] fp16 or int8 device-resident weight.
@@ -3341,12 +4311,36 @@ void rpu_causal_decoder_set_lm_head(
     const std::optional<at::Tensor>& lm_head_scale = std::nullopt,
     bool fuse_prefill_last = false,
     int64_t exact_candidates = 0);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// set_lm_head_bank: install every head of a fixed multi-step sampling loop in
+//                   one transaction (one invalidate_model_state() for the whole
+//                   bank), then select_lm_head picks the step's head without
+//                   invalidating anything — a retained decode Graph stays valid
+//                   and the chosen weight/scale address reaches it as a register
+//                   patch. Every entry shares one [vocab, hidden] shape/dtype
+//                   and must own distinct storage.
+void rpu_causal_decoder_set_lm_head_bank(
+    int64_t handle,
+    at::TensorList lm_head_w,
+    at::TensorList lm_head_scale);
+void rpu_causal_decoder_select_lm_head(int64_t handle, int64_t index);
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_causal_decoder_set_tts_predictor_heads(int64_t handle, at::TensorList heads);
 at::Tensor rpu_causal_decoder_tts_predictor_logits(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_causal_decoder_clear_lm_head(int64_t handle);
 void rpu_causal_decoder_set_rhinovla_high_precision_fusions(int64_t handle, bool enabled);
 void rpu_causal_decoder_set_rhinovla_high_precision(int64_t handle, bool enabled);
 void rpu_causal_decoder_set_linear_acc32(int64_t handle, bool enabled);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_causal_decoder_set_qwen3_c192(int64_t handle, bool enabled);
+void rpu_causal_decoder_set_qwen3_c256(int64_t handle, bool enabled);
+void rpu_causal_decoder_set_qwen3_c512(int64_t handle, bool enabled);
+void rpu_causal_decoder_set_qwen3vl_32b_text_only_prefill(
+    int64_t handle, int64_t chunk_size, bool linear_w8a8);
+void rpu_causal_decoder_set_llama32_1b_prefill_mlp_w8a8(int64_t handle, bool enabled);
+void rpu_causal_decoder_set_prefill_w8a8(int64_t handle, bool enabled);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // RhinoVLA text-prefill fast-replay opt-ins (per-model).
 void rpu_causal_decoder_set_lingbot_prefill_mode(int64_t handle, bool folded_rmsnorm, bool kv_only);
 void rpu_causal_decoder_set_lingbot_prefill_kv_pair(int64_t handle, bool enabled);
@@ -3399,10 +4393,12 @@ rpu_causal_decoder_kvinsert_exact_candidate(
     int64_t handle, at::IntArrayRef descriptor,
     int64_t site_id, int64_t invocation, int64_t route);
 std::tuple<std::vector<int64_t>, int64_t, int64_t>
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 rpu_halo_action_expert_kvinsert_exact_candidate(
     int64_t handle, at::IntArrayRef descriptor,
     int64_t site_id, int64_t invocation, int64_t route);
 std::tuple<std::vector<int64_t>, int64_t, int64_t>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 rpu_lingbot_v2_moe_kvinsert_exact_candidate(
     int64_t handle, at::IntArrayRef descriptor,
     int64_t site_id, int64_t invocation, int64_t route);
@@ -3424,10 +4420,12 @@ rpu_hyvla_expert_kvinsert_exact_candidate(
     int64_t site_id, int64_t invocation, int64_t route);
 std::tuple<std::vector<int64_t>, int64_t, int64_t>
 rpu_gr00t_vl_encoder_kvinsert_exact_candidate(
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     int64_t handle, at::IntArrayRef descriptor,
     int64_t site_id, int64_t invocation, int64_t route);
 std::tuple<std::vector<int64_t>, int64_t, int64_t>
 rpu_halo_image_flow_kvinsert_exact_candidate(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle, at::IntArrayRef descriptor,
     int64_t site_id, int64_t invocation, int64_t route);
 std::tuple<std::vector<int64_t>, int64_t, int64_t>
@@ -3495,8 +4493,10 @@ KvInsertCostDomainQuery rpu_gemma4_kvinsert_cost_domain(
 std::string rpu_gemma_kvinsert_cost_catalog_sha256(int64_t handle);
 std::string rpu_gemma2_kvinsert_cost_catalog_sha256(int64_t handle);
 std::string rpu_gemma4_kvinsert_cost_catalog_sha256(int64_t handle);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 KvInsertCostDomainQuery rpu_halo_action_expert_kvinsert_cost_domain(
     int64_t handle, at::IntArrayRef descriptor);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 KvInsertCostDomainQuery rpu_lingbot_v2_moe_kvinsert_cost_domain(
     int64_t handle, at::IntArrayRef descriptor);
 KvInsertCostDomainQuery rpu_hyvla_vlm_kvinsert_cost_domain(
@@ -3508,8 +4508,10 @@ KvInsertCostDomainQuery rpu_gr00t_dit_kvinsert_cost_domain(
 KvInsertCostDomainQuery rpu_hyvla_expert_kvinsert_cost_domain(
     int64_t handle, at::IntArrayRef descriptor);
 KvInsertCostDomainQuery rpu_gr00t_vl_encoder_kvinsert_cost_domain(
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     int64_t handle, at::IntArrayRef descriptor);
 KvInsertCostDomainQuery rpu_halo_image_flow_kvinsert_cost_domain(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle, at::IntArrayRef descriptor);
 KvInsertCostDomainQuery rpu_wall_oss_action_step_kvinsert_cost_domain(
     int64_t handle, at::IntArrayRef descriptor);
@@ -3557,6 +4559,7 @@ void rpu_gr00t_vl_encoder_bind_kvinsert_costs(
     int64_t handle, at::IntArrayRef identity,
     const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
 std::string rpu_gr00t_vl_encoder_kvinsert_cost_catalog_sha256(int64_t handle);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_halo_action_expert_bind_kvinsert_costs(
     int64_t handle, at::IntArrayRef identity,
     const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
@@ -3565,6 +4568,7 @@ void rpu_halo_image_flow_bind_kvinsert_costs(
     int64_t handle, at::IntArrayRef identity,
     const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
 std::string rpu_halo_image_flow_kvinsert_cost_catalog_sha256(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_hyvit2_bind_kvinsert_costs(
     int64_t handle, at::IntArrayRef identity,
     const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
@@ -3685,10 +4689,18 @@ void rpu_causal_decoder_prepare_persistent_spm(
 // Lightweight owner-local cache identity; invalid/destroyed handles fail closed.
 std::vector<int64_t> rpu_causal_decoder_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_qwen3_5_planner_cache_identity(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+std::vector<int64_t> rpu_qwen3_5_checked_decode_replay_counters(int64_t handle);
+void rpu_qwen3_5_set_decode_candidate_head(int64_t handle, const at::Tensor& weight,
+                                           const at::Tensor& output);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_qwen3_5_vision_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_gemma_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_gemma2_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_gemma4_planner_cache_identity(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+std::vector<int64_t> rpu_ouro_planner_cache_identity(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_adarms_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_gr00t_dit_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_gr00t_denoise_planner_cache_identity(int64_t handle);
@@ -3701,8 +4713,10 @@ std::vector<int64_t> rpu_pi05_denoise_step_planner_cache_identity(int64_t handle
 std::vector<int64_t> rpu_wall_oss_action_step_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_lingbot_denoise_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_lingbot_v2_moe_planner_cache_identity(int64_t handle);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 std::vector<int64_t> rpu_halo_action_expert_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_halo_image_flow_planner_cache_identity(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_hyvla_vlm_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_hyvla_expert_planner_cache_identity(int64_t handle);
 std::vector<int64_t> rpu_qwenpi05_planner_cache_identity(int64_t handle);
@@ -3831,10 +4845,64 @@ at::Tensor rpu_gemma2_forward(
     int64_t chunk_size = 0,
     at::IntArrayRef planned_stage_descriptor = {});
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// =============================================================================
+// Gemma4Model -- Gemma4 E4B text decoder, mixed geometry (sliding 256 / global
+// 512), 4-norm + QK-RMSNorm, direct-weight norms, qk_scale=1.0. See
+// src/fused/rpu_gemma4_model.cpp.
+// =============================================================================
+
+// Ouro-1.4B/2.6B: 24/48 physical layers, layers*R independent KV banks.
+int64_t rpu_ouro_create();
+std::vector<int64_t> rpu_ouro_checked_decode_replay_counters(int64_t handle);
+void rpu_ouro_destroy(int64_t handle);
+void rpu_ouro_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_ouro_get_execution_topology(int64_t handle);
+void rpu_ouro_set_chunk_envelope(int64_t handle, int64_t max_kv_len, int64_t chunk);
+std::vector<int64_t> rpu_ouro_resolve_stage_domain(
+    int64_t handle, int64_t execution_len, int64_t planning_position,
+    int64_t max_kv_len, int64_t requested_chunk_size);
+KvInsertCostDomainQuery rpu_ouro_kvinsert_cost_domain(
+    int64_t handle, at::IntArrayRef descriptor);
+std::string rpu_ouro_kvinsert_cost_catalog_sha256(int64_t handle);
+void rpu_ouro_set_weights(
+    int64_t handle,
+    at::TensorList q_w_list, at::TensorList k_w_list,
+    at::TensorList v_w_list, at::TensorList o_w_list,
+    at::TensorList input_norm_list, at::TensorList input_norm_2_list,
+    at::TensorList post_attention_norm_list, at::TensorList post_attention_norm_2_list,
+    at::TensorList gate_list, at::TensorList up_list, at::TensorList down_list,
+    const at::Tensor& cos, const at::Tensor& sin, const at::Tensor& final_norm_w,
+    int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size, double eps, int64_t total_ut_steps);
+// Fresh FP16 [R,1,S,H], including every round's terminal RMSNorm.
+void rpu_ouro_set_exit_weights(int64_t handle, const at::Tensor& gate, const at::Tensor& bias);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> rpu_ouro_postprocess(
+    int64_t handle, const at::Tensor& rounds, at::IntArrayRef positions,
+    int64_t fixed_step, const std::optional<at::Tensor>& threshold);
+at::Tensor rpu_ouro_forward(
+    int64_t handle, const at::Tensor& hidden_states,
+    at::TensorList k_caches_list, at::TensorList v_caches_list,
+    const std::optional<at::Tensor>& attention_mask,
+    int64_t position, bool is_causal, int64_t chunk_size,
+    at::IntArrayRef planned_stage_descriptor, int64_t total_ut_steps = 0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 int64_t rpu_gemma4_create();
 void rpu_gemma4_destroy(int64_t handle);
 void rpu_gemma4_set_chunk_envelope(int64_t handle, int64_t max_kv_len, int64_t chunk);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Cold compute budget 4/6/8 before set_weights; topology readback afterwards:
+// (schema, budget, attention, MLP, PLE, physical KV stripes, logical MLP, physical MLP).
+void rpu_gemma4_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_gemma4_get_execution_topology(int64_t handle);
+// Exact E4B W8A16 / W4A16-G32 scales after set_weights, before the first forward.
+void rpu_gemma4_set_weight_scales(
+    int64_t handle,
+    at::TensorList q_scales, at::TensorList k_scales, at::TensorList v_scales,
+    at::TensorList o_scales, at::TensorList gate_scales, at::TensorList up_scales,
+    at::TensorList down_scales);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_gemma4_set_weights(
     int64_t handle,
@@ -3915,6 +4983,13 @@ void rpu_adarms_set_weights(
 // Logical RoPE start for the action suffix (-1 = use the physical cache row).
 void rpu_adarms_set_rope_position(int64_t handle, int64_t position);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Internal composite-driver cold preparation; never executes model layers.
+void rpu_adarms_prepare_graph_mask(
+    int64_t handle, const std::optional<at::Tensor>& attention_mask,
+    int64_t seq_q, int64_t position, bool is_causal);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_adarms_forward(
     int64_t handle,
     const at::Tensor& hidden_states,
@@ -3932,6 +5007,10 @@ std::vector<int64_t> rpu_adarms_resolve_action_stage_domain(
 int64_t rpu_adarms_get_resolved_chunk_size(int64_t handle);
 
 int64_t rpu_gr00t_dit_create();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_gr00t_dit_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_gr00t_dit_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_gr00t_dit_prepare_persistent_spm(int64_t handle, int64_t execution_len);
 void rpu_gr00t_dit_prepare_adaln_table(int64_t handle);
 void rpu_gr00t_dit_prepare_time_tables(int64_t handle);
@@ -3941,7 +5020,11 @@ std::tuple<at::Tensor, at::Tensor> rpu_gr00t_precompute_time_glue(
     const at::Tensor& po1_weight, const at::Tensor& po1_bias, const at::Tensor& po1_scale);
 at::Tensor rpu_gr00t_precompute_adaln(
     const at::Tensor& cond, at::TensorList weights,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    at::TensorList biases, at::TensorList scales, int cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     at::TensorList biases, at::TensorList scales);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_gr00t_dit_set_chunk_envelope(int64_t handle, int64_t max_kv_len, int64_t chunk);
 void    rpu_gr00t_dit_destroy(int64_t handle);
 void    rpu_gr00t_dit_set_weights(
@@ -4047,6 +5130,11 @@ int64_t rpu_navdp_create(bool allow_numeric_blocked, bool spm_kv_by_mha);
 void rpu_navdp_set_chunk_envelope(int64_t handle, int64_t max_kv_len, int64_t chunk);
 void    rpu_navdp_destroy(int64_t handle);
 void    rpu_navdp_set_former_mode(int64_t handle, bool former);  // reuse as RGBD former_net (POST-LN/ReLU/non-causal)
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Cold four-lane owner (NavDP or Former): set the core budget before weights.
+void    rpu_navdp_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_navdp_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void    rpu_navdp_set_weights(
     int64_t handle,
     at::TensorList sq_w, at::TensorList sk_w, at::TensorList sv_w, at::TensorList so_w,
@@ -4126,6 +5214,7 @@ at::Tensor rpu_gr00t_denoise_unroll_forward(
 std::vector<int64_t> rpu_gr00t_denoise_resolve_stage_domain(
     int64_t handle, int64_t action_rows, int64_t cross_seq_len, int64_t step_idx);
 int64_t rpu_gr00t_denoise_get_resolved_chunk_size(int64_t handle);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 // Typed physical Z2 canary: GR00T VL-encoder residual1 writes a lease-owned
 // dense SPM port consumed directly by denoise cross-attention.  The components
 // may run under the legacy two-Graph proof or one composite outer Graph.
@@ -4173,8 +5262,13 @@ at::Tensor rpu_gr00t_spm_z2_pipeline_forward(
     at::TensorList denoise_v_caches,
     int64_t epoch,
     int64_t plan_hash);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 int64_t rpu_gr00t_vl_encoder_create();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_gr00t_vl_encoder_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_gr00t_vl_encoder_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_gr00t_vl_encoder_prepare_persistent_spm(int64_t handle, int64_t execution_len);
 void rpu_gr00t_vl_encoder_set_chunk_envelope(int64_t handle, int64_t max_kv_len, int64_t chunk);
 void    rpu_gr00t_vl_encoder_destroy(int64_t handle);
@@ -4265,6 +5359,9 @@ at::Tensor rpu_pi05_forward(
 
 int64_t rpu_pi05_denoise_step_create(bool linear_acc32);
 void rpu_pi05_denoise_step_set_execution_core_count(int64_t handle, int64_t cores);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_pi05_denoise_step_set_kv_source_heads(int64_t handle, int64_t heads);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_pi05_denoise_step_get_execution_topology(int64_t handle);
 void    rpu_pi05_denoise_step_destroy(int64_t handle);
 void rpu_pi05_denoise_step_set_chunk_envelope(int64_t handle, int64_t max_kv_len, int64_t chunk);
@@ -4339,7 +5436,12 @@ void rpu_pi05_denoise_loop_forward(
 // Spec: docs/architecture.md
 // =============================================================================
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+int64_t rpu_wall_oss_action_step_create(int64_t num_cores);
+std::vector<int64_t> rpu_wall_oss_action_step_topology(int64_t handle);
+#else // RHINOFORGE_QWEN4_RUNTIME
 int64_t rpu_wall_oss_action_step_create();
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_wall_oss_action_step_set_linear_acc32(int64_t handle, bool enabled);
 void    rpu_wall_oss_action_step_destroy(int64_t handle);
 void rpu_wall_oss_action_step_set_weight_residency(
@@ -4347,7 +5449,11 @@ void rpu_wall_oss_action_step_set_weight_residency(
 void rpu_wall_oss_action_step_set_kv_owner_fanout(
     int64_t handle, bool enabled);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_wall_oss_action_step_set_wall_compact_routes(
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_wall_oss_action_step_set_wall_sorting_routes(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle, int64_t mask, bool m224, bool silu, bool action_reuse,
     bool prefill_row, bool prefill_mlp, bool paired);
 
@@ -4390,7 +5496,11 @@ std::vector<int64_t> rpu_wall_oss_action_resolve_stage_domain(
     int64_t handle, int64_t horizon, int64_t prefix_len,
     int64_t mask_kv_len, int64_t requested_chunk_size,
     bool loop_mode, int64_t num_steps, bool b_step_is_bias,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool have_te, bool velocity_blend);
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool have_te, int64_t rtc_delay, bool velocity_blend);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 int64_t rpu_wall_oss_action_get_resolved_chunk_size(int64_t handle);
 void rpu_wall_oss_action_enable_execution_reconfigure(int64_t handle);
 void rpu_wall_oss_action_stage_chunk_size(
@@ -4405,8 +5515,10 @@ void rpu_wall_oss_action_denoise_loop_forward(
     at::Tensor x_traj, at::Tensor v_traj, double dt, int64_t prefix_len, int64_t num_steps,
     const std::optional<at::Tensor>& rope_cos_il,
     const std::optional<at::Tensor>& rope_sin_il,
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     const std::optional<at::Tensor>& rtc_prefix = std::nullopt,
     int64_t rtc_delay = 0,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const std::optional<at::Tensor>& velocity_mask = std::nullopt,
     const std::optional<at::Tensor>& velocity_override = std::nullopt,
     at::IntArrayRef planned_stage_descriptor = {});
@@ -4453,8 +5565,17 @@ int64_t rpu_lingbot_v2_moe_create(
     bool bufonly = false, bool addr = false,
     int64_t schunk = 256 * 127, int64_t rchunk_requested = 0,
     bool dense_soft_router = false, bool fp16_top4 = true,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool routed_only = false, bool down_acc16 = false,
+    int64_t num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool routed_only = false, bool down_acc16 = false);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void    rpu_lingbot_v2_moe_destroy(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// {num_cores, attn_tp, mlp_tp, lm_head_tp, physical cores} after set_weights.
+std::vector<int64_t> rpu_lingbot_v2_moe_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_lingbot_v2_moe_set_weights(
     int64_t handle,
@@ -4561,6 +5682,10 @@ at::Tensor rpu_lingbot_v2_moe_forward(
     at::IntArrayRef planned_stage_descriptor = {});
 
 // =============================================================================
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Hy-VLA VLM prefill (MoT 双权重) fused 子系统。
+// 步 3 为 **RoPE→QK-norm**，且 q/k norm 两塔共享（不双算）；无 QKV bias；eps=1e-5。
+#else // RHINOFORGE_QWEN4_RUNTIME
 // HALO action expert (mode="act") fused MoT step model — HALO MR-2 commit 1.
 // Implementation: src/fused/rpu_halo_action_expert_model.cpp
 // 双权重 (text/act) 解码器, 行掩码合并; M1 boundary 在 host。
@@ -4611,11 +5736,17 @@ at::Tensor rpu_halo_action_expert_step_forward(
 // Hy-VLA VLM prefill (MoT 双权重) — 自 HALO action expert 派生的 fused 子系统。
 // 与 HALO 的差异：步 3 为 **RoPE→QK-norm**（HALO 为 norm→rope），且 q/k norm
 // 两塔共享（不双算）；无 QKV bias；eps=1e-5。
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // 实现见 src/fused/rpu_hyvla_vlm_model.cpp。
 // =============================================================================
 int64_t rpu_hyvla_vlm_create();
 int64_t rpu_hyvla_vlm_create_kv_only();
 void    rpu_hyvla_vlm_destroy(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Cold, before runtime config and weights: 8 (default) or the reduced 4/6 root.
+void rpu_hyvla_vlm_set_execution_core_count(int64_t handle, int64_t num_cores);
+std::vector<int64_t> rpu_hyvla_vlm_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_hyvla_vlm_set_runtime_config(
     int64_t handle,
     bool fast_replay, bool fast_replay_preload, bool mask_once,
@@ -4692,6 +5823,10 @@ at::Tensor rpu_hyvla_vlm_step_forward(
     const at::Tensor& cos, const at::Tensor& sin,
     const at::Tensor& attn_mask_4d, int64_t prefix_len,
     at::IntArrayRef planned_stage_descriptor = {}, bool inputs_published = false);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_hyvla_vlm_prepare_persistent_spm(
+    int64_t handle, int64_t seq_len, int64_t prefix_len, int64_t mask_kv_len);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_hyvla_vlm_resolve_stage_domain(
     int64_t handle, int64_t seq_len, int64_t prefix_len,
     int64_t mask_kv_len);
@@ -4710,6 +5845,11 @@ void rpu_hyvla_vlm_stage_chunk_size_override(
 // =============================================================================
 int64_t rpu_hyvla_expert_create();
 void    rpu_hyvla_expert_destroy(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Cold, before runtime config and weights: 8 (default) or the four-core child.
+void rpu_hyvla_expert_set_execution_core_count(int64_t handle, int64_t num_cores);
+std::vector<int64_t> rpu_hyvla_expert_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_hyvla_expert_set_runtime_config(
     int64_t handle,
     bool fast_replay, bool fast_replay_preload, bool mask_once,
@@ -4789,6 +5929,10 @@ void rpu_hyvla_expert_unroll_forward(
     double dt, int64_t prefix_len, int64_t num_steps,
     at::IntArrayRef planned_stage_descriptor = {}, bool inputs_published = false,
     const std::optional<at::Tensor>& noise_cpu = std::nullopt);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_hyvla_expert_prepare_persistent_spm(
+    int64_t handle, int64_t seq_len, int64_t prefix_len, int64_t mask_kv_len);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<int64_t> rpu_hyvla_expert_resolve_stage_domain(
     int64_t handle, int64_t seq_len, int64_t prefix_len,
     int64_t mask_kv_len);
@@ -4798,6 +5942,7 @@ void rpu_hyvla_expert_set_chunk_size_override(
 void rpu_hyvla_expert_enable_execution_reconfigure(int64_t handle);
 void rpu_hyvla_expert_stage_chunk_size_override(
     int64_t handle, int64_t token, int64_t chunk_size);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 
 // =============================================================================
 // HALO image flow denoise step (mode="gen") — KV_FIRST 多块非因果 双流 MoT。
@@ -4857,6 +6002,7 @@ at::Tensor rpu_halo_image_flow_step_forward(
     std::vector<at::Tensor> k_caches, std::vector<at::Tensor> v_caches,
     const at::Tensor& cos, const at::Tensor& sin, int64_t prefix_len,
     at::IntArrayRef planned_stage_descriptor = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // QwenPI05 Fused Action Expert (all-layers-once, per-forward cos/sin)
@@ -4990,6 +6136,11 @@ void rpu_rhino_vla_set_runtime_config(
     bool packed_qkv = false,
     bool aligned_kv = false);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Cold reduced-core owner: core budget, then runtime config, then weights.
+void rpu_rhino_vla_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_rhino_vla_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Enable/disable replay-time skipping of RhinoVLA expert layer op emission.
 void rpu_rhino_vla_set_fast_replay(int64_t handle, bool enabled);
 void rpu_rhino_vla_set_rope_position(int64_t handle, int64_t position);
@@ -5035,7 +6186,12 @@ void rpu_rhino_vla_set_denoise_loop_rtc_tables(
 void rpu_rhino_vla_set_denoise_loop_rtc_tables_w8a16(
     int64_t handle, const at::Tensor& pair_table, const at::Tensor& final_table,
     at::TensorList cold_weights, at::TensorList cold_scales, at::TensorList cold_biases,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool gates_tanh_precomputed = false, bool high_precision = false);
+
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool gates_tanh_precomputed, bool high_precision);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_rhino_vla_prepare_rtc(int64_t handle, int64_t delay);
 
 void rpu_rhino_vla_set_denoise_loop_time_proj_table(
@@ -5109,8 +6265,13 @@ at::Tensor rpu_rhino_vla_denoise_loop_forward(
 at::Tensor rpu_rhino_vla_denoise_loop_rtc_forward(
     int64_t handle,
     const at::Tensor& x0_rpu,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    at::TensorList k_caches,
+    at::TensorList v_caches,
+#else // RHINOFORGE_QWEN4_RUNTIME
     at::TensorList k_caches_list,
     at::TensorList v_caches_list,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const at::Tensor& cond_all,
     const at::Tensor& attention_mask,
     const at::Tensor& state_rpu,
@@ -5163,10 +6324,17 @@ at::Tensor rpu_siglip_fused_encoder_forward_legacy(
 // SigLIPModel All-Layers-Once (Phase 5: FusedModelBase migration)
 // =============================================================================
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+int64_t rpu_siglip_create(const std::optional<bool>& linear_acc32, bool qkv_w8a8 = false, bool mlp_w8a8 = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
 int64_t rpu_siglip_create(const std::optional<bool>& linear_acc32);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_siglip_set_audio_mode(int64_t handle);
 void rpu_siglip_set_audio_projection(int64_t handle, const at::Tensor& weight,
                                     const at::Tensor& bias);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_siglip_set_forge_attention(int64_t handle, bool enabled);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_siglip_set_execution_core_count(int64_t handle, int64_t cores);
 std::vector<int64_t> rpu_siglip_get_execution_topology(int64_t handle);
 void rpu_siglip_destroy(int64_t handle);
@@ -5188,6 +6356,27 @@ void rpu_siglip_set_weights(
     int64_t projection_dim, double eps);
 
 void rpu_siglip_set_weights_w8a16(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t handle,
+    at::TensorList q_w_list, at::TensorList k_w_list,
+    at::TensorList v_w_list, at::TensorList o_w_list,
+    at::TensorList fc1_w_list, at::TensorList fc2_w_list,
+    at::TensorList ln1_w_list, at::TensorList ln1_b_list,
+    at::TensorList ln2_w_list, at::TensorList ln2_b_list,
+    at::TensorList q_b_list, at::TensorList k_b_list,
+    at::TensorList v_b_list, at::TensorList o_b_list,
+    at::TensorList fc1_b_list, at::TensorList fc2_b_list,
+    const at::Tensor& post_ln_w, const at::Tensor& post_ln_b,
+    const at::Tensor& proj_w, const at::Tensor& proj_b,
+    int64_t num_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size,
+    int64_t projection_dim, double eps,
+    at::TensorList q_ws_list, at::TensorList k_ws_list,
+    at::TensorList v_ws_list, at::TensorList o_ws_list,
+    at::TensorList fc1_ws_list, at::TensorList fc2_ws_list);
+
+void rpu_siglip_set_weights_w4a16(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle,
     at::TensorList q_w_list, at::TensorList k_w_list,
     at::TensorList v_w_list, at::TensorList o_w_list,
@@ -5257,6 +6446,12 @@ at::Tensor rpu_siglip_forward_multi(
     at::TensorList v_caches_list,
     at::IntArrayRef planned_stage_descriptor);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_siglip_bind_next_output(
+    int64_t handle,
+    const std::optional<at::Tensor>& out);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // =============================================================================
 // HYViT2-400M AnyRes ViT (Hy-Embodied-0.5-VLA) — 自 SigLIP 派生的 fused 子系统。
 // 与 SigLIP 的唯一接口差异：无 post-LayerNorm，故 set_weights 少 post_ln_w/b 两参。
@@ -5264,6 +6459,10 @@ at::Tensor rpu_siglip_forward_multi(
 // =============================================================================
 int64_t rpu_hyvit2_create();
 int64_t rpu_hyvit2_create_kv_spm_only();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_hyvit2_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_hyvit2_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_hyvit2_destroy(int64_t handle);
 void rpu_hyvit2_set_runtime_config(
     int64_t handle,
@@ -5288,6 +6487,28 @@ void rpu_hyvit2_set_weights(
     int64_t patch_embed_cores);
 
 void rpu_hyvit2_set_weights_w8a16(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t handle,
+    at::TensorList q_w_list, at::TensorList k_w_list,
+    at::TensorList v_w_list, at::TensorList o_w_list,
+    at::TensorList fc1_w_list, at::TensorList fc2_w_list,
+    at::TensorList ln1_w_list, at::TensorList ln1_b_list,
+    at::TensorList ln2_w_list, at::TensorList ln2_b_list,
+    at::TensorList q_b_list, at::TensorList k_b_list,
+    at::TensorList v_b_list, at::TensorList o_b_list,
+    at::TensorList fc1_b_list, at::TensorList fc2_b_list,
+    const at::Tensor& proj_w, const at::Tensor& proj_b,
+    int64_t num_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size,
+    int64_t projection_dim, double eps,
+    bool fused_merger, bool proj1_in_merger,
+    int64_t patch_embed_cores,
+    at::TensorList q_ws_list, at::TensorList k_ws_list,
+    at::TensorList v_ws_list, at::TensorList o_ws_list,
+    at::TensorList fc1_ws_list, at::TensorList fc2_ws_list);
+
+void rpu_hyvit2_set_weights_w4a16(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle,
     at::TensorList q_w_list, at::TensorList k_w_list,
     at::TensorList v_w_list, at::TensorList o_w_list,
@@ -5342,7 +6563,12 @@ at::Tensor rpu_hyvla_merger_fused(
     const at::Tensor& w2,  const at::Tensor& b2,
     const at::Tensor& wp2, const at::Tensor& bp2,
     const c10::optional<at::Tensor>& wp1 = c10::nullopt,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const c10::optional<at::Tensor>& bp1 = c10::nullopt,
+    int64_t num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const c10::optional<at::Tensor>& bp1 = c10::nullopt);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 at::Tensor rpu_hyvit2_forward(
     int64_t handle,
@@ -5370,6 +6596,11 @@ at::Tensor rpu_hyvit2_forward_multi(
     at::TensorList v_caches_list,
     at::IntArrayRef planned_stage_descriptor = {}, bool inputs_published = false);
 std::vector<int64_t> rpu_hyvit2_resolve_stage_domain(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t handle, int64_t seq_len, int64_t image_batch_count,
+    bool external_patch_prologue);
+void rpu_hyvit2_prepare_persistent_spm(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle, int64_t seq_len, int64_t image_batch_count,
     bool external_patch_prologue);
 int64_t rpu_hyvit2_get_resolved_chunk_size(int64_t handle);
@@ -5442,6 +6673,43 @@ void rpu_qwen3vl_vision_set_weights_w8a16(
     at::TensorList q_scale_list, at::TensorList k_scale_list,
     at::TensorList v_scale_list, at::TensorList o_scale_list,
     at::TensorList fc1_scale_list, at::TensorList fc2_scale_list);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3vl_vision_set_weights_w4a16(
+    int64_t handle,
+    at::TensorList q_w_list, at::TensorList k_w_list,
+    at::TensorList v_w_list, at::TensorList o_w_list,
+    at::TensorList fc1_w_list, at::TensorList fc2_w_list,
+    at::TensorList ln1_w_list, at::TensorList ln1_b_list,
+    at::TensorList ln2_w_list, at::TensorList ln2_b_list,
+    at::TensorList q_b_list, at::TensorList k_b_list,
+    at::TensorList v_b_list, at::TensorList o_b_list,
+    at::TensorList fc1_b_list, at::TensorList fc2_b_list,
+    int64_t num_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size,
+    double eps,
+    at::IntArrayRef deepstack_visual_indexes,
+    at::TensorList q_scale_list, at::TensorList k_scale_list,
+    at::TensorList v_scale_list, at::TensorList o_scale_list,
+    at::TensorList fc1_scale_list, at::TensorList fc2_scale_list);
+void rpu_qwen3vl_vision_set_weights_nvfp4(
+    int64_t handle,
+    at::TensorList q_w_list, at::TensorList k_w_list,
+    at::TensorList v_w_list, at::TensorList o_w_list,
+    at::TensorList fc1_w_list, at::TensorList fc2_w_list,
+    at::TensorList ln1_w_list, at::TensorList ln1_b_list,
+    at::TensorList ln2_w_list, at::TensorList ln2_b_list,
+    at::TensorList q_b_list, at::TensorList k_b_list,
+    at::TensorList v_b_list, at::TensorList o_b_list,
+    at::TensorList fc1_b_list, at::TensorList fc2_b_list,
+    int64_t num_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size,
+    double eps,
+    at::IntArrayRef deepstack_visual_indexes,
+    at::TensorList q_scale_list, at::TensorList k_scale_list,
+    at::TensorList v_scale_list, at::TensorList o_scale_list,
+    at::TensorList fc1_scale_list, at::TensorList fc2_scale_list,
+    at::TensorList nvfp4_tensor_scales);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_qwen3vl_vision_set_rope(
     int64_t handle,
@@ -5527,8 +6795,13 @@ int64_t rpu_qwen3_5_vision_create();
 void rpu_qwen3_5_vision_set_execution_cores(int64_t handle, int64_t num_cores);
 void rpu_qwen3_5_vision_set_cache_capacity(int64_t handle, int64_t max_seq_len);
 std::vector<int64_t> rpu_qwen3_5_vision_get_execution_topology(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+bool rpu_qwen3_5_vision_mv_b3_available(int64_t handle);
+bool rpu_qwen3_5_vision_mv_camera_group_available(int64_t handle,int64_t cameras);
+#else // RHINOFORGE_QWEN4_RUNTIME
 bool rpu_qwen3_5_vision_k1_b3_available(int64_t handle);
 bool rpu_qwen3_5_vision_k1_camera_group_available(int64_t handle,int64_t cameras);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_g05_vision_fc2_weight_outer_linear_w8a16_acc16_kernel(
     uint32_t input,const at::Tensor& weight,uint32_t output,uint32_t bias,const at::Tensor& scale);
 void rpu_qwen3_5_vision_destroy(int64_t handle);
@@ -5537,6 +6810,9 @@ void rpu_qwen3_5_vision_set_high_precision(int64_t handle, bool enabled);
 void rpu_qwen3_5_vision_set_moe_precision(
     int64_t handle, bool linear_acc32, bool gelu_erf_ultra);
 void rpu_qwen3_5_vision_set_gelu_erf_ultra(int64_t handle, bool enabled);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen3_5_vision_set_fast_replay(int64_t handle, bool enabled);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_qwen3_5_vision_set_weights(
     int64_t handle,
@@ -5606,7 +6882,12 @@ at::Tensor rpu_qwen3_5_vision_forward(
     int64_t expected_stage_plan_fingerprint_lo = 0,
     int64_t expected_layout_hash_hi = 0,
     int64_t expected_layout_hash_lo = 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    at::IntArrayRef planned_stage_descriptor = {},
+    at::IntArrayRef image_patch_counts = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     at::IntArrayRef planned_stage_descriptor = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Per-handle SPM-budget-resolved chunk_size (0 before any forward). Mirrors
 // rpu_qwen3_5_get_resolved_chunk_size — lets the test read the actual cs.
@@ -5618,10 +6899,18 @@ std::vector<int64_t> rpu_qwen3_5_vision_get_prefill_execution_controls(int64_t h
 // vision forward without recording or mutating a graph.
 std::vector<int64_t> rpu_qwen3_5_vision_resolve_prefill_plan(
     int64_t handle, int64_t execution_len, int64_t temporal_num_frames,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t camera_batch_count, bool compact_input, at::IntArrayRef image_patch_counts = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t camera_batch_count, bool compact_input);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 std::vector<std::vector<int64_t>> rpu_qwen3_5_vision_resolve_prefill_domain(
     int64_t handle, int64_t execution_len, int64_t temporal_num_frames,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t camera_batch_count, bool compact_input, at::IntArrayRef image_patch_counts = {});
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t camera_batch_count, bool compact_input);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // MR-C/T34: cold PER-HANDLE vision chunk cap (was a process-wide static).
 void rpu_qwen3_5_vision_set_chunk_size_cap(int64_t handle, int64_t cap);
 void rpu_qwen3_5_vision_set_prefill_chunk_size(
@@ -5644,8 +6933,17 @@ int64_t rpu_qwen25vl_vision_create();
 void rpu_qwen25vl_vision_set_linear_acc32(int64_t handle, bool enabled);
 void rpu_qwen25vl_vision_destroy(int64_t handle);
 void rpu_qwen25vl_vision_set_per_window_sdpa(int64_t handle, bool enabled);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen25vl_vision_set_wall_compact_routes(
+#else // RHINOFORGE_QWEN4_RUNTIME
 void rpu_qwen25vl_vision_set_wall_sorting_routes(
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t handle, int64_t mask, bool row, bool silu);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Cold four-lane owner (InternVLA): set the core budget before routes and weights.
+void    rpu_qwen25vl_vision_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_qwen25vl_vision_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_qwen25vl_vision_set_execution_routes(
     int64_t handle, bool rope_spm, bool fused_merger, bool mixed_precision,
@@ -5736,6 +7034,10 @@ at::Tensor rpu_qwen25vl_vision_forward(
 
 int64_t rpu_dinov3_vision_create();
 void rpu_dinov3_vision_destroy(int64_t handle);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_dinov3_vision_set_execution_core_count(int64_t handle, int64_t cores);
+std::vector<int64_t> rpu_dinov3_vision_get_execution_topology(int64_t handle);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_dinov3_vision_set_weights(
     int64_t handle,
@@ -5750,6 +7052,13 @@ void rpu_dinov3_vision_set_weights(
     int64_t num_heads, int64_t head_dim,
     int64_t hidden_size, int64_t intermediate_size,
     double eps);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+void rpu_dinov3_vision_set_weight_scales(
+    int64_t handle,
+    at::TensorList q_scales, at::TensorList k_scales, at::TensorList v_scales,
+    at::TensorList o_scales, at::TensorList up_scales, at::TensorList down_scales);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_dinov3_vision_set_rope(
     int64_t handle,
@@ -5834,7 +7143,26 @@ bool get_cross_layer_batch_prefill();
 // recovers the local offset via `spm_addr_unified - SPM_ALLOC.addr(0, 0)`
 // and then composes the per-core DMA destinations as `SPM_ALLOC.addr(c, off)`.
 //
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// See docs/runtime-internals/concepts/deferred-dma-lifetime.md for buffer ownership.
+
+// Allocated nonzero DMA channels that a deferred burst left running. Each burst fenced its
+// channels behind stream 0's earlier work, but stream 0 has not waited for
+// them: the caller may launch kernels that touch none of the burst's SPM
+// ranges, then must call rpu_join_deferred_dma before anything reads or
+// overwrites them. Bursts sharing one token rotate over the Graph's allocated
+// channels 1..execution_core_count-1 (seven at TP8). A one-core Graph copies
+// synchronously on channel 0 and leaves the token empty.
+struct DeferredDmaChannels {
+    uint8_t used = 0;   // bit c: channel c has a DMA stream 0 has not joined
+    uint8_t next = 0;   // rotation cursor over the allocated nonzero channels
+};
+
+// Stream 0 waits for every channel `deferred` used; a no-op when empty.
+void rpu_join_deferred_dma(DeferredDmaChannels& deferred);
+#else // RHINOFORGE_QWEN4_RUNTIME
 // See spec knowledge/concepts/ddr-dma-wrappers.md.
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // DDR → per-core SPM. One DMA per core on channels 0..num_cores-1, with
 // 2·(num_cores-1) barriers framing the burst.
@@ -5877,7 +7205,13 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(
     int64_t         src_offset_bytes,
     int64_t         num_elements,
     uint32_t        spm_addr_unified,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int             num_cores = 8,
+    DeferredDmaChannels* deferred = nullptr,
+    int64_t         sync_elements = 0);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int             num_cores = 8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Tensor-owned mutable counterpart.  `owner_tensor` is the current invocation
 // owner of `live_src_base`; it is validated and retained independently of the
@@ -5888,7 +7222,12 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(
     int64_t           src_offset_bytes,
     int64_t           num_elements,
     uint32_t          spm_addr_unified,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int               num_cores = 8,
+    DeferredDmaChannels* deferred = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int               num_cores = 8);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // core 0 SPM → DDR. Single DMA on channel 0 (stream 0) — same stream as
 // surrounding compute, no barriers needed.
@@ -5901,7 +7240,13 @@ void rpu_launch_spm_copy_ddr_dma(
     uint32_t          spm_addr_unified,
     const at::Tensor& ddr_tensor,
     int64_t           dst_offset_elements,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t           num_elements,
+    DeferredDmaChannels* deferred = nullptr,
+    bool              source_replicated = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t           num_elements);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // FMB-only schema-v12 canonical Graph wrappers.  Physical peers and byte
 // ranges are derived by FusedModelBase from a current-callback opaque member
@@ -5990,6 +7335,31 @@ void rpu_launch_spm_scatter_ddr_dma_immediate(
     int64_t   core_stride_bytes,
     int       num_cores);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Eager only: `rows` scatters in one synchronous batch. Row r of core c reads
+// spm_addr_unified + r*spm_row_stride_bytes and writes
+// ddr_base + r*ddr_row_stride_bytes + c*core_stride_bytes.
+void rpu_launch_spm_scatter_rows_ddr_dma_immediate(
+    uint32_t  spm_addr_unified,
+    c10::Half* ddr_base,
+    int64_t   rows,
+    int64_t   elements_per_core,
+    int64_t   spm_row_stride_bytes,
+    int64_t   ddr_row_stride_bytes,
+    int64_t   core_stride_bytes,
+    int       num_cores);
+
+void rpu_launch_spm_scatter_rows_ddr_dma(
+    uint32_t  spm_addr_unified,
+    c10::Half* ddr_base,
+    int64_t   rows,
+    int64_t   elements_per_core,
+    int64_t   spm_row_stride_bytes,
+    int64_t   ddr_row_stride_bytes,
+    int64_t   core_stride_bytes,
+    int       num_cores);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // =============================================================================
 // DMA-based scatter primitives (graph-only). Replace the legacy kernel-based
 // `rpu_launch_ddr2spm_multicore_scatter_read_broadcast_write` and
@@ -6033,6 +7403,23 @@ void rpu_launch_spm_scatter_spm_dma(
     int64_t   core_stride_bytes,
     uint32_t  spm_dst_unified,
     int       num_cores);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// Graph-only grouped SPM replication: destination core c reads source core
+// source_core_base + c / (num_cores / source_cores). Source and destination
+// local ranges must be disjoint, source_cores must divide the consumer core
+// prefix, and the source cores must lie inside it. With `deferred`, the DMAs
+// run on allocated nonzero channels and the closing barriers are left to
+// rpu_join_deferred_dma.
+void rpu_launch_spm_group_broadcast_dma(
+    uint32_t spm_src_unified,
+    int64_t elements_per_core,
+    uint32_t spm_dst_unified,
+    int source_cores,
+    int num_cores,
+    int source_core_base,
+    DeferredDmaChannels* deferred = nullptr);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Each core extracts its own contiguous shard from a replicated full tensor:
 // core c reads local src + c*stride and writes local dst. Unlike the scatter
@@ -6127,6 +7514,13 @@ void rpu_launch_memset_spm_multicore(
     uint32_t spm_addr,
     int64_t num_elements, int num_cores = 8);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Register image of rpu_launch_fill_spm_kernel; checks the write interval the
+// same way.
+KernelRegisterImage fill_spm_registers(uint32_t spm_addr, int64_t num_elements,
+                                       c10::Half value);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Fill `num_elements` halfs with `value` at the per-core SPM addr (multi-core
 // broadcast), via the oplib `fill` kernel. Replaces memset_spm_multicore where that
 // kernel (memset_spm_multi_core_v2) is absent from the oplib (e.g. be627ce5).
@@ -6197,7 +7591,14 @@ void rpu_launch_backend_moe_select_fp16_spm(
     uint32_t dense_weights_addr,
     int64_t token_rows,
     int64_t num_experts,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t top_k,
+    // The selection runs on core 0; the three broadcast eltwise steps cover
+    // the caller's owned cores (core 0's result is the one consumed).
+    int num_cores = 8);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t top_k);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // =============================================================================
@@ -6213,6 +7614,23 @@ at::Tensor rpu_argmax(const at::Tensor &self, c10::optional<int64_t> dim,
 at::Tensor rpu_argmin(const at::Tensor &self, c10::optional<int64_t> dim,
                       bool keepdim = false);
 at::Tensor rpu_argmax_lastdim_host(const at::Tensor &self);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Same first maximum (or first NaN) per row, plus that element as FP32. RPU
+// FP16 is read in place; a large multi-row input is split by rows over host
+// threads, each row scanned exactly as above.
+std::tuple<at::Tensor, at::Tensor> rpu_argmax_lastdim_host_values(const at::Tensor &self);
+at::Tensor rpu_argmax_lastdim_finite_host(const at::Tensor &self);
+at::Tensor rpu_fp16_softcap_to_f32_host(const at::Tensor &self, int64_t cols, double softcap);
+// Temperature + top-k + softmax + draw over the last dim, in one op. Exists
+// because the same chain spelled in Python costs five dispatches per step, and
+// at a 2048-wide vocabulary that overhead dominates the arithmetic it carries.
+// Reproduces transformers' warper semantics, including keeping entries tied with
+// the k-th largest; the draw is an inverse CDF over one uniform, so it is
+// reproducible under torch.manual_seed but is not aten::multinomial's own draw.
+at::Tensor rpu_sample_topk_lastdim_host(const at::Tensor &self, double temperature,
+                                        int64_t top_k,
+                                        std::optional<at::Generator> generator);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // Conv2d Kernel Launchers
@@ -6380,7 +7798,18 @@ void rpu_launch_lingbot2_prefill_qk_norm_rope_m224_spm_kernel(
     const at::Tensor& cos, const at::Tensor& sin,
     int64_t position, double eps);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Exact VLA Action M32/D256/rotary-64/TP8, one Q and one K head per core:
+// the V32 learned-gamma norms of Q and K, then their partial M-RoPE, in place
+// and in that order. Every SPM operand is absolute; cos/sin are [rows,32].
+void rpu_launch_qwen35_vla_action_qk_norm_rope_kernel(
+    uint32_t q_abs, uint32_t k_abs, uint32_t q_gamma_abs, uint32_t k_gamma_abs,
+    const at::Tensor& cos, const at::Tensor& sin, int64_t position, double eps);
+
+// Exact T51/Q4/KV1/HD128/TP8 paired RoPE plus paired cache insertion.
+#else // RHINOFORGE_QWEN4_RUNTIME
 // Exact T51/Q4/K1/HD128/TP8 paired RoPE plus paired cache insertion.
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Q is absolute SPM; K/V offsets are converted once at this boundary.
 void rpu_launch_lingbot2_qk_rope_kv_t51_spm_kernel(
     uint32_t q_abs, uint32_t k_off, uint32_t v_off,
@@ -6463,6 +7892,13 @@ void rpu_launch_lingbot2_vision_fc1_gelu_spm_kernel(
     uint32_t output_spm_addr, uint32_t bias_spm_addr,
     const at::Tensor& scale);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void rpu_qwen35_vla_copy_prefix_(
+    at::TensorList source_k, at::TensorList source_v,
+    at::TensorList destination_k, at::TensorList destination_v,
+    int64_t prefix_len, int64_t bucket_len);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_silu_mul_exact_strided_spm_kernel(
     uint32_t packed_spm_addr,
     uint32_t out_spm_addr,
@@ -6502,6 +7938,13 @@ void rpu_launch_lingbot2_insert_kv_m224_spm_with_plan(
     uint32_t k_off, uint32_t v_off, int64_t spm_rows,
     const KvInsertSegmentPlan& plan);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+// Exact B1 16-aligned KV8/HD128/TP8 paired writer for 28L paired VLM/Action.
+void rpu_launch_vla_paired_kv_spm_kernel(
+    at::Tensor& k_cache, at::Tensor& v_cache,
+    int64_t position, uint32_t k_off, uint32_t v_off, int64_t seq_len);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 // Exact51 paired FP16 KV8/HD128/TP8 writer. Input offsets are converted once;
 // spm_rows describes available rows, while only51 rows are read and written.
 void rpu_launch_lingbot2_insert_kv_t51_spm_kernel(
@@ -6511,3 +7954,129 @@ void rpu_launch_lingbot2_insert_kv_t51_spm_kernel(
 void rpu_qwen3vl_vision_set_delivery_compatibility(int64_t handle, bool enabled);
 
 void rpu_dinov3_vision_set_standalone_compatibility(int64_t handle, bool enabled);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// SmolVLA Vision tower, VLM backbone, & alternating self/cross Action Expert
+int64_t rpu_smolvla_vision_create();
+void rpu_smolvla_vision_destroy(int64_t handle);
+std::vector<int64_t> rpu_smolvla_vision_planner_cache_identity(int64_t handle);
+void rpu_smolvla_vision_bind_kvinsert_costs(
+    int64_t handle, at::IntArrayRef identity,
+    const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
+std::tuple<std::vector<int64_t>, int64_t, int64_t>
+rpu_smolvla_vision_kvinsert_exact_candidate(
+    int64_t handle, at::IntArrayRef descriptor, int64_t site_id,
+    int64_t invocation, int64_t route);
+KvInsertCostDomainQuery rpu_smolvla_vision_kvinsert_cost_domain(
+    int64_t handle, at::IntArrayRef descriptor);
+std::string rpu_smolvla_vision_kvinsert_cost_catalog_sha256(int64_t handle);
+std::vector<int64_t> rpu_smolvla_vision_resolve_stage_domain(int64_t handle, int64_t seq_len);
+void rpu_smolvla_vision_set_weights(
+    int64_t handle,
+    at::TensorList qkv_w, at::TensorList qkv_b,
+    at::TensorList o_w, at::TensorList o_b,
+    at::TensorList fc1_w, at::TensorList fc1_b,
+    at::TensorList fc2_w, at::TensorList fc2_b,
+    at::TensorList ln1_w, at::TensorList ln1_b,
+    at::TensorList ln2_w, at::TensorList ln2_b,
+    const at::Tensor& post_ln_w, const at::Tensor& post_ln_b,
+    const at::Tensor& upsample_w, const at::Tensor& upsample_h2,
+    const at::Tensor& minus1_bias,
+    const at::Tensor& patch_w, const at::Tensor& patch_b,
+    const at::Tensor& pos_emb,
+    const at::Tensor& conn_w_pad1024,
+    int64_t num_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size, double eps,
+    int64_t num_cameras, bool linear_acc32);
+void rpu_smolvla_vision_unroll_forward(
+    int64_t handle,
+    const at::Tensor& cams_256_rpu,
+    std::vector<at::Tensor> k_caches,
+    std::vector<at::Tensor> v_caches,
+    at::Tensor prefix_out,
+    int64_t num_cameras,
+    at::IntArrayRef planned_stage_descriptor);
+
+int64_t rpu_smolvla_vlm_create();
+void rpu_smolvla_vlm_destroy(int64_t handle);
+std::vector<int64_t> rpu_smolvla_vlm_planner_cache_identity(int64_t handle);
+void rpu_smolvla_vlm_bind_kvinsert_costs(
+    int64_t handle, at::IntArrayRef identity,
+    const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
+std::tuple<std::vector<int64_t>, int64_t, int64_t>
+rpu_smolvla_vlm_kvinsert_exact_candidate(
+    int64_t handle, at::IntArrayRef descriptor, int64_t site_id,
+    int64_t invocation, int64_t route);
+KvInsertCostDomainQuery rpu_smolvla_vlm_kvinsert_cost_domain(
+    int64_t handle, at::IntArrayRef descriptor);
+std::string rpu_smolvla_vlm_kvinsert_cost_catalog_sha256(int64_t handle);
+std::vector<int64_t> rpu_smolvla_vlm_resolve_stage_domain(int64_t handle, int64_t seq_len);
+void rpu_smolvla_vlm_set_weights(
+    int64_t handle,
+    at::TensorList qkv_w, at::TensorList o_w,
+    at::TensorList input_norm, at::TensorList post_norm,
+    at::TensorList gate_w, at::TensorList up_w, at::TensorList down_w,
+    int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size, double eps,
+    bool linear_acc32);
+void rpu_smolvla_vlm_forward(
+    int64_t handle,
+    const at::Tensor& hidden_states,
+    std::vector<at::Tensor> k_caches,
+    std::vector<at::Tensor> v_caches,
+    const at::Tensor& attention_mask,
+    const at::Tensor& cos_rows,
+    const at::Tensor& sin_rows,
+    at::Tensor odd_k_flat,
+    at::Tensor odd_v_flat,
+    at::IntArrayRef planned_stage_descriptor);
+
+int64_t rpu_smolvla_expert_create();
+void rpu_smolvla_expert_destroy(int64_t handle);
+std::vector<int64_t> rpu_smolvla_expert_planner_cache_identity(int64_t handle);
+void rpu_smolvla_expert_bind_kvinsert_costs(
+    int64_t handle, at::IntArrayRef identity,
+    const std::string& catalog_sha256, at::IntArrayRef certificate_rows);
+std::tuple<std::vector<int64_t>, int64_t, int64_t>
+rpu_smolvla_expert_kvinsert_exact_candidate(
+    int64_t handle, at::IntArrayRef descriptor, int64_t site_id,
+    int64_t invocation, int64_t route);
+KvInsertCostDomainQuery rpu_smolvla_expert_kvinsert_cost_domain(
+    int64_t handle, at::IntArrayRef descriptor);
+std::string rpu_smolvla_expert_kvinsert_cost_catalog_sha256(int64_t handle);
+std::vector<int64_t> rpu_smolvla_expert_resolve_stage_domain(
+    int64_t handle, int64_t seq_len, int64_t prefix_len);
+void rpu_smolvla_expert_set_weights(
+    int64_t handle,
+    at::TensorList even_qkv_w, at::TensorList odd_q_w,
+    at::TensorList odd_k_w, at::TensorList odd_v_w,
+    at::TensorList o_w,
+    at::TensorList input_norm, at::TensorList post_norm,
+    at::TensorList gate_w, at::TensorList up_w, at::TensorList down_w,
+    const at::Tensor& final_norm,
+    const at::Tensor& odd_cos, const at::Tensor& odd_sin,
+    const at::Tensor& act_in_w, const at::Tensor& act_in_b,
+    const at::Tensor& mlp_in_a_w, const at::Tensor& time_all,
+    const at::Tensor& mlp_out_w, const at::Tensor& mlp_out_b,
+    const at::Tensor& act_out_w, const at::Tensor& act_out_b,
+    int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
+    int64_t hidden_size, int64_t intermediate_size, double eps,
+    int64_t action_dim_pad, int64_t chunk_size, int64_t prefix_len,
+    int64_t num_steps, bool linear_acc32);
+void rpu_smolvla_expert_unroll_forward(
+    int64_t handle,
+    const at::Tensor& x0_rpu,
+    std::vector<at::Tensor> k_caches,
+    std::vector<at::Tensor> v_caches,
+    const at::Tensor& odd_k_flat,
+    const at::Tensor& odd_v_flat,
+    const at::Tensor& even_cos_rows,
+    const at::Tensor& even_sin_rows,
+    const at::Tensor& even_mask,
+    const at::Tensor& odd_mask,
+    at::Tensor x_out,
+    double dt,
+    int64_t prefix_len,
+    int64_t num_steps,
+    at::IntArrayRef planned_stage_descriptor);
+#endif // RHINOFORGE_QWEN4_RUNTIME

@@ -26,6 +26,9 @@
 #include "rpu_kernel_decls.h"    // rpu_launch_*, PreparedMask, sdpa_prepare_mask, sdpa_dma_mask_to_spm
 #include "rpu_profile.h"         // g_rpu_debug_level / log_at, rpu_ddr_flush
 #include "rpu_helpers.h"         // ValuOpType
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "rpu_runtime_state.h"   // rpu_concurrent_safe_spm_enabled
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rhino_launch_buffer.h" // RpuGetDevAddr (mutable-DMA live addr)
 #include "graph/graph_runtime.h" // RpuKernelGraph (keep_alive, has_active)
 
@@ -3210,18 +3213,35 @@ void FusedModelBase::clear_replay_kernel_u32_patches() {
     pimpl_->replay_kernel_u32_patches_.clear();
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void FusedModelBase::stage_replay_kernel_u32_patch_raw(
+        uint16_t id, uint32_t reg_lo, uint32_t value,
+#else // RHINOFORGE_QWEN4_RUNTIME
 void FusedModelBase::stage_replay_kernel_u32_patch(
         KernelId id, uint32_t reg_lo, uint32_t value,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         size_t expected_count) {
     TORCH_CHECK(expected_count > 0,
                 "replay register patch requires a positive occurrence count");
     pimpl_->replay_kernel_u32_patches_.push_back({
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        id, reg_lo, value, expected_count});
+#else // RHINOFORGE_QWEN4_RUNTIME
         static_cast<uint16_t>(id), reg_lo, value, expected_count});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+size_t FusedModelBase::patch_replay_kernel_u32_raw(
+        uint16_t raw_id, uint32_t reg_lo, uint32_t value,
+#else // RHINOFORGE_QWEN4_RUNTIME
 size_t FusedModelBase::patch_replay_kernel_u32(
         KernelId id, uint32_t reg_lo, uint32_t value,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         size_t expected_count) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const auto id = static_cast<KernelId>(raw_id);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(RpuKernelGraph::has_active(),
                 "replay register patch requires an active Graph");
     auto& graph = RpuKernelGraph::active();
@@ -3699,8 +3719,17 @@ int64_t FusedModelBase::enforce_chunk_envelope(int64_t seq_len, int64_t position
         "RPU_PLANNER_REJECT:CAPABILITY: REFUSING PREFILL: no certified "
         "chunk envelope declared for this ",
         model_name, " handle (seq_len=", seq_len, ", position=", position, "). "
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        "This is deny-by-default: the auto chunk search can pick a chunk above "
+        "the model's true SPM ceiling, which busts the 8191 KB SPM, hangs the "
+        "oversized HW DMA and WEDGES the board without auto-recovery. "
+        "Declare the measured envelope on this handle before the first forward "
+        "-- see docs/runtime-internals/concepts/chunk-plan-and-envelope.md "
+        "for the profile admission requirements.");
+#else // RHINOFORGE_QWEN4_RUNTIME
         "Declare a supported SPM bound on this handle before the first forward. "
         "See docs/runtime_config.md for configuration guidance.");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     const int64_t kv_len = position + seq_len;
     TORCH_CHECK(kv_len <= e.max_kv_len,
@@ -3727,6 +3756,12 @@ DecoderExecutionTopology FusedModelBase::resolve_model_execution_topology(
     return {8, std::min(8, static_cast<int>(num_kv_heads)), 8};
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+int64_t FusedModelBase::resolve_model_mlp_intermediate_size(int64_t logical_size) const {
+    return decoder_mlp_intermediate_size(logical_size, pimpl_->mlp_tp_);
+}
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void FusedModelBase::set_model_params(int64_t num_q_heads, int64_t num_kv_heads,
                                       int64_t head_dim, int64_t hidden_size,
                                       int64_t intermediate_size) {
@@ -3744,8 +3779,12 @@ void FusedModelBase::set_model_params(int64_t num_q_heads, int64_t num_kv_heads,
     pimpl_->hidden_size_        = hidden_size;
     // All SPM declarations, GEMMs and plan/layout hashes consume the physical
     // width. The exact logical profile was checked before selecting its TP.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    pimpl_->intermediate_size_ = resolve_model_mlp_intermediate_size(intermediate_size);
+#else // RHINOFORGE_QWEN4_RUNTIME
     pimpl_->intermediate_size_  = decoder_mlp_intermediate_size(
         intermediate_size, pimpl_->mlp_tp_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 }
 
@@ -4494,23 +4533,48 @@ detail::FmbPreparedSpmCost detail::FmbPreparedSpmCostCache::prepare(
 }
 
 int64_t detail::FmbPreparedSpmCost::available(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t after_reset_free, bool persistent_allocated, int64_t planning_budget,
+    int64_t minimum_eager_bytes) const {
+    TORCH_CHECK(minimum_eager_bytes >= 0 &&
+                    minimum_eager_bytes <= static_cast<int64_t>(SpmAllocator::SPM_USABLE) &&
+                    minimum_eager_bytes % SpmAllocator::ALIGN == 0,
+                "FusedModelBase eager SPM reserve must be aligned and within physical SPM");
+    const int64_t kOutOfBandReserve =
+        std::max<int64_t>(64 * 1024, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t after_reset_free, bool persistent_allocated, int64_t planning_budget) const {
     constexpr int64_t kOutOfBandReserve = 64 * 1024;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return std::min(std::max<int64_t>(planning_budget - persistent - temp_per_layer, 0),
                     std::max<int64_t>(after_reset_free - kOutOfBandReserve - temp_per_layer -
                                          (persistent_allocated ? 0 : persistent), 0));
 }
 
 bool detail::FmbPreparedSpmCost::fits(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t after_reset_free, bool persistent_allocated, int64_t planning_budget,
+    int64_t minimum_eager_bytes) const {
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t after_reset_free, bool persistent_allocated, int64_t planning_budget) const {
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t fixed = persistent + temp_per_layer;
     return fixed >= 0 && temporary >= 0 && fixed <= planning_budget &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        temporary <= available(after_reset_free, persistent_allocated, planning_budget,
+                               minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
         temporary <= available(after_reset_free, persistent_allocated, planning_budget);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 static int64_t available_temporary_spm_after_reset(
     const std::vector<BufferDecl>& decls,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool persistent_already_allocated, int64_t minimum_eager_bytes = 0) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool persistent_already_allocated) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const FixedSpmOverhead fixed = estimate_fixed_overhead(decls);
     const int64_t planning_budget =
         static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET);
@@ -4521,7 +4585,16 @@ static int64_t available_temporary_spm_after_reset(
     // reset recovers only the current temporary region; preserve FMB's
     // board-proven physical reserve for both initial chunk selection and the
     // final dual-plan layout.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(minimum_eager_bytes >= 0 &&
+                    minimum_eager_bytes <= static_cast<int64_t>(SpmAllocator::SPM_USABLE) &&
+                    minimum_eager_bytes % SpmAllocator::ALIGN == 0,
+                "FusedModelBase eager SPM reserve must be aligned and within physical SPM");
+    const int64_t kOutOfBandReserve =
+        std::max<int64_t>(64 * 1024, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
     constexpr int64_t kOutOfBandReserve = 64 * 1024;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t after_reset_free =
         static_cast<int64_t>(SPM_ALLOC.free_space()) +
         static_cast<int64_t>(SPM_ALLOC.temporary_used());
@@ -4536,13 +4609,21 @@ static int64_t available_temporary_spm_after_reset(
 
 static bool final_chunk_layout_fits(
     const std::vector<BufferDecl>& decls,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool persistent_already_allocated, int64_t minimum_eager_bytes = 0) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool persistent_already_allocated) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const FixedSpmOverhead fixed = estimate_fixed_overhead(decls);
     const int64_t temporary = detail::estimate_temporary_total(decls);
     const int64_t budget =
         static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET);
     const int64_t available = available_temporary_spm_after_reset(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        decls, persistent_already_allocated, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
         decls, persistent_already_allocated);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return fixed.total() >= 0 && temporary >= 0 && fixed.total() <= budget &&
         temporary <= available;
 }
@@ -4551,7 +4632,12 @@ bool FusedModelBase::declared_spm_layout_fits(
     const std::vector<BufferDecl>& declarations) const {
     TORCH_CHECK(!RpuKernelGraph::has_active(),
                 "SPM residency selection requires a cold planning context");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    return final_chunk_layout_fits(declarations, pimpl_->persistent_allocated_,
+                                   minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
     return final_chunk_layout_fits(declarations, pimpl_->persistent_allocated_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 LayoutContext FusedModelBase::bind_physical_layout_context(
@@ -4576,13 +4662,21 @@ LayoutContext FusedModelBase::bind_physical_layout_context(
 static void validate_final_chunk_layout_fits(
     const std::vector<BufferDecl>& decls,
     bool persistent_already_allocated,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const char* contract, int64_t minimum_eager_bytes = 0) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     const char* contract) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const FixedSpmOverhead fixed = estimate_fixed_overhead(decls);
     const int64_t temporary = detail::estimate_temporary_total(decls);
     const int64_t budget =
         static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET);
     const int64_t available = available_temporary_spm_after_reset(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        decls, persistent_already_allocated, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
         decls, persistent_already_allocated);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const bool fits = fixed.total() >= 0 && temporary >= 0 &&
         fixed.total() <= budget && temporary <= available;
     TORCH_CHECK(
@@ -4994,6 +5088,14 @@ static void ensure_allocated_impl(
         persistent_invalidated) {
         params_changed = true;
     }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // A prepared component's offsets belong to its live lease. Reject drift
+    // before retiring the allocation manifest or touching the shared arena.
+    TORCH_CHECK(s.pipeline_lease_epoch_ == 0 ||
+                    (!params_changed && !gen_changed && !persistent_invalidated),
+                "FusedModelBase: leased component layout changed; release and "
+                "reprepare before dispatch");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Persistent shape detection: once allocated, shape cannot change.
     int64_t new_persistent_hash = compute_persistent_hash_impl(decls);
@@ -5139,7 +5241,11 @@ static std::vector<ChunkSizeProbe> enumerate_chunk_size_domain_impl(
     int64_t chunk_size_cap,
     int64_t seq_len,
     const LayoutContext& base_ctx,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool apply_auto_cap, int64_t minimum_eager_bytes = 0) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool apply_auto_cap) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t hi = ((seq_len + 15) / 16) * 16;
     if (apply_auto_cap && chunk_size_cap > 0) {
         const int64_t aligned_cap = (chunk_size_cap / 16) * 16;
@@ -5168,11 +5274,20 @@ static std::vector<ChunkSizeProbe> enumerate_chunk_size_domain_impl(
         const int64_t temporary =
             detail::estimate_temporary_total(declarations);
         const int64_t available = available_temporary_spm_after_reset(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            declarations, s.persistent_allocated_, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
             declarations, s.persistent_allocated_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         result.push_back({chunk_size, temporary, available, valid,
                           temporary <= available &&
                               final_chunk_layout_fits(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                                  declarations, s.persistent_allocated_,
+                                  minimum_eager_bytes)});
+#else // RHINOFORGE_QWEN4_RUNTIME
                                   declarations, s.persistent_allocated_)});
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     return result;
 }
@@ -5225,7 +5340,12 @@ static std::vector<ChunkInfo> compute_chunks_impl(
     int64_t chunk_size_cap,
     int64_t seq_len, int64_t position, const LayoutContext& base_ctx,
     int64_t* resolved_chunk_size, int64_t planned_chunk_size = 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    std::function<bool(int64_t)> hard_valid_fn = {},
+    int64_t minimum_eager_bytes = 0)
+#else // RHINOFORGE_QWEN4_RUNTIME
     std::function<bool(int64_t)> hard_valid_fn = {})
+#endif // RHINOFORGE_QWEN4_RUNTIME
 {
     TORCH_CHECK(planned_chunk_size == 0 ||
                     (planned_chunk_size >= 16 && planned_chunk_size % 16 == 0),
@@ -5240,14 +5360,22 @@ static std::vector<ChunkInfo> compute_chunks_impl(
     }
     const auto probes = enumerate_chunk_size_domain_impl(
         s, decl_fn, valid_fn, chunk_size_cap, seq_len, base_ctx,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        /*apply_auto_cap=*/requested_chunk_size == 0, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
         /*apply_auto_cap=*/requested_chunk_size == 0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const auto first_valid = std::find_if(probes.begin(), probes.end(),
         [](const ChunkSizeProbe& probe) { return probe.valid; });
     const int64_t available = first_valid == probes.end()
         ? 0 : first_valid->available_bytes;
     const int64_t after_reset_free = (int64_t)SPM_ALLOC.free_space()
                                    + (int64_t)SPM_ALLOC.temporary_used();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (std::getenv("RPU_FMB_CHUNK_DIAG") != nullptr) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     if (std::getenv("HALO_CHUNK_DIAG") != nullptr) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
         fprintf(stderr,
                 "[CHUNK_DIAG] cap seq_len=%ld free=%ld temp=%ld "
                 "after_reset=%ld budget=%ld\n",
@@ -5317,9 +5445,17 @@ static std::vector<ChunkInfo> compute_chunks_impl(
             selected_probe.temporary_bytes = detail::estimate_temporary_total(
                 unsafe_declarations);
             selected_probe.available_bytes = available_temporary_spm_after_reset(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                unsafe_declarations, s.persistent_allocated_, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
                 unsafe_declarations, s.persistent_allocated_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
             selected_probe.fits = final_chunk_layout_fits(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                unsafe_declarations, s.persistent_allocated_, minimum_eager_bytes);
+#else // RHINOFORGE_QWEN4_RUNTIME
                 unsafe_declarations, s.persistent_allocated_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         }
         TORCH_CHECK(selected_probe.fits,
             "RPU_PLANNER_REJECT:CAPABILITY: ",
@@ -5336,7 +5472,11 @@ static std::vector<ChunkInfo> compute_chunks_impl(
         // Enumerate the complete bounded domain. Selection is retained only
         // for legacy direct callers; production prefill passes the A6 winner
         // back as planned_chunk_size.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        const bool chunk_diag = (std::getenv("RPU_FMB_CHUNK_DIAG") != nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
         const bool chunk_diag = (std::getenv("HALO_CHUNK_DIAG") != nullptr);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         for (const ChunkSizeProbe& probe : probes) {
             const bool hard_valid = probe.fits && probe.valid &&
                 (!hard_valid_fn || hard_valid_fn(probe.chunk_size));
@@ -5423,7 +5563,11 @@ int64_t FusedModelBase::resolve_chunk_size_for_shape(
     int64_t resolved = 0;
     auto chunks = compute_chunks_impl(
         *pimpl_, decl_fn, valid_fn, chunk_size_cap,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        seq_len, position, layout_ctx, &resolved, 0, {}, minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
         seq_len, position, layout_ctx, &resolved);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
         !chunks.empty(),
         "RPU_PLANNER_REJECT:NO_FEASIBLE: resolve_chunk_size_for_shape: "
@@ -5893,7 +6037,11 @@ FusedModelBase::resolve_prefill_stage_domain_for_shape_impl(
         enumerate_chunk_size_domain_impl(
             *pimpl_, decl_fn, valid_fn, chunk_size_cap, seq_len, base_layout,
             /*apply_auto_cap=*/requested_chunk_size == 0 &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                effective_chunk_override == 0, minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
                 effective_chunk_override == 0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     std::vector<FmbPrefillStageCandidate> result;
     result.reserve(probes.size());
@@ -5981,7 +6129,11 @@ FusedModelBase::resolve_prefill_stage_domain_for_shape_impl(
                     candidate_layout, physical_manifest);
                 if (!final_chunk_layout_fits(
                         decl_fn(physical_layout),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                        pimpl_->persistent_allocated_, minimum_eager_spm_bytes())) {
+#else // RHINOFORGE_QWEN4_RUNTIME
                         pimpl_->persistent_allocated_)) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
                     continue;
                 }
                 // Input is a caller-owned physical schedule.  The canonical scalar
@@ -5991,6 +6143,10 @@ FusedModelBase::resolve_prefill_stage_domain_for_shape_impl(
                 admitted.push_back({stage_plan.input.plan.chunk_size,
                                   qkv_chunk_size, compute_chunk_size,
                                   stage_plan, std::move(physical_manifest)});
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                admitted.back().ranking = prefill_candidate_ranking(
+                    admitted.back(), physical_layout);
+#endif // RHINOFORGE_QWEN4_RUNTIME
             }
             return admitted;
         }, &candidate_layout);
@@ -6074,7 +6230,11 @@ FusedModelBase::resolve_spm_pipeline_causal_prefill_shape_for_cpu_contract(
     std::vector<ChunkInfo> chunks = compute_chunks_impl(
         *pimpl_, decl_fn, valid_fn, chunk_size_cap,
         execution_len, /*position=*/0, base_layout,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        &resolved_chunk_size, 0, {}, minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
         &resolved_chunk_size);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
         !chunks.empty(),
         "RPU_PLANNER_REJECT:NO_FEASIBLE: ", api,
@@ -6128,7 +6288,12 @@ FusedModelBase::resolve_spm_pipeline_causal_prefill_shape_for_cpu_contract(
     allocation_layout.stage_plan_fingerprint =
         fmb_three_stage_chunk_plan_fingerprint(stage_plan);
     validate_final_chunk_layout_fits(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        decl_fn(allocation_layout), pimpl_->persistent_allocated_, api,
+        minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
         decl_fn(allocation_layout), pimpl_->persistent_allocated_, api);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     SpmPipelineCausalPrefillShape result;
     result.resolved_chunk_size = resolved_chunk_size;
     result.chunks = std::move(chunks);
@@ -6193,6 +6358,13 @@ SpmPipelineComponentLayout FusedModelBase::prepare_spm_pipeline_component_impl(
         "cancel the dry prepare first");
 
     auto decls = declare_buffers(layout_ctx);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (minimum_eager_spm_bytes() != 0) {
+        validate_final_chunk_layout_fits(
+            decls, pimpl_->persistent_allocated_, "prepare_spm_pipeline_component",
+            minimum_eager_spm_bytes());
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     auto estimate_fn = [this](const LayoutContext& ctx) {
         return detail::estimate_temporary_total(declare_buffers(ctx));
     };
@@ -6423,7 +6595,12 @@ bool FusedModelBase::spm_pipeline_component_layout_fits_for_cpu_contract(
         layout_ctx, stage_plan,
         "spm_pipeline_component_layout_fits_for_cpu_contract");
     return final_chunk_layout_fits(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        declare_buffers(exact), pimpl_->persistent_allocated_,
+        minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
         declare_buffers(exact), pimpl_->persistent_allocated_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 SpmPipelineComponentLayout
@@ -6448,6 +6625,17 @@ FusedModelBase::resolve_spm_pipeline_component_layout_for_cpu_contract(
                     planned.required_extent <=
                 SpmAllocator::SPM_PLANNING_BUDGET,
         "FusedModelBase CPU layout planner: layout exceeds SPM budget");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (minimum_eager_spm_bytes() != 0) {
+        const detail::FmbPreparedSpmCost cost{
+            fixed.persistent, fixed.temp_per_layer,
+            detail::estimate_temporary_total(decls)};
+        TORCH_CHECK(cost.fits(SpmAllocator::SPM_USABLE, false,
+                             SpmAllocator::SPM_PLANNING_BUDGET,
+                             minimum_eager_spm_bytes()),
+                    "FusedModelBase CPU layout planner: eager SPM reserve does not fit");
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t params_hash = compute_params_hash_impl(
         exact, pimpl_->num_q_heads_, pimpl_->num_kv_heads_,
         pimpl_->head_dim_, pimpl_->hidden_size_,
@@ -6534,6 +6722,18 @@ FusedModelBase::prepare_spm_pipeline_component_for_cpu_contract_impl(
         }
     }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (minimum_eager_spm_bytes() != 0) {
+        const FixedSpmOverhead fixed = estimate_fixed_overhead(decls);
+        const detail::FmbPreparedSpmCost cost{
+            fixed.persistent, fixed.temp_per_layer,
+            detail::estimate_temporary_total(decls)};
+        TORCH_CHECK(cost.fits(SpmAllocator::SPM_USABLE, false,
+                             SpmAllocator::SPM_PLANNING_BUDGET,
+                             minimum_eager_spm_bytes()),
+                    "FusedModelBase CPU manifest planner: eager SPM reserve does not fit");
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(temporary.required_extent <= persistent_floor,
                 "FusedModelBase CPU manifest planner: temporary extent ",
                 temporary.required_extent, " overlaps persistent floor ",
@@ -8518,11 +8718,20 @@ void FusedModelBase::run_preload_callbacks_(
     // skips the cursor advance, so the next op-emitted DMA lands on a preload
     // node and trips "DMA variant drift" (Fixed vs MutableSrc) at cursor N.
     const bool inside_graph = graph_dma::active();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool concurrent_safe_spm = false;
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+    concurrent_safe_spm = rpu_concurrent_safe_spm_enabled();
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // A COMPLETE immediate invocation must execute its declared preload routes
     // itself: it cannot inherit a prior Graph's consumption receipt.
     // Legacy PASSTHROUGH may reuse clean Persistent data as before.
     if (!inside_graph
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        && !concurrent_safe_spm
+#endif // RHINOFORGE_QWEN4_RUNTIME
         && !pimpl_->ctx_.has_complete_physical_manifest()
         && pimpl_->cached_preload_gen_ == SPM_ALLOC.persistent_generation()
         && !pimpl_->preload_callbacks_dirty_) {
@@ -8612,6 +8821,11 @@ void FusedModelBase::run_preload_callbacks_(
     for (const auto& d : decls) {
         if (!d.preload_callback) continue;
         if (!pimpl_->resident_preload_priming_ && resident_preloads_enabled() &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+            !rpu_concurrent_safe_spm_enabled() &&
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
             std::binary_search(pimpl_->resident_preload_names_.begin(),
                                pimpl_->resident_preload_names_.end(), std::string(d.name))) {
             validate_resident_preloads_();
@@ -8973,7 +9187,13 @@ void FusedModelBase::emit_spm_pipeline_composite_run_add(
 
 void FusedModelBase::emit_layer_output_dma(int layer_idx, const ChunkInfo& chunk,
                                            const char* src_buf,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                                           uint32_t src_offset_bytes,
+                                           DeferredDmaChannels* deferred,
+                                           bool source_replicated)
+#else // RHINOFORGE_QWEN4_RUNTIME
                                            uint32_t src_offset_bytes)
+#endif // RHINOFORGE_QWEN4_RUNTIME
 {
     TORCH_CHECK(
         spm_fmb_runtime_member_capability() !=
@@ -8995,11 +9215,20 @@ void FusedModelBase::emit_layer_output_dma(int layer_idx, const ChunkInfo& chunk
     rpu_launch_spm_copy_ddr_dma(
         src_addr + src_offset_bytes, out_tensor,
         chunk_row_offset_(chunk) * pimpl_->hidden_size_,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        chunk_rows_(chunk) * pimpl_->hidden_size_, deferred, source_replicated);
+#else // RHINOFORGE_QWEN4_RUNTIME
         chunk_rows_(chunk) * pimpl_->hidden_size_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void FusedModelBase::emit_layer_chain_scratch_store(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int layer_idx, const ChunkInfo& chunk, const char* src_buf,
+    DeferredDmaChannels* deferred, bool source_replicated)
+#else // RHINOFORGE_QWEN4_RUNTIME
     int layer_idx, const ChunkInfo& chunk, const char* src_buf)
+#endif // RHINOFORGE_QWEN4_RUNTIME
 {
     TORCH_CHECK(
         spm_fmb_runtime_member_capability() !=
@@ -9013,7 +9242,94 @@ void FusedModelBase::emit_layer_chain_scratch_store(
     rpu_launch_spm_copy_ddr_dma(
         addr(0, src_buf), out_tensor,
         chunk_row_offset_(chunk) * pimpl_->hidden_size_,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        chunk_rows_(chunk) * pimpl_->hidden_size_, deferred, source_replicated);
+}
+
+void FusedModelBase::emit_layer_chain_scratch_load(
+    int layer_idx, const ChunkInfo& chunk, const char* dst_buf)
+{
+    TORCH_CHECK(
+        spm_fmb_runtime_member_capability() !=
+            SpmFmbRuntimeMemberCapability::CurrentCallbackDenseDdrRefs,
+        "schema-v12 canonical DMA STOP: legacy layer DMA helper is "
+        "forbidden");
+    TORCH_CHECK(layer_idx >= 0 && layer_idx < pimpl_->num_layers_,
+                "emit_layer_chain_scratch_load layer out of range: ", layer_idx);
+    TORCH_CHECK(pimpl_->ddr_bufA_ptr_ != nullptr && pimpl_->ddr_bufB_ptr_ != nullptr,
+                "emit_layer_chain_scratch_load requires DDR ping-pong buffers");
+    const int64_t batch = pimpl_->ctx_.batch_size;
+    const int64_t hidden = pimpl_->hidden_size_;
+    constexpr int64_t max = std::numeric_limits<int64_t>::max();
+    TORCH_CHECK(batch > 0 && hidden > 0 && chunk.offset >= 0 && chunk.len > 0 &&
+                    chunk.offset <= max / batch && chunk.len <= max / batch,
+                "emit_layer_chain_scratch_load invalid row geometry");
+    const int64_t offset = chunk_row_offset_(chunk);
+    const int64_t rows = chunk_rows_(chunk);
+    TORCH_CHECK(offset <= max / hidden && rows <= max / hidden,
+                "emit_layer_chain_scratch_load element geometry overflows int64");
+    // Match scratch_store even on the final layer: output_tensor_ contains
+    // final-normalized output, not the intermediate residual being reloaded.
+    const at::Tensor& owner = (layer_idx % 2 == 0)
+        ? pimpl_->ddr_bufB_ : pimpl_->ddr_bufA_;
+    rpu_launch_ddr_broadcast_spm_dma(
+        owner, offset * hidden, rows * hidden, addr(0, dst_buf), num_cores());
+}
+
+void FusedModelBase::emit_layer_residual_shard_load(
+    int layer_idx, const ChunkInfo& chunk, const char* dst_buf,
+    bool scratch_output_side)
+{
+    TORCH_CHECK(
+        spm_fmb_runtime_member_capability() !=
+            SpmFmbRuntimeMemberCapability::CurrentCallbackDenseDdrRefs,
+        "schema-v12 canonical DMA STOP: legacy layer DMA helper is forbidden");
+    TORCH_CHECK(layer_idx >= 0 && layer_idx < pimpl_->num_layers_,
+                "emit_layer_residual_shard_load layer out of range");
+    const int64_t batch = pimpl_->ctx_.batch_size;
+    const int64_t hidden = pimpl_->hidden_size_;
+    const int cores = num_cores();
+    constexpr int64_t max = std::numeric_limits<int64_t>::max();
+    TORCH_CHECK(batch > 0 && hidden > 0 && cores >= 1 && cores <= 8 &&
+                    chunk.offset >= 0 && chunk.len > 0 &&
+                    chunk.offset <= max / batch && chunk.len <= max / batch,
+                "emit_layer_residual_shard_load invalid row geometry");
+    const int64_t offset = chunk_row_offset_(chunk);
+    const int64_t rows = chunk_rows_(chunk);
+    TORCH_CHECK(rows % cores == 0 && hidden <= max / 2 &&
+                    offset <= max / (hidden * 2) &&
+                    rows <= max / (hidden * 2) - offset,
+                "emit_layer_residual_shard_load requires complete representable core row shards");
+    const int64_t elements = (rows / cores) * hidden;
+    const int64_t stride = elements * sizeof(c10::Half);
+    TORCH_CHECK(stride % 16 == 0,
+                "emit_layer_residual_shard_load requires aligned core row shards");
+    const uint32_t dst = addr(0, dst_buf);
+    if (layer_idx == 0 && !scratch_output_side) {
+        TORCH_CHECK(pimpl_->ctx_.hidden_states != nullptr,
+                    "emit_layer_residual_shard_load requires the live input owner");
+        consume_shared_runtime_route(
+            pimpl_->ctx_, FmbRouteFamily::MUTABLE_DMA,
+            FMB_SHARED_LAYER_INPUT_SCATTER_DMA_SITE,
+            static_cast<int64_t>(
+                FmbSharedMutableDmaRouteSelector::DDR_SCATTER_TO_SPM),
+            0, {}, cores, mlp_tp());
+        rpu_launch_ddr_scatter_spm_dma_mutable(
+            current_hidden_in_src_base(), *pimpl_->ctx_.hidden_states,
+            offset * hidden * sizeof(c10::Half), elements, stride, dst, cores);
+        return;
+    }
+    TORCH_CHECK(pimpl_->ddr_bufA_ptr_ != nullptr && pimpl_->ddr_bufB_ptr_ != nullptr,
+                "emit_layer_residual_shard_load requires DDR ping-pong buffers");
+    // Scratch load matches scratch_store even at the final layer. Input load
+    // reads the opposite side, populated by the previous layer's output.
+    const bool use_a = (layer_idx % 2 == 0) != scratch_output_side;
+    const at::Tensor& owner = use_a ? pimpl_->ddr_bufA_ : pimpl_->ddr_bufB_;
+    rpu_launch_ddr_scatter_spm_dma(
+        owner, offset * hidden, elements, stride, dst, cores);
+#else // RHINOFORGE_QWEN4_RUNTIME
         chunk_rows_(chunk) * pimpl_->hidden_size_);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 const c10::Half* FusedModelBase::stable_layer_input_ddr_ptr(
@@ -9032,6 +9348,18 @@ const c10::Half* FusedModelBase::stable_layer_input_ddr_ptr(
     const c10::Half* input_base = (layer_idx % 2 == 0)
         ? pimpl_->ddr_bufA_ptr_ : pimpl_->ddr_bufB_ptr_;
     return input_base + chunk.offset * pimpl_->hidden_size_;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+}
+
+const at::Tensor& FusedModelBase::layer_chain_scratch_output_owner(int layer_idx) const {
+    TORCH_CHECK(spm_fmb_runtime_member_capability() !=
+                    SpmFmbRuntimeMemberCapability::CurrentCallbackDenseDdrRefs,
+                "schema-v12 canonical DMA STOP: legacy DDR scratch owner is forbidden");
+    TORCH_CHECK(layer_idx >= 0 && layer_idx < pimpl_->num_layers_ &&
+                    pimpl_->ddr_bufA_ptr_ != nullptr && pimpl_->ddr_bufB_ptr_ != nullptr,
+                "layer scratch output requires a bound layer and both DDR buffers");
+    return layer_idx % 2 == 0 ? pimpl_->ddr_bufB_ : pimpl_->ddr_bufA_;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 const c10::Half* FusedModelBase::layer_chain_scratch_ddr_ptr(
@@ -10339,7 +10667,11 @@ void FusedModelBase::emit_mlp_pipeline(const at::Tensor& gate_w,
                                        bool pi05_nvfp4_v2,
                                        uint32_t gate_weight_spm_addr,
                                        uint32_t up_weight_spm_addr,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                                       const RpuWallCompactRouteConfig& sorting,
+#else // RHINOFORGE_QWEN4_RUNTIME
                                        const WallSortingConfig& sorting,
+#endif // RHINOFORGE_QWEN4_RUNTIME
                                        bool prefer_gemv,
                                        RpuUnaryPrecision unary_precision,
                                        bool high_precision_silu_mul)
@@ -10359,10 +10691,23 @@ void FusedModelBase::emit_mlp_pipeline(const at::Tensor& gate_w,
                      gate_weight_spm_addr == 0 && up_weight_spm_addr == 0),
                 "HIGH SiLU/Mul fusion requires the ordinary HIGH SiLU MLP path");
     const int kNumCores = mlp_tp();
-    TORCH_CHECK(num_cores() == 8 || !(down_out_bf16 || residual_is_bf16 ||
-                    fuse_silu_mul || skip_down),
-                "non-eight-core MLP requires the generic FP16 pipeline");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
     int64_t elems = seq_len * (pimpl_->intermediate_size_ / kNumCores);
+    const bool reduced_core_silu_mul_ok =
+        fuse_silu_mul && act == ActivationKind::SILU && !acc32 &&
+        !fuse_wall_gate_up && !high_precision_silu_mul &&
+        elems > 0 && elems % 256 == 0;
+#endif // RHINOFORGE_QWEN4_RUNTIME
+    TORCH_CHECK(num_cores() == 8 || !(down_out_bf16 || residual_is_bf16 ||
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                    (fuse_silu_mul && !reduced_core_silu_mul_ok) || skip_down),
+#else // RHINOFORGE_QWEN4_RUNTIME
+                    fuse_silu_mul || skip_down),
+#endif // RHINOFORGE_QWEN4_RUNTIME
+                "non-eight-core MLP requires the generic FP16 pipeline");
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t elems = seq_len * (pimpl_->intermediate_size_ / kNumCores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     TORCH_CHECK(!(down_out_bf16 && residual_is_bf16),
                 "MLP mixed residual transition cannot start from BF16");
@@ -15574,7 +15919,11 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     // failure; naming it at the boundary points at the actual mistake.
     TORCH_CHECK(hidden_states.device().type() == at::kPrivateUse1,
                 "FusedModelBase::run_all_layers: hidden_states must be on the "
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "RPU device, got ", hidden_states.device());
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "device, got ", hidden_states.device());
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     pimpl_->batch_size_ = hidden_states.size(0);
     int64_t seq_len = hidden_states.size(1);
@@ -15650,7 +15999,15 @@ at::Tensor FusedModelBase::run_all_layers_impl(
         : planned_stage_candidate->physical_manifest;
     const bool transferred_external_physical_manifest =
         pimpl_->ctx_.bind_physical_manifest(physical_manifest, prepared_candidate);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool concurrent_safe_spm_preloads = false;
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+    concurrent_safe_spm_preloads = rpu_concurrent_safe_spm_enabled();
+#endif
+    if (resident_preloads_enabled() && !concurrent_safe_spm_preloads) {
+#else // RHINOFORGE_QWEN4_RUNTIME
     if (resident_preloads_enabled()) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
         TORCH_CHECK(pimpl_->ctx_.has_complete_physical_manifest(),
                     "resident preload reuse requires a COMPLETE live physical manifest");
         // These exact routes ran in this owner's successful cold initializer.
@@ -15765,7 +16122,12 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     const auto prepared_layout_fits = [&](const std::vector<BufferDecl>& declarations) {
         return pimpl_->prepared_spm_costs_.prepare(declarations).fits(
             live_after_reset_free(), pimpl_->persistent_allocated_,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET),
+            minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
             static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET));
+#endif // RHINOFORGE_QWEN4_RUNTIME
     };
 
     std::function<bool(int64_t)> boundary_valid_fn;
@@ -15884,22 +16246,102 @@ at::Tensor FusedModelBase::run_all_layers_impl(
         // path, this does not scan the domain and cannot select a replacement.
         LayoutContext exact_probe_ctx = layout_ctx;
         exact_probe_ctx.chunk_size = candidate.compute_chunk_size;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        detail::FmbPreparedSpmCost exact_cost{};
+        bool memo_hit = false;
+        const uint64_t live_sub_hash = prepared_candidate ? subclass_layout_hash() : 0;
+        if (prepared_candidate) {
+            for (const auto& entry : pimpl_->exact_prepared_cost_memo_) {
+                if (entry.valid &&
+                    entry.model_state_gen == pimpl_->model_state_gen_ &&
+                    entry.planner_cache_epoch == pimpl_->planner_cache_epoch_ &&
+                    entry.subclass_hash == live_sub_hash &&
+                    entry.seq_len == seq_len &&
+                    entry.position == position &&
+                    entry.chunk_size == exact_probe_ctx.chunk_size &&
+                    entry.kv_insert_chunk_size == exact_probe_ctx.kv_insert_chunk_size &&
+                    entry.max_kv_seq_len == exact_probe_ctx.max_kv_seq_len &&
+                    entry.num_layers == exact_probe_ctx.num_layers &&
+                    entry.use_attn_mask == exact_probe_ctx.use_attn_mask &&
+                    entry.is_causal == exact_probe_ctx.is_causal &&
+                    entry.batch_size == exact_probe_ctx.batch_size &&
+                    entry.stage_plan_fingerprint == exact_probe_ctx.stage_plan_fingerprint &&
+                    entry.physical_manifest_fingerprint == exact_probe_ctx.physical_manifest_fingerprint &&
+                    entry.attention_policy == exact_probe_ctx.attention_policy &&
+                    entry.rope_table_residency == exact_probe_ctx.rope_table_residency &&
+                    entry.forward_operand_residency == exact_probe_ctx.forward_operand_residency &&
+                    entry.planning_chunk_capacity == exact_probe_ctx.planning_chunk_capacity) {
+                    exact_cost = entry.cost;
+                    memo_hit = true;
+                    break;
+                }
+            }
+        }
+        if (!memo_hit) {
+            const std::vector<BufferDecl> exact_decls =
+                decl_fn(exact_probe_ctx);
+            exact_cost = pimpl_->prepared_spm_costs_.prepare(exact_decls);
+            TORCH_CHECK(
+                valid_fn(candidate.compute_chunk_size),
+                "RPU_PLANNER_REJECT:CAPABILITY: stage descriptor compute "
+                "capacity=", candidate.compute_chunk_size,
+                " fails the model/kernel validity contract");
+            if (prepared_candidate) {
+                auto& dst = pimpl_->exact_prepared_cost_memo_[
+                    pimpl_->exact_prepared_cost_memo_cursor_ & 7];
+                ++pimpl_->exact_prepared_cost_memo_cursor_;
+                dst = {
+                    true,
+                    pimpl_->model_state_gen_,
+                    pimpl_->planner_cache_epoch_,
+                    live_sub_hash,
+                    seq_len,
+                    position,
+                    exact_probe_ctx.chunk_size,
+                    exact_probe_ctx.kv_insert_chunk_size,
+                    exact_probe_ctx.max_kv_seq_len,
+                    exact_probe_ctx.num_layers,
+                    exact_probe_ctx.use_attn_mask,
+                    exact_probe_ctx.is_causal,
+                    exact_probe_ctx.batch_size,
+                    exact_probe_ctx.stage_plan_fingerprint,
+                    exact_probe_ctx.physical_manifest_fingerprint,
+                    exact_probe_ctx.attention_policy,
+                    exact_probe_ctx.rope_table_residency,
+                    exact_probe_ctx.forward_operand_residency,
+                    exact_probe_ctx.planning_chunk_capacity,
+                    exact_cost,
+                };
+            }
+        }
+#else // RHINOFORGE_QWEN4_RUNTIME
         const std::vector<BufferDecl> exact_decls =
             decl_fn(exact_probe_ctx);
         const auto exact_cost = pimpl_->prepared_spm_costs_.prepare(exact_decls);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         const int64_t exact_temporary = exact_cost.temporary;
         const int64_t exact_free = live_after_reset_free();
         const int64_t exact_budget = static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET);
         const int64_t exact_available = exact_cost.available(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            exact_free, pimpl_->persistent_allocated_, exact_budget,
+            minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
             exact_free, pimpl_->persistent_allocated_, exact_budget);
         TORCH_CHECK(
             valid_fn(candidate.compute_chunk_size),
             "RPU_PLANNER_REJECT:CAPABILITY: stage descriptor compute "
             "capacity=", candidate.compute_chunk_size,
             " fails the model/kernel validity contract");
+#endif // RHINOFORGE_QWEN4_RUNTIME
         TORCH_CHECK(
             exact_temporary <= exact_available &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                exact_cost.fits(exact_free, pimpl_->persistent_allocated_, exact_budget,
+                                minimum_eager_spm_bytes()),
+#else // RHINOFORGE_QWEN4_RUNTIME
                 exact_cost.fits(exact_free, pimpl_->persistent_allocated_, exact_budget),
+#endif // RHINOFORGE_QWEN4_RUNTIME
             "RPU_PLANNER_REJECT:CAPABILITY: stage descriptor compute "
             "capacity=", candidate.compute_chunk_size,
             " exceeds the SPM budget: required=", exact_temporary,
@@ -15911,7 +16353,11 @@ at::Tensor FusedModelBase::run_all_layers_impl(
             *pimpl_, decl_fn, valid_fn, chunk_size_cap,
             seq_len, position, layout_ctx,
             &resolved_chunk_size, planned_chunk_size,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            std::move(boundary_valid_fn), minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
             std::move(boundary_valid_fn));
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     TORCH_CHECK(!chunks.empty(), "FusedModelBase: compute_chunks returned empty list");
     // Planning-only adapter queries must not alter this public observation.
@@ -16173,7 +16619,12 @@ at::Tensor FusedModelBase::run_all_layers_impl(
         RECORD_FUNCTION("rpu_fmb::declare_and_allocate", {});
         auto decls = decl_fn(alloc_ctx);
         validate_final_chunk_layout_fits(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            decls, pimpl_->persistent_allocated_, "FusedModelBase",
+            minimum_eager_spm_bytes());
+#else // RHINOFORGE_QWEN4_RUNTIME
             decls, pimpl_->persistent_allocated_, "FusedModelBase");
+#endif // RHINOFORGE_QWEN4_RUNTIME
         TORCH_CHECK(prepared_layout_fits(decls),
                     "RPU_PLANNER_REJECT:CAPABILITY: FusedModelBase: final joint "
                     "compute/KV_FIRST layout exceeds SPM planning budget");
@@ -16266,16 +16717,43 @@ at::Tensor FusedModelBase::run_all_layers_impl(
         RpuKernelGraph::active().state() == RpuKernelGraph::State::REPLAYING;
     const bool composite_preload_follower =
         consume_spm_pipeline_composite_preload_follower();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool concurrent_safe_spm = false;
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+    concurrent_safe_spm = rpu_concurrent_safe_spm_enabled();
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const bool skip_clean_preload_callbacks_recording =
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        !concurrent_safe_spm &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
         static_cfg.clean_recording_skip_preload_callbacks &&
         RpuKernelGraph::has_active() &&
         RpuKernelGraph::active().state() == RpuKernelGraph::State::RECORDING &&
         pimpl_->cached_preload_gen_ == SPM_ALLOC.persistent_generation() &&
         !pimpl_->preload_callbacks_dirty_;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+    const bool track_concurrent_preload_prologue =
+        !build_trace_run && concurrent_safe_spm &&
+        RpuKernelGraph::has_active() &&
+        RpuKernelGraph::active().state() == RpuKernelGraph::State::RECORDING;
+    const size_t concurrent_preload_prologue_begin =
+        track_concurrent_preload_prologue
+        ? RpuKernelGraph::active().recorded_node_count()
+        : 0;
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
     if (!checked_body_replay && !deep_full_skip && !skip_preload_callbacks_replay &&
         !composite_preload_follower &&
         !skip_clean_preload_callbacks_recording)
         run_preload_callbacks_(pimpl_->last_decls_, *this);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    else if (skip_preload_callbacks_replay && !pimpl_->resident_preload_priming_)
+        // The skipped walk is where a resident owner re-proves its authority
+        // after step 7; keep that check without the walk.
+        validate_resident_preloads_();
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // 9. group count
     int64_t cross_batch = (static_cfg.cross_layer_batch_size > 0)
@@ -16352,6 +16830,15 @@ at::Tensor FusedModelBase::run_all_layers_impl(
         std::invoke(static_cfg.preload_fn, *this);
         pimpl_->weights_dirty_ = false;
     }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+    if (track_concurrent_preload_prologue) {
+        RpuKernelGraph::active().mark_segment_preload_prologue(
+            concurrent_preload_prologue_begin,
+            RpuKernelGraph::active().recorded_node_count());
+    }
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
     if (C10_UNLIKELY(build_trace_run)) {
         auto& candidate = pimpl_->pipeline_build_trace_;
         TORCH_INTERNAL_ASSERT(candidate.profile != nullptr &&
@@ -16397,9 +16884,15 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     if (fast_skip) {
         auto& g = RpuKernelGraph::active();
         for (const auto& patch : pimpl_->replay_kernel_u32_patches_) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            patch_replay_kernel_u32_raw(
+                patch.kernel_id, patch.reg_lo, patch.value,
+                patch.expected_count);
+#else // RHINOFORGE_QWEN4_RUNTIME
             patch_replay_kernel_u32(
                 static_cast<KernelId>(patch.kernel_id), patch.reg_lo,
                 patch.value, patch.expected_count);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         }
         if (static_cfg.post_fn != nullptr && g.has_post_fn_cursor()
             && !static_cfg.fast_replay_bake_post_fn) {
@@ -16445,8 +16938,29 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     // 11.5 pre_layers_fn (EXT-Pi05) — once per body iteration, BEFORE the
     // layer loop. It emits into the caller-owned graph scope when one is
     // active. Subclass bodies must not open a raw or nested graph scope.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool pre_layers_untracked_temp = false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     if (static_cfg.pre_layers_fn != nullptr) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+        const size_t pre_begin = RpuKernelGraph::has_active()
+            ? RpuKernelGraph::active().recorded_node_count()
+            : 0;
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
         std::invoke(static_cfg.pre_layers_fn, *this);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+        if (RpuKernelGraph::has_active() &&
+            RpuKernelGraph::active().state() == RpuKernelGraph::State::RECORDING) {
+            const size_t pre_end = RpuKernelGraph::active().recorded_node_count();
+            pre_layers_untracked_temp =
+                (pre_end > pre_begin) &&
+                !RpuKernelGraph::active().has_preload_prologue_covering(pre_begin, pre_end);
+        }
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     // 12. main compute — for-each-layer-group
@@ -16456,9 +16970,44 @@ at::Tensor FusedModelBase::run_all_layers_impl(
     // op 内部 wq->enqueu_kernel 走 RpuQueue proxy(无 graph scope 立即发射,
     // 有 scope 则进 RECORDING/REPLAYING)。Python 端 with cache.capture(sig)
     // 由 P5.5 提供。
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int prev_split_layer = -1;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     for_each_fmb_execution_step(
         execution_spec, static_cast<uint32_t>(body_it),
         [&](const FmbExecutionStepView& step) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#ifdef RPU_RUNTIME_STATE_H_INCLUDED
+            const bool is_layer_entry_step = (step.layer != prev_split_layer);
+            prev_split_layer = step.layer;
+            const bool next_reads_spm = step.updates_io_context
+                ? step.input_in_spm
+                : pimpl_->ctx_.input_in_spm;
+            const bool sequential_independent_chunks =
+                execution_spec.chunk_mode == ChunkMode::SEQUENTIAL &&
+                !execution_spec.has_kv_first &&
+                !execution_spec.chunk_outer_within_group &&
+                execution_spec.inter_layer_io == InterLayerIO::DDR_PINGPONG;
+            const bool has_untracked_cross_layer_temp =
+                pre_layers_untracked_temp ||
+                (layout_ctx.use_attn_mask && !rpu_concurrent_safe_spm_enabled());
+            const bool forward_operands_split_safe =
+                layout_ctx.forward_operand_residency !=
+                    FmbForwardOperandResidency::FORWARD ||
+                (forward_operands_covered_by_segment_prologue() &&
+                 RpuKernelGraph::has_active() &&
+                 RpuKernelGraph::active().has_any_preload_prologue());
+            if (step.traversal_ordinal > 0 && !next_reads_spm &&
+                forward_operands_split_safe &&
+                !has_untracked_cross_layer_temp &&
+                (is_layer_entry_step || sequential_independent_chunks) &&
+                RpuKernelGraph::has_active() &&
+                RpuKernelGraph::active().state() ==
+                    RpuKernelGraph::State::RECORDING) {
+                RpuKernelGraph::active().mark_safe_split_boundary();
+            }
+#endif
+#endif // RHINOFORGE_QWEN4_RUNTIME
             if (step.updates_io_context) {
                 pimpl_->ctx_.input_in_spm = step.input_in_spm;
                 pimpl_->ctx_.output_to_spm = step.output_to_spm;

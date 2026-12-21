@@ -1,3 +1,6 @@
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "../qwen4_runtime/core/rpu_grouped_linear_tiling.h"
+#else // RHINOFORGE_QWEN4_RUNTIME
 #pragma once
 
 #include <algorithm>
@@ -100,3 +103,4 @@ inline Tile select_uint4_acc16(int64_t m, int64_t experts, int64_t n, int64_t k)
 }
 
 }  // namespace rpu_grouped_tiling
+#endif // RHINOFORGE_QWEN4_RUNTIME

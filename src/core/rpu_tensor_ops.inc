@@ -17,12 +17,24 @@
 #include "rpu_spm_allocator.h"
 
 #include <algorithm>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <cerrno>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cstdint>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <cstdlib>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cstring>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <fcntl.h>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <sys/stat.h>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <vector>
 #include <unistd.h>
 
@@ -68,20 +80,51 @@ struct RPUAllocator final : public c10::Allocator {
 
     TORCH_CHECK(
         rpu_device_nodes_accessible(),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        "RPU device is unavailable to this process: require read/write access "
+#else // RHINOFORGE_QWEN4_RUNTIME
         "device is unavailable to this process: require read/write access "
+#endif // RHINOFORGE_QWEN4_RUNTIME
         "to /dev/rpu and /dev/mem");
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const auto allocate_once = [&]() -> at::DataPtr {
+      return rpu_tensor_ddr_lifecycle().run_allocation([&]() -> at::DataPtr {
+        if (rpu_caching_allocator_for_allocation()) {
+          // 使用 caching allocator
+          return rpu::RPUCachingAllocatorAdapter::get().allocate(nbytes);
+        }
+#else // RHINOFORGE_QWEN4_RUNTIME
     return rpu_tensor_ddr_lifecycle().run_allocation([&]() -> at::DataPtr {
       if (rpu_caching_allocator_for_allocation()) {
         // 使用 caching allocator
         return rpu::RPUCachingAllocatorAdapter::get().allocate(nbytes);
       }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        // 使用 direct allocator
+        void* ptr = rpu_allocate_registered_ddr(nbytes);
+        return {ptr, ptr, &rpu_free_registered_ddr,
+                at::Device(c10::DeviceType::PrivateUse1, 0)};
+      });
+    };
+    try {
+      return allocate_once();
+    } catch (const std::bad_alloc&) {
+      // Frees deferred behind an asynchronously ended Graph still hold their
+      // memory: complete it, release them, then retry once.
+      if (!rpu_graph_async_end_pending()) throw;
+    }
+    rpu_graph_async_end_wait("allocation_retry");
+    return allocate_once();
+#else // RHINOFORGE_QWEN4_RUNTIME
       // 使用 direct allocator
       void* ptr = rpu_allocate_registered_ddr(nbytes);
       return {ptr, ptr, &rpu_free_registered_ddr,
               at::Device(c10::DeviceType::PrivateUse1, 0)};
     });
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
   void copy_data(void *dest, const void *src,
                  std::size_t count) const override {
@@ -193,7 +236,11 @@ at::Tensor rpu_empty(c10::IntArrayRef size,
 // ------------------------ view (zero-copy) ------------------------
 at::Tensor rpu_view(const at::Tensor &self, at::IntArrayRef new_sizes) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "rpu_view: self must be on rpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "rpu_view: self must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   // validate numel matches
   int64_t old_numel = self.numel();
   int64_t new_numel = 1;
@@ -244,7 +291,11 @@ at::Tensor rpu_transpose(const at::Tensor &self, int64_t dim0, int64_t dim1) {
 // ------------------------ expand (view operation) ------------------------
 at::Tensor rpu_expand(const at::Tensor &self, at::IntArrayRef size, bool implicit) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "rpu_expand: self must be on rpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "rpu_expand: self must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   auto self_sizes = self.sizes();
   auto self_strides = self.strides();
@@ -302,7 +353,11 @@ at::Tensor rpu_expand(const at::Tensor &self, at::IntArrayRef size, bool implici
 // ------------------------ unsqueeze (view operation) ------------------------
 at::Tensor rpu_unsqueeze(const at::Tensor &self, int64_t dim) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "rpu_unsqueeze: self must be on rpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "rpu_unsqueeze: self must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   int64_t ndim = self.dim();
   // Normalize dim: allow negative indexing
@@ -401,7 +456,13 @@ static at::Tensor rpu_to_cpu_zerocopy_impl(const at::Tensor &rpu_tensor,
                                            bool flush,
                                            bool graph_sync) {
   TORCH_CHECK(rpu_tensor.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "rpu_to_cpu_zerocopy: input must be on RPU device");
+  // An asynchronously ended Graph may still write this storage.
+  rpu_graph_async_end_wait("zerocopy_to_cpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "rpu_to_cpu_zerocopy: input must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   // Q2 (task #63):defensive sync — 内部直接调本函数的 op (e.g.
   // rpu_linear CPU fallback / rpu_eltwise_binary CPU fallback) 期望立即拿到
   // 有效 DDR data。RECORDING + pending nodes 时 sync_point() 把已录前缀 oneshot
@@ -827,6 +888,26 @@ at::Tensor &rpu_copy_impl(at::Tensor &self, const at::Tensor &src,
   // Early exit: same underlying data
   if (self.is_same(src)) {
     return self;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  }
+
+  // An asynchronously ended Graph may still read or write either side.  The
+  // one exception is a same-dtype host write into a contiguous RPU storage
+  // its owner marked independent of the pending Graph (graph_async_end.h):
+  // Case 3 below is a memcpy plus a ranged flush of the destination only.
+  if (rpu_graph_async_end_pending()) {
+    const bool independent_write =
+        src.device().is_cpu() &&
+        self.device().type() == c10::DeviceType::PrivateUse1 &&
+        self.dtype() == src.dtype() && self.is_contiguous() &&
+        rpu_graph_async_end_independent_write(
+            self.data_ptr(), self.nbytes(), src.storage());
+    if (!independent_write) {
+      rpu_graph_async_end_wait(
+          src.device().type() == c10::DeviceType::PrivateUse1 ? "copy_from_rpu"
+                                                               : "copy_to_rpu");
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
 
   const bool same_dtype = (self.dtype() == src.dtype());
@@ -1314,7 +1395,11 @@ at::Tensor rpu_bmm_fallback(const at::Tensor &self, const at::Tensor &mat2) {
 at::Tensor rpu_softmax(const at::Tensor &self, int64_t dim,
                        c10::optional<at::ScalarType> dtype_opt) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "rpu_softmax: tensor must be on rpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "rpu_softmax: tensor must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   // The native kernel is a narrow [1,N,C] FP16 fast path. It ignores B, uses
   // 16-element DMA blocks, and allocates both input and output in core-0 SPM;
@@ -1355,9 +1440,17 @@ at::Tensor rpu_softmax(const at::Tensor &self, int64_t dim,
 
 at::Tensor rpu_bmm(const at::Tensor &self, const at::Tensor &mat2) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "self must be on rpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "self must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(mat2.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+              "mat2 must be on rpu");
+#else // RHINOFORGE_QWEN4_RUNTIME
               "mat2 must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(self.dim() == 3 && mat2.dim() == 3,
               "rpu_bmm: bmm expects 3D tensors");
   TORCH_CHECK(self.options().dtype() == at::kHalf,
@@ -1611,3 +1704,494 @@ std::vector<at::Tensor> rpu_broadcast(c10::ArrayRef<at::Tensor> tensors) {
 //   // rpu_launch_linear_kernel(input, weight, result, bias, has_bias);
 //   // return result;
 // }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+namespace {
+
+struct PrecarvedSlot {
+  at::DataPtr pending;
+  size_t expected_bytes{0};
+  bool active{false};
+};
+
+thread_local PrecarvedSlot g_precarved_slot;
+
+struct PrecarvedRpuAllocator final : public c10::Allocator {
+  at::DataPtr allocate(size_t nbytes) override {
+    if (g_precarved_slot.active) {
+      TORCH_CHECK(
+          nbytes == g_precarved_slot.expected_bytes,
+          "PrecarvedRpuAllocator: expected ",
+          g_precarved_slot.expected_bytes,
+          " bytes, got ",
+          nbytes);
+      g_precarved_slot.active = false;
+      g_precarved_slot.expected_bytes = 0;
+      return std::move(g_precarved_slot.pending);
+    }
+    return c10::GetAllocator(c10::DeviceType::PrivateUse1)->allocate(nbytes);
+  }
+  void copy_data(void* dest, const void* src, std::size_t count) const override {
+    std::memcpy(dest, src, count);
+  }
+};
+
+c10::Allocator* precarved_rpu_allocator() {
+  static auto* const allocator = new PrecarvedRpuAllocator();
+  return allocator;
+}
+
+struct ScopedPrecarvedSlot {
+  ScopedPrecarvedSlot(at::DataPtr&& dp, size_t nbytes) {
+    g_precarved_slot.pending = std::move(dp);
+    g_precarved_slot.expected_bytes = nbytes;
+    g_precarved_slot.active = true;
+  }
+  ~ScopedPrecarvedSlot() {
+    g_precarved_slot.pending = at::DataPtr{};
+    g_precarved_slot.expected_bytes = 0;
+    g_precarved_slot.active = false;
+  }
+};
+
+struct ScopedReadOnlyFd {
+  int fd{-1};
+  explicit ScopedReadOnlyFd(const std::string& path) {
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    TORCH_CHECK(
+        fd >= 0,
+        "load_rpubin_tensors: failed to open '",
+        path,
+        "': ",
+        std::strerror(errno));
+  }
+  ~ScopedReadOnlyFd() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  ScopedReadOnlyFd(const ScopedReadOnlyFd&) = delete;
+  ScopedReadOnlyFd& operator=(const ScopedReadOnlyFd&) = delete;
+};
+
+struct RpubinIoSlice {
+  uint8_t* dst{nullptr};
+  uint64_t file_offset{0};
+  size_t nbytes{0};
+  size_t zero_tail_bytes{0};
+};
+
+void pread_exact(int fd, uint8_t* dst, size_t nbytes, uint64_t file_offset) {
+  size_t done = 0;
+  while (done < nbytes) {
+    const size_t chunk = std::min<size_t>(nbytes - done, 1ULL << 26);
+    const ssize_t rc = ::pread(
+        fd,
+        dst + done,
+        chunk,
+        static_cast<off_t>(file_offset + done));
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      TORCH_CHECK(
+          false,
+          "load_rpubin_tensors: pread failed at offset ",
+          file_offset + done,
+          ": ",
+          std::strerror(errno));
+    }
+    TORCH_CHECK(
+        rc > 0,
+        "load_rpubin_tensors: unexpected EOF at offset ",
+        file_offset + done,
+        " while reading ",
+        nbytes,
+        " bytes");
+    done += static_cast<size_t>(rc);
+  }
+}
+
+bool parse_rpubin_segment_mode(const std::string& override_mode) {
+  TORCH_CHECK(
+      override_mode.empty() || override_mode == "segment" ||
+          override_mode == "per_tensor",
+      "load_rpubin_tensors: loader_mode must be 'segment' or 'per_tensor', got '",
+      override_mode,
+      "'");
+  return override_mode != "per_tensor";
+}
+
+void caching_rpubin_deleter(void* ptr) {
+  rpu::RPUCachingAllocator::get().free(ptr);
+}
+
+}  // namespace
+
+RpubinLoadResult rpu_load_rpubin_tensors(
+    const std::string& path,
+    const std::vector<RpubinStorageSpec>& storages,
+    const std::vector<RpubinTensorSpec>& tensors,
+    int64_t max_segment_bytes,
+    int64_t requested_threads,
+    const std::string& loader_mode_override) {
+  TORCH_CHECK(
+      rpu_device_nodes_accessible(),
+      "RPU device is unavailable to this process: require read/write access "
+      "to /dev/rpu and /dev/mem");
+  TORCH_CHECK(
+      max_segment_bytes >= 0,
+      "load_rpubin_tensors: max_segment_bytes must be >= 0, got ",
+      max_segment_bytes);
+  TORCH_CHECK(
+      requested_threads >= 0,
+      "load_rpubin_tensors: requested_threads must be >= 0, got ",
+      requested_threads);
+
+  const bool want_segment = parse_rpubin_segment_mode(loader_mode_override);
+  ScopedReadOnlyFd file(path);
+  struct stat st {};
+  TORCH_CHECK(
+      ::fstat(file.fd, &st) == 0,
+      "load_rpubin_tensors: fstat failed for '",
+      path,
+      "': ",
+      std::strerror(errno));
+  TORCH_CHECK(
+      S_ISREG(st.st_mode) && st.st_size >= 0,
+      "load_rpubin_tensors: '",
+      path,
+      "' must be a regular file");
+  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+
+  const size_t num_storages = storages.size();
+  const size_t num_tensors = tensors.size();
+  std::vector<size_t> orig_sizes(num_storages, 0);
+  std::vector<size_t> storage_ref_counts(num_storages, 0);
+  std::vector<int64_t> direct_single_tensor(num_storages, -1);
+  size_t total_payload_bytes = 0;
+
+  for (size_t g = 0; g < num_storages; ++g) {
+    const auto& s = storages[g];
+    const size_t itemsize = c10::elementSize(s.base_dtype);
+    TORCH_CHECK(itemsize > 0, "load_rpubin_tensors: invalid storage base_dtype");
+    TORCH_CHECK(
+        s.file_offset <= file_size && s.nbytes <= file_size - s.file_offset,
+        "load_rpubin_tensors: storage ",
+        g,
+        " range [",
+        s.file_offset,
+        ", +",
+        s.nbytes,
+        ") exceeds file size ",
+        file_size);
+    TORCH_CHECK(
+        s.nbytes % itemsize == 0,
+        "load_rpubin_tensors: storage ",
+        g,
+        " byte size ",
+        s.nbytes,
+        " is not divisible by dtype itemsize ",
+        itemsize);
+    TORCH_CHECK(
+        s.nbytes <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()) &&
+            s.nbytes / itemsize <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+        "load_rpubin_tensors: storage ",
+        g,
+        " size overflows host limits");
+    orig_sizes[g] = static_cast<size_t>(s.nbytes);
+    TORCH_CHECK(
+        total_payload_bytes <= std::numeric_limits<size_t>::max() - orig_sizes[g],
+        "load_rpubin_tensors: total payload size overflows");
+    total_payload_bytes += orig_sizes[g];
+  }
+
+  std::vector<size_t> tensor_required_bytes(num_tensors, 0);
+  for (size_t t = 0; t < num_tensors; ++t) {
+    const auto& spec = tensors[t];
+    TORCH_CHECK(
+        spec.storage_index >= 0 &&
+            static_cast<size_t>(spec.storage_index) < num_storages,
+        "load_rpubin_tensors: tensor ",
+        t,
+        " references invalid storage_index ",
+        spec.storage_index);
+    const size_t g = static_cast<size_t>(spec.storage_index);
+    TORCH_CHECK(
+        spec.sizes.size() == spec.strides.size(),
+        "load_rpubin_tensors: tensor ",
+        t,
+        " sizes/strides rank mismatch");
+    TORCH_CHECK(
+        spec.storage_offset >= 0,
+        "load_rpubin_tensors: tensor ",
+        t,
+        " has negative storage_offset ",
+        spec.storage_offset);
+    for (size_t d = 0; d < spec.sizes.size(); ++d) {
+      TORCH_CHECK(
+          spec.sizes[d] >= 0 && spec.strides[d] >= 0,
+          "load_rpubin_tensors: tensor ",
+          t,
+          " has negative size or stride at dim ",
+          d);
+    }
+    TORCH_CHECK(
+        spec.dtype == storages[g].base_dtype,
+        "load_rpubin_tensors: tensor ",
+        t,
+        " dtype ",
+        spec.dtype,
+        " mismatches storage base_dtype ",
+        storages[g].base_dtype);
+    const size_t itemsize = c10::elementSize(spec.dtype);
+    const size_t req_bytes = at::detail::computeStorageNbytes(
+        spec.sizes,
+        spec.strides,
+        itemsize,
+        static_cast<size_t>(spec.storage_offset));
+    TORCH_CHECK(
+        req_bytes <= orig_sizes[g],
+        "load_rpubin_tensors: tensor ",
+        t,
+        " requires ",
+        req_bytes,
+        " bytes, exceeding storage ",
+        g,
+        " capacity ",
+        orig_sizes[g]);
+    tensor_required_bytes[t] = req_bytes;
+    storage_ref_counts[g] += 1;
+    direct_single_tensor[g] = static_cast<int64_t>(t);
+  }
+
+  for (size_t g = 0; g < num_storages; ++g) {
+    if (storage_ref_counts[g] != 1) {
+      direct_single_tensor[g] = -1;
+      continue;
+    }
+    const size_t t = static_cast<size_t>(direct_single_tensor[g]);
+    if (tensors[t].storage_offset != 0 ||
+        tensor_required_bytes[t] != orig_sizes[g]) {
+      direct_single_tensor[g] = -1;
+    }
+  }
+
+  bool use_segment = false;
+  if (want_segment && total_payload_bytes > 0) {
+    const auto claim = g_rpu_tensor_allocator_policy.claim(true);
+    if (claim != RpuTensorAllocatorPolicy::ClaimResult::kConflict) {
+      use_segment = true;
+    }
+  }
+
+  constexpr c10::DispatchKeySet privateuse1_ks(c10::DispatchKey::PrivateUse1);
+  const at::Device rpu_device(c10::DeviceType::PrivateUse1, 0);
+  rpu::SegmentBatchReservation reservation;
+  std::vector<at::Tensor> out_tensors(num_tensors);
+  std::vector<uint8_t*> dst_ptrs(num_storages, nullptr);
+
+  if (use_segment) {
+    const size_t seg_cap = max_segment_bytes > 0
+        ? static_cast<size_t>(max_segment_bytes)
+        : rpu::kDefaultSnapshotSegmentBytes;
+    auto try_reserve = [&]() -> bool {
+      return rpu_tensor_ddr_lifecycle().run_allocation([&]() -> bool {
+        return rpu::RPUCachingAllocator::get().allocate_segment_batch(
+            orig_sizes, seg_cap, &reservation);
+      });
+    };
+    bool reserved = false;
+    try {
+      reserved = try_reserve();
+    } catch (const std::bad_alloc&) {
+      if (!rpu_graph_async_end_pending()) {
+        throw;
+      }
+    }
+    if (!reserved && rpu_graph_async_end_pending()) {
+      rpu_graph_async_end_wait("rpubin_segment_retry");
+      reserved = try_reserve();
+    }
+    if (!reserved) {
+      use_segment = false;
+    } else {
+      // Transfer ownership immediately into RAII DataPtrs before building
+      // TensorImpl/StorageImpl wrappers so any exception releases all blocks.
+      std::vector<at::DataPtr> owned_ptrs;
+      owned_ptrs.reserve(num_storages);
+      for (size_t g = 0; g < num_storages; ++g) {
+        void* ptr = reservation.ptrs[g];
+        dst_ptrs[g] = static_cast<uint8_t*>(ptr);
+        if (ptr != nullptr) {
+          owned_ptrs.emplace_back(
+              ptr, ptr, &caching_rpubin_deleter, rpu_device);
+        } else {
+          owned_ptrs.emplace_back(nullptr, nullptr, nullptr, rpu_device);
+        }
+      }
+      std::vector<at::Tensor> shared_bases(num_storages);
+      for (size_t g = 0; g < num_storages; ++g) {
+        if (orig_sizes[g] == 0) {
+          const size_t itemsize = c10::elementSize(storages[g].base_dtype);
+          shared_bases[g] = rpu_empty(
+              {static_cast<int64_t>(orig_sizes[g] / itemsize)},
+              storages[g].base_dtype,
+              std::nullopt,
+              std::nullopt,
+              std::nullopt,
+              std::nullopt);
+          continue;
+        }
+        if (direct_single_tensor[g] >= 0) {
+          const size_t t = static_cast<size_t>(direct_single_tensor[g]);
+          ScopedPrecarvedSlot guard(std::move(owned_ptrs[g]), orig_sizes[g]);
+          out_tensors[t] = at::Tensor(at::detail::empty_strided_generic(
+              tensors[t].sizes,
+              tensors[t].strides,
+              precarved_rpu_allocator(),
+              privateuse1_ks,
+              tensors[t].dtype));
+        } else {
+          const size_t itemsize = c10::elementSize(storages[g].base_dtype);
+          const int64_t elems = static_cast<int64_t>(orig_sizes[g] / itemsize);
+          ScopedPrecarvedSlot guard(std::move(owned_ptrs[g]), orig_sizes[g]);
+          shared_bases[g] = at::Tensor(at::detail::empty_strided_generic(
+              {elems},
+              {1},
+              precarved_rpu_allocator(),
+              privateuse1_ks,
+              storages[g].base_dtype));
+        }
+      }
+      for (size_t t = 0; t < num_tensors; ++t) {
+        const size_t g = static_cast<size_t>(tensors[t].storage_index);
+        if (orig_sizes[g] > 0 && direct_single_tensor[g] == static_cast<int64_t>(t)) {
+          continue;
+        }
+        out_tensors[t] = at::native::as_strided_tensorimpl(
+            shared_bases[g],
+            tensors[t].sizes,
+            tensors[t].strides,
+            tensors[t].storage_offset);
+      }
+    }
+  }
+
+  if (!use_segment) {
+    std::vector<at::Tensor> shared_bases(num_storages);
+    for (size_t g = 0; g < num_storages; ++g) {
+      if (direct_single_tensor[g] >= 0) {
+        const size_t t = static_cast<size_t>(direct_single_tensor[g]);
+        out_tensors[t] = rpu_empty_strided(
+            tensors[t].sizes,
+            tensors[t].strides,
+            tensors[t].dtype,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt);
+        dst_ptrs[g] = static_cast<uint8_t*>(out_tensors[t].data_ptr());
+      } else {
+        const size_t itemsize = c10::elementSize(storages[g].base_dtype);
+        const int64_t elems = static_cast<int64_t>(orig_sizes[g] / itemsize);
+        shared_bases[g] = rpu_empty(
+            {elems},
+            storages[g].base_dtype,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt);
+        dst_ptrs[g] = static_cast<uint8_t*>(shared_bases[g].data_ptr());
+      }
+    }
+    for (size_t t = 0; t < num_tensors; ++t) {
+      const size_t g = static_cast<size_t>(tensors[t].storage_index);
+      if (direct_single_tensor[g] == static_cast<int64_t>(t)) {
+        continue;
+      }
+      out_tensors[t] = at::native::as_strided_tensorimpl(
+          shared_bases[g],
+          tensors[t].sizes,
+          tensors[t].strides,
+          tensors[t].storage_offset);
+    }
+  }
+
+  constexpr size_t kIoSliceBytes = 4ULL * 1024 * 1024;
+  std::vector<RpubinIoSlice> io_slices;
+  io_slices.reserve(num_storages + total_payload_bytes / kIoSliceBytes);
+  for (size_t g = 0; g < num_storages; ++g) {
+    const size_t nbytes = orig_sizes[g];
+    if (nbytes == 0) {
+      continue;
+    }
+    uint8_t* base = dst_ptrs[g];
+    TORCH_CHECK(base != nullptr, "load_rpubin_tensors: null destination pointer");
+    size_t zero_tail = 0;
+    if (use_segment) {
+      const size_t rounded = ((nbytes + rpu::kMinBlockSize - 1) / rpu::kMinBlockSize) *
+          rpu::kMinBlockSize;
+      zero_tail = rounded - nbytes;
+    }
+    size_t offset_in_storage = 0;
+    while (offset_in_storage < nbytes) {
+      const size_t chunk = std::min<size_t>(kIoSliceBytes, nbytes - offset_in_storage);
+      const bool is_last = (offset_in_storage + chunk == nbytes);
+      io_slices.push_back(RpubinIoSlice{
+          base + offset_in_storage,
+          storages[g].file_offset + offset_in_storage,
+          chunk,
+          is_last ? zero_tail : 0,
+      });
+      offset_in_storage += chunk;
+    }
+  }
+
+  const int io_threads = rpu::resolve_rpubin_io_threads(
+      requested_threads, total_payload_bytes, /*online_cpus=*/0);
+
+  auto run_io_and_flush = [&]() {
+    rpu_workers::parallel_steps(
+        io_slices.size(),
+        io_threads,
+        [&](size_t idx) {
+          const auto& s = io_slices[idx];
+          pread_exact(file.fd, s.dst, s.nbytes, s.file_offset);
+          if (s.zero_tail_bytes > 0) {
+            std::memset(s.dst + s.nbytes, 0, s.zero_tail_bytes);
+          }
+        });
+
+    if (use_segment) {
+      for (const auto& seg : reservation.segments) {
+        if (seg.used_bytes > 0) {
+          rpu_ddr_flush_force_sized(seg.cpu_base, seg.used_bytes);
+        }
+      }
+    } else {
+      for (size_t g = 0; g < num_storages; ++g) {
+        if (orig_sizes[g] > 0) {
+          rpu_ddr_flush_force_sized(dst_ptrs[g], orig_sizes[g]);
+        }
+      }
+    }
+  };
+
+  if (Py_IsInitialized() && PyGILState_Check()) {
+    pybind11::gil_scoped_release release;
+    run_io_and_flush();
+  } else {
+    run_io_and_flush();
+  }
+
+  RpubinLoadResult result;
+  result.tensors = std::move(out_tensors);
+  result.active_loader = use_segment ? "segment" : "per_tensor";
+  result.io_threads = io_threads;
+  result.segment_count = use_segment
+      ? static_cast<int64_t>(reservation.segments.size())
+      : 0;
+  return result;
+}
+#endif // RHINOFORGE_QWEN4_RUNTIME

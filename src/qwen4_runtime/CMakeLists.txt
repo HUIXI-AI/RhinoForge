@@ -26,34 +26,28 @@ file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/generated/rhino_runtime_identity.h"
     "inline constexpr auto& kKvInsertCostOplibSha256 = kKvInsertCostOperatorSha256;\n"
     "inline constexpr char kKvInsertCostOplibSidecarSha256[] = \"${expected_sidecar}\";\n")
 
-# Same-named headers from different ABIs must resolve within one coherent tree.
-set(qwen4_tree "${CMAKE_CURRENT_BINARY_DIR}/source")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sources.json")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/sources.json" manifest)
-string(JSON file_count LENGTH "${manifest}" files)
-math(EXPR last_file "${file_count} - 1")
-foreach(index RANGE ${last_file})
-    string(JSON destination MEMBER "${manifest}" files ${index})
-    string(JSON source GET "${manifest}" files "${destination}")
-    get_filename_component(directory "${qwen4_tree}/${destination}" DIRECTORY)
-    file(MAKE_DIRECTORY "${directory}")
-    configure_file("${CMAKE_SOURCE_DIR}/src/${source}" "${qwen4_tree}/${destination}" COPYONLY)
-endforeach()
 string(JSON source_count LENGTH "${manifest}" sources)
 math(EXPR last_source "${source_count} - 1")
 set(qwen4_sources)
 foreach(index RANGE ${last_source})
-    string(JSON source GET "${manifest}" sources ${index})
-    list(APPEND qwen4_sources "${qwen4_tree}/${source}")
+    string(JSON unit GET "${manifest}" sources ${index})
+    string(JSON source GET "${manifest}" files "${unit}")
+    list(APPEND qwen4_sources "${CMAKE_SOURCE_DIR}/src/${source}")
 endforeach()
 
 add_library(rpu_backend SHARED ${qwen4_sources})
-target_compile_definitions(rpu_backend PRIVATE RPU_PUBLIC_RELEASE_BUILD=1)
+target_compile_definitions(rpu_backend PRIVATE
+    RPU_PUBLIC_RELEASE_BUILD=1 RHINOFORGE_QWEN4_RUNTIME=1)
 target_include_directories(rpu_backend PRIVATE
     ${TORCH_INCLUDE_DIRS} ${Python3_INCLUDE_DIRS}
     "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    "${qwen4_tree}" "${qwen4_tree}/core" "${qwen4_tree}/ops"
-    "${qwen4_tree}/graph" "${qwen4_tree}/fused")
+    "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/src/core"
+    "${CMAKE_SOURCE_DIR}/src/ops" "${CMAKE_SOURCE_DIR}/src/graph"
+    "${CMAKE_SOURCE_DIR}/src/fused"
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ops" "${CMAKE_CURRENT_SOURCE_DIR}/graph")
 execute_process(COMMAND ${Python3_EXECUTABLE} -c
     "import pathlib,torch; print(pathlib.Path(torch.__file__).parent / 'lib')"
     OUTPUT_VARIABLE qwen4_torch_lib OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -64,8 +58,6 @@ target_link_libraries(rpu_backend PRIVATE
     rhino_launch::rhino_launch OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} rpu_api Hxil)
 target_link_options(rpu_backend PRIVATE "-Wl,--no-undefined")
 target_compile_options(rpu_backend PRIVATE
-    "-ffile-prefix-map=${qwen4_tree}=src"
-    "-fmacro-prefix-map=${qwen4_tree}=src"
     "-ffile-prefix-map=${qwen4_torch_lib}/..=torch"
     "-fmacro-prefix-map=${qwen4_torch_lib}/..=torch")
 set_target_properties(rpu_backend PROPERTIES PREFIX "" SUFFIX ".so"

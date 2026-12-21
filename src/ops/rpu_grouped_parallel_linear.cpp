@@ -78,6 +78,9 @@ static void launch_grouped_parallel_linear_spm(
     int64_t group,
     bool is_col_parallel,
     int num_cores,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t total_m,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t weight_dtype_mode,
     bool linear_acc32,
     bool expert_parallel_y4,
@@ -90,22 +93,43 @@ static void launch_grouped_parallel_linear_spm(
     TORCH_CHECK(num_cores >= 1 && num_cores <= 8,
                 "grouped_parallel_linear: num_cores must be in [1,8], got ",
                 num_cores);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(group > 0 && group <= rpu_grouped_device_m::kMaxGroups,
+                "grouped_parallel_linear: group must be in [1,32768] for m_sizes byte offsets, got ", group);
+    TORCH_CHECK(local_n > 0 && local_n <= std::numeric_limits<uint32_t>::max() / 2 &&
+#else // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(group > 0 && group <= std::numeric_limits<uint16_t>::max(),
                 "grouped_parallel_linear: group must fit u16, got ", group);
     TORCH_CHECK(local_n > 0 && local_n <= std::numeric_limits<uint16_t>::max() &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
                     local_n % 16 == 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "grouped_parallel_linear: local_n must be positive, 16-aligned, "
+                "and its FP16 row stride must fit u32; got ", local_n);
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "grouped_parallel_linear: local_n must be positive, fit u16, "
                 "and be divisible by 16; got ", local_n);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(local_k > 0 && local_k <= std::numeric_limits<uint16_t>::max() &&
                     local_k % 16 == 0,
                 "grouped_parallel_linear: local_k must be positive, fit u16, "
                 "and be divisible by 16; got ", local_k);
     TORCH_CHECK(local_k * static_cast<int64_t>(sizeof(c10::Half)) <=
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                    std::numeric_limits<uint32_t>::max(),
+                "grouped_parallel_linear: fp16 input row stride exceeds u32");
+#else // RHINOFORGE_QWEN4_RUNTIME
                     std::numeric_limits<uint16_t>::max(),
                 "grouped_parallel_linear: fp16 input row stride exceeds u16");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(local_n * static_cast<int64_t>(sizeof(c10::Half)) <=
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                    std::numeric_limits<uint32_t>::max(),
+                "grouped_parallel_linear: fp16 output row stride exceeds u32");
+#else // RHINOFORGE_QWEN4_RUNTIME
                     std::numeric_limits<uint16_t>::max(),
                 "grouped_parallel_linear: fp16 output row stride exceeds u16");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     TORCH_CHECK(packed_weight.defined() &&
                     packed_weight.device().type() == at::kPrivateUse1 &&
@@ -139,6 +163,14 @@ static void launch_grouped_parallel_linear_spm(
     const uint64_t weight_group_bytes =
         static_cast<uint64_t>(local_n) * static_cast<uint64_t>(local_k) *
         static_cast<uint64_t>(num_cores) * weight_dwidth;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // GP34/35 carries the expert stride in 256-byte units. Check before
+    // multiplying by group or staging DDR ownership, so large u32-N shapes
+    // cannot wrap the total byte extent or reach a truncated address pair.
+    TORCH_CHECK(weight_group_bytes % 256 == 0 &&
+                    weight_group_bytes / 256 <= std::numeric_limits<uint32_t>::max(),
+                "grouped_parallel_linear: weight expert stride exceeds shift8 u32");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const uint64_t expected_weight_bytes =
         static_cast<uint64_t>(group) * weight_group_bytes;
     TORCH_CHECK(static_cast<uint64_t>(packed_weight.nbytes()) == expected_weight_bytes,
@@ -158,18 +190,37 @@ static void launch_grouped_parallel_linear_spm(
         const uint64_t global_n = static_cast<uint64_t>(local_n) *
                                   (is_col_parallel ? num_cores : 1);
         const uint64_t expected_scale_bytes =
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            static_cast<uint64_t>(group) * ((global_n + 127) / 128 * 128) * sizeof(c10::Half);
+#else // RHINOFORGE_QWEN4_RUNTIME
             static_cast<uint64_t>(group) * global_n * sizeof(c10::Half);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         TORCH_CHECK(static_cast<uint64_t>(scale.nbytes()) == expected_scale_bytes,
                     "grouped_parallel_linear: scale has ", scale.nbytes(),
                     " bytes, expected ", expected_scale_bytes,
                     " ([group, global_n] fp16)");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        scale_group_bytes = checked_u32(((global_n + 127) / 128 * 128) * sizeof(c10::Half),
+#else // RHINOFORGE_QWEN4_RUNTIME
         scale_group_bytes = checked_u32(global_n * sizeof(c10::Half),
+#endif // RHINOFORGE_QWEN4_RUNTIME
                                         "scale group byte step");
     } else {
         TORCH_CHECK(!scale_opt.has_value() || !scale_opt->defined(),
                     "grouped_parallel_linear: fp16 mode does not consume scale");
     }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const auto wtype = mode == kModeFp16 ? rpu_pl_tiling::WeightType::Fp16
+        : mode == kModeFp8E4M3 ? rpu_pl_tiling::WeightType::Fp8E4M3
+                              : rpu_pl_tiling::WeightType::Int8;
+    const auto dispatch = rpu_grouped_tiling::select_dispatch(
+        total_m, local_n, local_k, static_cast<int>(mode), linear_acc32,
+        2, 0, 0, group);
+    const auto& tile = dispatch.tile;
+    const bool specialized = ordered_combine_offsets || scale_shuffle ||
+        fused_swiglu_route || routed_gate_up || expert_parallel_y4;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const KernelId kernel_id =
         ordered_combine_offsets
             ? (mode == kModeFp16
@@ -189,11 +240,27 @@ static void launch_grouped_parallel_linear_spm(
             ? (mode == kModeFp16
                 ? KernelId::LINGBOT2_GROUPED_GATEUP_EXPERT_Y4_ACC16
                 : KernelId::LINGBOT2_GROUPED_GATEUP_W8A16_EXPERT_Y4_ACC16)
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            : dispatch.kind == rpu_grouped_tiling::DispatchKind::Fp16Acc16DeviceM
+            ? KernelId::GROUPED_PL_FP16_ACC16_DEVICE_M
+            : dispatch.kind == rpu_grouped_tiling::DispatchKind::W8Acc32DeviceM
+            ? KernelId::GROUPED_PL_W8_ACC32_DEVICE_M
+            : dispatch.kind == rpu_grouped_tiling::DispatchKind::Fp16Acc32N80DeviceM
+            ? KernelId::GROUPED_PL_FP16_ACC32_N80_DEVICE_M
+            : dispatch.kind == rpu_grouped_tiling::DispatchKind::Fp16Acc32N32DeviceM
+            ? KernelId::GROUPED_PL_FP16_ACC32_N32_DEVICE_M
+            : dispatch.kind == rpu_grouped_tiling::DispatchKind::W8Acc16N48DeviceM
+            ? KernelId::GROUPED_PL_W8_ACC16_N48_DEVICE_M
+            : dispatch.kind == rpu_grouped_tiling::DispatchKind::W8Acc32N48DeviceM
+            ? KernelId::GROUPED_PL_W8_ACC32_N48_DEVICE_M
+            : grouped_parallel_linear_kernel_id(wtype, linear_acc32, tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
             : mode == kModeFp16
             ? (linear_acc32 ? KernelId::GROUPED_PARALLEL_LINEAR_ACC32
                             : KernelId::GROUPED_PARALLEL_LINEAR_ACC16)
             : (linear_acc32 ? KernelId::GROUPED_PARALLEL_LINEAR_8BIT_ACC32
                             : KernelId::GROUPED_PARALLEL_LINEAR_8BIT_ACC16);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     Kernel_t* kernel = nullptr;
     if (routed_gate_up || scale_shuffle || ordered_combine_offsets) {
         kernel = GET_KERNEL(kernel_id);
@@ -235,6 +302,26 @@ static void launch_grouped_parallel_linear_spm(
     TORCH_CHECK(kernel != nullptr,
                 "grouped_parallel_linear: required kernel missing from rhino op lib");
     kernel->reset_regs();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // GP9 is unused by both static and device-M grouped programs. total_m is
+    // host selection/descriptor metadata; runtime expert M comes from m_sizes.
+    rpu_pl_tiling::set_parallel_linear_regs(*kernel, {
+        input_spm_addr, 0, output_spm_addr, bias_spm_addr,
+        0, static_cast<uint32_t>(local_n), static_cast<uint32_t>(local_k),
+        static_cast<uint16_t>(bias_spm_addr != 0), static_cast<uint16_t>(num_cores),
+        static_cast<uint32_t>(local_k * sizeof(c10::Half)),
+        static_cast<uint32_t>((fused_swiglu_route ? 64 : local_n) * sizeof(c10::Half)),
+        0, static_cast<uint16_t>(is_col_parallel), static_cast<uint16_t>(mode)});
+    TORCH_CHECK(weight_group_bytes % 256 == 0 && scale_group_bytes % 256 == 0,
+                "grouped_parallel_linear: expert strides must be 256-byte aligned");
+    kernel->set_regs(30, static_cast<uint16_t>(group));
+    set_reg_u32(kernel, 32, m_sizes_spm_addr);
+    set_reg_u32(kernel, 34, checked_u32(weight_group_bytes / 256, "weight expert stride"));
+    set_reg_u32(kernel, 36, scale_group_bytes / 256);
+    set_reg_u32(kernel, 38, 0);
+    if (routed_gate_up) set_reg_u32(kernel, 48, tokens_spm_addr);
+    if (fused_swiglu_route) set_reg_u32(kernel, 50, routes_spm_addr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     set_reg_u32(kernel, 0, input_spm_addr);
     set_reg_u32(kernel, 4, m_sizes_spm_addr);
     set_reg_u32(kernel, 6, output_spm_addr);
@@ -258,13 +345,23 @@ static void launch_grouped_parallel_linear_spm(
     kernel->set_regs(25, static_cast<uint16_t>(mode));
     if (routed_gate_up) set_reg_u32(kernel, 26, tokens_spm_addr);
     if (fused_swiglu_route) set_reg_u32(kernel, 28, routes_spm_addr);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     if (ordered_combine_offsets) {
         for (size_t i = 0; i < ordered_combine_offsets->size(); ++i)
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            set_reg_u32(kernel, 48 + 2 * static_cast<int>(i), (*ordered_combine_offsets)[i]);
+#else // RHINOFORGE_QWEN4_RUNTIME
             set_reg_u32(kernel, 26 + 2 * static_cast<int>(i), (*ordered_combine_offsets)[i]);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     const uint64_t grid_x64 = fused_swiglu_route
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        ? 1 : (static_cast<uint64_t>(local_n) + (specialized ? 64 : tile.n_tile) - 1) /
+                  (specialized ? 64 : tile.n_tile);
+#else // RHINOFORGE_QWEN4_RUNTIME
         ? 1 : (static_cast<uint64_t>(local_n) + 63) / 64;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(grid_x64 <= std::numeric_limits<uint16_t>::max(),
                 "grouped_parallel_linear: grid.x exceeds u16");
     const uint16_t grid_x = static_cast<uint16_t>(grid_x64);
@@ -286,12 +383,20 @@ void rpu_launch_grouped_parallel_linear_spm_kernel(
     uint32_t m_sizes_spm_addr, const c10::optional<at::Tensor>& scale_opt,
     uint32_t output_spm_addr, uint32_t bias_spm_addr,
     int64_t local_n, int64_t local_k, int64_t group, bool is_col_parallel,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int num_cores, int64_t total_m, int64_t weight_dtype_mode, bool linear_acc32,
+#else // RHINOFORGE_QWEN4_RUNTIME
     int num_cores, int64_t weight_dtype_mode, bool linear_acc32,
+#endif // RHINOFORGE_QWEN4_RUNTIME
     bool expert_parallel_y4) {
     launch_grouped_parallel_linear_spm(
         input_spm_addr, packed_weight, m_sizes_spm_addr, scale_opt,
         output_spm_addr, bias_spm_addr, local_n, local_k, group,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        is_col_parallel, num_cores, total_m, weight_dtype_mode, linear_acc32,
+#else // RHINOFORGE_QWEN4_RUNTIME
         is_col_parallel, num_cores, weight_dtype_mode, linear_acc32,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         expert_parallel_y4, false, 0);
 }
 
@@ -327,7 +432,11 @@ void rpu_launch_lingbot2_grouped_gateup_routed_spm_kernel(
     launch_grouped_parallel_linear_spm(
         input_spm_addr, packed_weight, m_sizes_spm_addr, scale_opt,
         output_spm_addr, 0, 128, 768, 32, true, 8,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        204, weight_dtype_mode, false, true, true, tokens_spm_addr);
+#else // RHINOFORGE_QWEN4_RUNTIME
         weight_dtype_mode, false, true, true, tokens_spm_addr);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_launch_lingbot2_grouped_gateup_routed_swiglu_route_spm_kernel(
@@ -359,7 +468,11 @@ void rpu_launch_lingbot2_grouped_gateup_routed_swiglu_route_spm_kernel(
     launch_grouped_parallel_linear_spm(
         input_spm_addr, packed_weight, m_sizes_spm_addr, scale_opt,
         output_spm_addr, 0, 128, 768, 32, true, 8,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        204, weight_dtype_mode, false, true, true, tokens_spm_addr,
+#else // RHINOFORGE_QWEN4_RUNTIME
         weight_dtype_mode, false, true, true, tokens_spm_addr,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         true, routes_spm_addr);
 }
 
@@ -386,7 +499,11 @@ void rpu_launch_lingbot2_grouped_down_w8_scale_shuffle_spm_kernel(
     }
     launch_grouped_parallel_linear_spm(
         input_spm_addr, packed_weight, m_sizes_spm_addr, scale,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        output_spm_addr, 0, 768, 64, 32, false, 8, 204, kModeInt8,
+#else // RHINOFORGE_QWEN4_RUNTIME
         output_spm_addr, 0, 768, 64, 32, false, 8, kModeInt8,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         false, false, false, 0, false, 0, true);
 }
 
@@ -466,16 +583,184 @@ void rpu_launch_lingbot2_grouped_down_ordered_combine_spm_kernel(
     // p6 remains absolute; p32 is its checked core-local alias for the epilogue.
     launch_grouped_parallel_linear_spm(
         input_spm_addr, packed_weight, m_sizes_spm_addr, scale_opt,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        taskout_spm_addr, 0, 768, 64, 32, false, 8, 204, weight_dtype_mode,
+#else // RHINOFORGE_QWEN4_RUNTIME
         taskout_spm_addr, 0, 768, 64, 32, false, 8, weight_dtype_mode,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         false, false, false, 0, false, 0, weight_dtype_mode == kModeInt8,
         &local_offsets);
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+enum class GroupedUint4Route { Default, Qwen4Indexed, Qwen4Verification };
+
+static void launch_grouped_uint4(
+    uint32_t input_spm_addr,
+    const at::Tensor& packed_weight,
+    uint32_t m_sizes_spm_addr,
+    const at::Tensor& scale,
+    const at::Tensor& negative_zero,
+    uint32_t output_spm_addr,
+    int64_t local_n,
+    int64_t local_k,
+    int64_t num_experts,
+    bool is_col_parallel,
+    int num_cores,
+    int64_t group_size,
+    int64_t m_total, bool force_acc32, GroupedUint4Route route, bool fixed22 = false) {
+    TORCH_CHECK(!fixed22 || (route == GroupedUint4Route::Qwen4Indexed &&
+                             !RpuKernelGraph::active().kernel_register_census_active()));
+    const bool indexed_m1 = route == GroupedUint4Route::Qwen4Indexed;
+    // Grouped UINT4 uses the unified ParallelLinear registers and N32K32
+    // weight storage, followed by the grouped expert descriptor. S/Z metadata
+    // is controller-striped Q4/N64, matching the generated per-group payload.
+    TORCH_CHECK(num_cores >= 1 && num_cores <= 8,
+                "grouped UINT4: num_cores must be in [1,8]");
+    TORCH_CHECK(num_experts > 0 && num_experts <= rpu_grouped_device_m::kMaxGroups,
+                "grouped UINT4: num_experts must be in [1,32768] for m_sizes byte offsets");
+    TORCH_CHECK(m_total > 0 && m_total <= UINT16_MAX,
+                "grouped UINT4: packed assignment rows must be in [1,65535]");
+    TORCH_CHECK(local_n > 0 && local_n <= UINT32_MAX / 2 && local_n % 16 == 0,
+                "grouped UINT4: local_n must be positive, 16-aligned and its "
+                "FP16 row stride must fit u32");
+    TORCH_CHECK(local_k > 0 && local_k <= UINT16_MAX && local_k % 32 == 0,
+                "grouped UINT4: local_k must be positive, 32-aligned and fit u16");
+    TORCH_CHECK((group_size == 32 || group_size == 64 || group_size == 128) &&
+                    local_k % group_size == 0,
+                "grouped UINT4: group_size must be 32/64/128 and divide local_k");
+
+    const uint64_t global_n = static_cast<uint64_t>(local_n) *
+                              (is_col_parallel ? num_cores : 1);
+    const uint64_t global_k = static_cast<uint64_t>(local_k) *
+                              (is_col_parallel ? 1 : num_cores);
+    const uint32_t weight_expert_bytes = checked_u32(
+        static_cast<uint64_t>((local_n + 31) / 32 * 32) * local_k * num_cores / 2,
+        "UINT4 N32K32 weight expert byte step");
+    const auto metadata = rpu_grouped_tiling::uint4_metadata_layout(
+        local_n, local_k, group_size, num_cores);
+    const uint32_t scale_group_block_bytes = checked_u32(
+        metadata.group_block_bytes, "UINT4 scale Q4 block byte step");
+    const uint32_t scale_expert_bytes = checked_u32(
+        metadata.expert_bytes, "UINT4 scale expert byte step");
+    TORCH_CHECK(packed_weight.defined() &&
+                    packed_weight.device().type() == at::kPrivateUse1 &&
+                    packed_weight.scalar_type() == at::kByte &&
+                    packed_weight.is_contiguous() &&
+                    static_cast<uint64_t>(packed_weight.nbytes()) ==
+                        static_cast<uint64_t>(num_experts) * weight_expert_bytes,
+                "grouped UINT4: weight must be contiguous RPU uint8 with E*N*K/2 bytes");
+    const auto check_scale_owner = [&](const at::Tensor& tensor, const char* name) {
+        TORCH_CHECK(tensor.defined() && tensor.device().type() == at::kPrivateUse1 &&
+                        tensor.scalar_type() == at::kHalf && tensor.is_contiguous() &&
+                        tensor.dim() == 6 && tensor.size(0) == num_experts &&
+                        tensor.size(1) == metadata.q_blocks &&
+                        tensor.size(2) == metadata.n_blocks &&
+                        tensor.size(3) == num_cores && tensor.size(4) == 4 &&
+                        tensor.size(5) == 64 &&
+                        static_cast<uint64_t>(tensor.nbytes()) ==
+                            static_cast<uint64_t>(num_experts) * scale_expert_bytes,
+                    "grouped UINT4: ", name,
+                    " must use rhino-ops 135b93fc contiguous RPU FP16 "
+                    "[E,Qblock4,Nblock64,core,4,64] metadata");
+    };
+    check_scale_owner(scale, "scale");
+    check_scale_owner(negative_zero, "negative_zero");
+    KernelId kernel_id;
+    uint64_t grid_x64;
+    // One warp handles the complete gate/up tile of each selected expert.
+    const uint16_t grid_y = indexed_m1 && is_col_parallel ? 8 : 1;
+    if (indexed_m1) {
+        // Same payloads, accumulator and DDR-register roles as grouped W4.
+        // Registers 32/33 point at eight sorted U16 expert IDs in SPM.
+        TORCH_CHECK(!force_acc32 && num_cores == 8 && num_experts == 256 && m_total == 8 &&
+                        (is_col_parallel ? local_n == 128 && local_k == 2048 && group_size == 128
+                                         : local_n == 2048 && local_k == 64 && group_size == 64),
+                    "invalid Qwen4 M1 indexed expert geometry");
+        kernel_id = is_col_parallel ? KernelId::QWEN4_GROUPED_W4A16_M1_GATE_UP
+                                    : KernelId::QWEN4_GROUPED_W4A16_M1_DOWN;
+        if (fixed22)
+            kernel_id = is_col_parallel ? KernelId::R22_QWEN4_Z8_GATE_UP : KernelId::R22_QWEN4_Z8_DOWN;
+        grid_x64 = is_col_parallel ? 1 : 16;
+    } else {
+        auto tile = rpu_select_grouped_parallel_linear_uint4_tile(
+            m_total, num_experts, local_n, local_k, group_size, force_acc32);
+        if (route == GroupedUint4Route::Qwen4Verification) {
+            // Keep the K256 accumulation order of the single-token
+            // TP8 projections while processing all sixteen routed rows.
+            TORCH_CHECK(!force_acc32 && num_cores == 8 && num_experts == 256 && m_total == 16 &&
+                        (is_col_parallel ? local_n == 128 && local_k == 2048 && group_size == 128
+                                         : local_n == 2048 && local_k == 64 && group_size == 64),
+                        "invalid Qwen4 paired verification geometry");
+            tile = is_col_parallel ? std::array<int64_t, 3>{32, 288, 256}
+                                   : std::array<int64_t, 3>{128, 128, 256};
+        }
+        kernel_id = grouped_parallel_linear_kernel_id(
+            rpu_pl_tiling::WeightType::Uint4, force_acc32,
+            rpu_pl_tiling::TilePick{static_cast<int>(tile[0]), static_cast<int>(tile[1]),
+                                   static_cast<int>(tile[2])});
+        grid_x64 = (static_cast<uint64_t>(local_n) + tile[0] - 1) / tile[0];
+    }
+    TORCH_CHECK(grid_x64 <= UINT16_MAX, "grouped UINT4: grid.x must fit u16");
+    const uint16_t grid_x = static_cast<uint16_t>(grid_x64);
+    // Typed staging validates W256 / S,Z num_cores*512 alignment and retains
+    // the exact W/S/Z storage through BUILD/REPLAY. Do not write raw DDR regs.
+    auto register_writer = RpuKernelGraph::active().stage_kernel_ddr_registers(
+        kernel_id, {
+            {{GraphDdrRegisterRole::PackedUint4ModelWeight, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, packed_weight},
+            {{GraphDdrRegisterRole::PerGroupScale, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, scale},
+            {{GraphDdrRegisterRole::NegativeZeroPoint, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 22, 23}, negative_zero},
+        });
+    rpu_ddr_flush(packed_weight.data_ptr());
+    rpu_ddr_flush(scale.data_ptr());
+    rpu_ddr_flush(negative_zero.data_ptr());
+    Kernel_t* kernel = GET_KERNEL(kernel_id);
+    TORCH_CHECK(kernel != nullptr, "grouped UINT4: required generated kernel is missing");
+    kernel->reset_regs();
+    rpu_pl_tiling::set_parallel_linear_w4_group_regs(*kernel, {
+        {input_spm_addr, 0, output_spm_addr, 0,
+         static_cast<uint32_t>(m_total), static_cast<uint32_t>(local_n),
+         static_cast<uint32_t>(local_k), 0, static_cast<uint16_t>(num_cores),
+         // All eight indexed gate/up experts read the same token.
+         indexed_m1 && is_col_parallel ? 0u : static_cast<uint32_t>(local_k * 2),
+         static_cast<uint32_t>(local_n * 2),
+         0, static_cast<uint16_t>(is_col_parallel), 8},
+        static_cast<uint16_t>(group_size), static_cast<uint16_t>(local_k / group_size),
+        scale_group_block_bytes, 0, true});
+    kernel->set_regs(30, static_cast<uint16_t>(num_experts));
+    set_reg_u32(kernel, 32, m_sizes_spm_addr);
+    set_reg_u32(kernel, 34, weight_expert_bytes / 256);
+    set_reg_u32(kernel, 36, scale_expert_bytes / 256);
+    set_reg_u32(kernel, 38, scale_expert_bytes / 256);
+    kernel->set_regs(64, grid_x);
+    kernel->set_regs(65, grid_y);
+    kernel->set_regs(66, static_cast<uint16_t>(1));
+    register_writer.write(*kernel);
+    auto* queue = GET_QUEUE(num_cores);
+    queue->set_broadcast_mode(true);
+    std::vector<uint8_t> cores;
+    for (int i = 0; i < num_cores; ++i) cores.push_back(static_cast<uint8_t>(i));
+    queue->enqueu_kernel(*kernel, {grid_x, grid_y, 1}, cores);
+}
+
+std::array<int64_t, 3> rpu_select_grouped_parallel_linear_uint4_tile(
+    int64_t m_total, int64_t num_experts, int64_t local_n, int64_t local_k,
+    int64_t group_size, bool force_acc32) {
+    if (group_size != 32 && group_size != 64 && group_size != 128)
+        throw std::invalid_argument("Grouped UINT4 requires group_size 32, 64, or 128");
+    const auto tile = rpu_grouped_tiling::select_uint4(
+        m_total, num_experts, local_n, local_k, static_cast<int>(group_size), force_acc32);
+    return {tile.n, tile.m, tile.k};
+#else // RHINOFORGE_QWEN4_RUNTIME
 std::array<int64_t, 2> rpu_select_grouped_parallel_linear_uint4_tile(
     int64_t m_total, int64_t num_experts, int64_t local_n, int64_t local_k) {
     const auto tile = rpu_grouped_tiling::select_uint4_acc16(
         m_total, num_experts, local_n, local_k);
     return {tile.n, tile.m};
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
@@ -491,6 +776,13 @@ void rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
     bool is_col_parallel,
     int num_cores,
     int64_t group_size,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    int64_t m_total, bool force_acc32) {
+    launch_grouped_uint4(input_spm_addr, packed_weight, m_sizes_spm_addr, scale, negative_zero,
+                         output_spm_addr, local_n, local_k, num_experts, is_col_parallel,
+                         num_cores, group_size, m_total, force_acc32, GroupedUint4Route::Default);
+}
+#else // RHINOFORGE_QWEN4_RUNTIME
     int64_t m_total) {
     // This ABI is generated by GroupedParallelLinearUint4PgrpGenerator; its
     // 135b93fc uses controller-striped Q4/N64 S/Z, distinct from FP8/dense W4
@@ -508,7 +800,35 @@ void rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
     TORCH_CHECK((group_size == 32 || group_size == 64 || group_size == 128) &&
                     local_k % group_size == 0,
                 "grouped UINT4: group_size must be 32/64/128 and divide local_k");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void r22_launch_fixed_expert(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t sorted_ids,
+    const at::Tensor& scale, const at::Tensor& zero, uint32_t output_spm_addr,
+    bool gate_up) {
+    launch_grouped_uint4(input_spm_addr, weight, sorted_ids, scale, zero, output_spm_addr,
+                         gate_up ? 128 : 2048, gate_up ? 2048 : 64, 256, gate_up, 8,
+                         gate_up ? 128 : 64, 8, false, GroupedUint4Route::Qwen4Indexed, true);
+}
+
+void rpu_launch_qwen4_m1_indexed_uint4_spm_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t sorted_ids,
+    const at::Tensor& scale, const at::Tensor& zero, uint32_t output_spm_addr,
+    bool gate_up) {
+    launch_grouped_uint4(input_spm_addr, weight, sorted_ids, scale, zero, output_spm_addr,
+                         gate_up ? 128 : 2048, gate_up ? 2048 : 64, 256, gate_up, 8,
+                         gate_up ? 128 : 64, 8, false, GroupedUint4Route::Qwen4Indexed);
+}
+
+void rpu_launch_qwen4_verify_pair_uint4_spm_kernel(
+    uint32_t input_spm_addr, const at::Tensor& weight, uint32_t counts,
+    const at::Tensor& scale, const at::Tensor& zero, uint32_t output_spm_addr,
+    bool gate_up) {
+    launch_grouped_uint4(input_spm_addr, weight, counts, scale, zero, output_spm_addr,
+                         gate_up ? 128 : 2048, gate_up ? 2048 : 64, 256, gate_up, 8,
+                         gate_up ? 128 : 64, 16, false, GroupedUint4Route::Qwen4Verification);
+#else // RHINOFORGE_QWEN4_RUNTIME
     const uint64_t global_n = static_cast<uint64_t>(local_n) *
                               (is_col_parallel ? num_cores : 1);
     const uint64_t global_k = static_cast<uint64_t>(local_k) *
@@ -605,6 +925,7 @@ void rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
     std::vector<uint8_t> cores;
     for (int i = 0; i < num_cores; ++i) cores.push_back(static_cast<uint8_t>(i));
     queue->enqueu_kernel(*kernel, {grid_x, 1, 1}, cores);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Conformance-only wrapper. It returns each core's local output (column shard
@@ -641,8 +962,25 @@ at::Tensor rpu_grouped_parallel_linear_test(
                 "grouped_parallel_linear_test: m_sizes must be contiguous int16 "
                 "device [group]");
     const int64_t group = m_sizes.numel();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(group > 0 && group <= rpu_grouped_device_m::kMaxGroups,
+                "grouped_parallel_linear_test: experts must be in [1,32768]");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t m = input_per_core.size(1);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(m > 0 && m <= UINT16_MAX,
+                "grouped_parallel_linear_test: packed assignment rows must be in [1,65535]");
+    const auto counts_cpu = m_sizes.cpu();
+    int64_t count_sum = 0;
+    for (int64_t i = 0; i < group; ++i) {
+        const int16_t count = counts_cpu.data_ptr<int16_t>()[i];
+        TORCH_CHECK(count >= 0, "grouped_parallel_linear_test: negative expert row count");
+        count_sum += count;
+    }
+    TORCH_CHECK(count_sum == m, "grouped_parallel_linear_test: sum(m_sizes) must equal M");
+#else // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(m > 0, "grouped_parallel_linear_test: M must be positive");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     if (bias_per_core.has_value() && bias_per_core->defined()) {
         TORCH_CHECK(bias_per_core->device().type() == at::kPrivateUse1 &&
@@ -655,11 +993,38 @@ at::Tensor rpu_grouped_parallel_linear_test(
                     "fp16 device [num_cores,local_n]");
     }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Conformance setup mirrors cold installation. The allocator guarantees
+    // 32-byte alignment, but shifted DDR operands need a 256-byte base.
+    const auto aligned_test_owner = [](const at::Tensor& source) {
+        const uint64_t address = RpuGetDevAddr(source.data_ptr());
+        TORCH_CHECK(address != 0, "grouped_parallel_linear_test: missing device address");
+        if (address % 256 == 0) return source;
+        const int64_t element_bytes = source.element_size();
+        auto backing = at::empty({source.numel() + 256 / element_bytes}, source.options());
+        const uint64_t base = RpuGetDevAddr(backing.data_ptr());
+        TORCH_CHECK(base != 0, "grouped_parallel_linear_test: missing aligned backing");
+        const int64_t offset = (256 - base % 256) % 256;
+        auto owner = backing.narrow(0, offset / element_bytes, source.numel()).view(source.sizes());
+        owner.copy_(source);
+        return owner;
+    };
+    const auto weight_run = aligned_test_owner(packed_weight);
+    c10::optional<at::Tensor> scale_run = scale;
+    if (scale && scale->defined()) scale_run = aligned_test_owner(*scale);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
     if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
     const int64_t input_bytes = m * local_k * sizeof(c10::Half);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Grouped kernels read expert counts in vectors of 16. Initialize its masked tail
+    // as well as satisfying the immediate DMA's 16-byte granularity.
+    const int64_t m_sizes_dma_elements = ((group + 15) / 16) * 16;
+#else // RHINOFORGE_QWEN4_RUNTIME
     // The immediate DDR->SPM DMA accepts 16-byte multiples only.  Kernels
     // still consume exactly `group` entries; the padded tail is transport-only.
     const int64_t m_sizes_dma_elements = ((group + 7) / 8) * 8;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t m_sizes_bytes = m_sizes_dma_elements * sizeof(int16_t);
     const int64_t output_bytes = m * local_n * sizeof(c10::Half);
     const int64_t bias_bytes = local_n * sizeof(c10::Half);
@@ -699,9 +1064,17 @@ at::Tensor rpu_grouped_parallel_linear_test(
         }
 
         rpu_launch_grouped_parallel_linear_spm_kernel(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            input_addr, weight_run, m_sizes_addr, scale_run, output_addr,
+#else // RHINOFORGE_QWEN4_RUNTIME
             input_addr, packed_weight, m_sizes_addr, scale, output_addr,
+#endif // RHINOFORGE_QWEN4_RUNTIME
             launch_bias_addr, local_n, local_k, group, is_col_parallel,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            static_cast<int>(num_cores), m, weight_dtype_mode, linear_acc32);
+#else // RHINOFORGE_QWEN4_RUNTIME
             static_cast<int>(num_cores), weight_dtype_mode, linear_acc32);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
         auto output = at::empty({num_cores, m, local_n}, input_per_core.options());
         rpu_launch_spm_scatter_ddr_dma_immediate(
@@ -716,6 +1089,11 @@ at::Tensor rpu_grouped_parallel_linear_test(
 }
 
 bool rpu_lingbot2_routed_col_available(bool w8) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // These current-ABI specializations own a complete N64 expert stripe;
+    // their per-precision schedules do not use the ordinary dense selector.
+    return KernelCache::instance().has_loaded(w8
+#else // RHINOFORGE_QWEN4_RUNTIME
     // This bounded wrapper uses the same standard N32/K128 MAC tiling as the
     // original dense projection. Do not pin a stale tile if that table changes.
     const auto routed = rpu_pl_tiling::select_tile_acc16(51, 64, 768, !w8);
@@ -724,6 +1102,7 @@ bool rpu_lingbot2_routed_col_available(bool w8) {
     return routed.n_tile == 32 && routed.m_tile == expected_m_tile &&
         dense.n_tile == 32 && dense.m_tile == expected_m_tile &&
         KernelCache::instance().has_loaded(w8
+#endif // RHINOFORGE_QWEN4_RUNTIME
             ? KernelId::LINGBOT2_ROUTED_COL_W8_M592N32
             : KernelId::LINGBOT2_ROUTED_COL_FP16_M608N32);
 }
@@ -761,8 +1140,12 @@ void rpu_launch_lingbot2_routed_col_spm_kernel(
                     "lingbot2_routed_col: FP16 does not consume scales");
     }
     TORCH_CHECK(rpu_lingbot2_routed_col_available(w8),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "lingbot2_routed_col: current precision payload is unavailable");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "lingbot2_routed_col: selected optional MAIN payload or "
                 "standard N32 tile is unavailable; select dense at cold binding");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(SPM_ALLOC.is_initialized(),
                 "lingbot2_routed_col: SPM allocator is not initialized");
     const uint32_t base = SPM_ALLOC.addr(0, 0);
@@ -805,7 +1188,11 @@ void rpu_launch_lingbot2_routed_col_spm_kernel(
             GraphDdrRegisterAbi{
                 GraphDdrRegisterRole::PerChannelScale,
                 GraphDdrRegisterAccess::Read,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, scale});
+#else // RHINOFORGE_QWEN4_RUNTIME
                 GraphDdrRegisterEncoding::DevAddrShift8LoHi, 22, 23}, scale});
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     auto register_writer = RpuKernelGraph::active().stage_kernel_ddr_registers(
         kernel_id, std::move(ddr_operands));
@@ -815,6 +1202,28 @@ void rpu_launch_lingbot2_routed_col_spm_kernel(
     TORCH_CHECK(kernel != nullptr, "lingbot2_routed_col: loaded payload is missing");
     kernel->reset_regs();
     set_reg_u32(kernel, 0, input_spm_addr);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    set_reg_u32(kernel, 4, output_spm_addr);
+    set_reg_u32(kernel, 6, 0);
+  kernel->set_regs(8, uint16_t{1});
+    kernel->set_regs(9, static_cast<uint16_t>(rows));
+    set_reg_u32(kernel, 10, static_cast<uint32_t>(output_n));
+    kernel->set_regs(12, static_cast<uint16_t>(local_k));
+    kernel->set_regs(13, static_cast<uint16_t>(local_k / 16));
+  kernel->set_regs(14, uint16_t{0});
+    kernel->set_regs(15, static_cast<uint16_t>(num_cores));
+    set_reg_u32(kernel, 16, static_cast<uint32_t>(local_k * 2));
+    set_reg_u32(kernel, 18, static_cast<uint32_t>(output_n * 2));
+    if (!w8) set_reg_u32(kernel, 20, 0);
+    set_reg_u32(kernel, 22, 0);
+    set_reg_u32(kernel, 24, 0);
+  kernel->set_regs(26, uint16_t{2});
+    kernel->set_regs(27, static_cast<uint16_t>(w8 ? 1 : 2));
+    set_reg_u32(kernel, 28, 0);
+    set_reg_u32(kernel, 48, counts_spm_addr);
+    const uint16_t grid_x = w8 ? 2 : 1;
+    kernel->set_regs(64, grid_x);
+#else // RHINOFORGE_QWEN4_RUNTIME
     set_reg_u32(kernel, 4, counts_spm_addr);
     set_reg_u32(kernel, 6, output_spm_addr);
     set_reg_u32(kernel, 8, 0);
@@ -831,11 +1240,16 @@ void rpu_launch_lingbot2_routed_col_spm_kernel(
     kernel->set_regs(24, static_cast<uint16_t>(1));
     kernel->set_regs(25, static_cast<uint16_t>(w8 ? 1 : 0));
     kernel->set_regs(64, static_cast<uint16_t>(2));
+#endif // RHINOFORGE_QWEN4_RUNTIME
     kernel->set_regs(65, static_cast<uint16_t>(1));
     kernel->set_regs(66, static_cast<uint16_t>(experts));
     register_writer.write(*kernel);
     auto* queue = GET_QUEUE(num_cores);
     queue->set_broadcast_mode(true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    queue->enqueu_kernel(*kernel, {grid_x, 1, static_cast<uint16_t>(experts)},
+#else // RHINOFORGE_QWEN4_RUNTIME
     queue->enqueu_kernel(*kernel, {2, 1, static_cast<uint16_t>(experts)},
+#endif // RHINOFORGE_QWEN4_RUNTIME
                         {0, 1, 2, 3, 4, 5, 6, 7});
 }

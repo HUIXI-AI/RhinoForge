@@ -271,7 +271,11 @@ void validate_ddr_register_operand(
 
 void validate_ddr_register_device_address(uint64_t dev_addr) {
     TORCH_CHECK(dev_addr != 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "typed DDR-register operand has no RPU device address");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "typed DDR-register operand has no device address");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK((dev_addr & UINT64_C(0xff)) == 0,
                 "typed DDR-register device address must be 256-byte aligned; "
                 "got 0x", std::hex, dev_addr, std::dec);
@@ -369,19 +373,111 @@ GraphDdrRegisterOccurrence snapshot_operand(
         const_cast<void*>(occurrence.data_ptr));
     validate_ddr_register_device_address(occurrence.dev_addr);
     validate_grouped_uint4_metadata_address(spec, occurrence.dev_addr);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    occurrence.is_contiguous = spec.tensor.is_contiguous();
+    occurrence.allow_subrange_rebind = spec.allow_subrange_rebind;
+    if (spec.allow_subrange_rebind) {
+        TORCH_CHECK(
+            (spec.abi.role == GraphDdrRegisterRole::KeyCache ||
+             spec.abi.role == GraphDdrRegisterRole::ValueCache) &&
+                spec.abi.access == GraphDdrRegisterAccess::Read,
+            "subrange rebinding is restricted to read-only KeyCache/ValueCache operands");
+        occurrence.storage_dev_addr = rhino_lkn::RpuGetDevAddr(
+            const_cast<void*>(occurrence.storage_data_ptr));
+        validate_ddr_register_device_address(occurrence.storage_dev_addr);
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return occurrence;
 }
 
 void check_same_occurrence(const GraphDdrRegisterOccurrence& built,
                            const GraphDdrRegisterOccurrence& live,
                            const char* context) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (!built.allow_subrange_rebind && !live.allow_subrange_rebind) {
+        TORCH_CHECK(
+            built.abi == live.abi &&
+                built.tensor_impl == live.tensor_impl &&
+                built.storage_impl == live.storage_impl &&
+                built.data_ptr == live.data_ptr &&
+                built.storage_data_ptr == live.storage_data_ptr &&
+                built.dtype == live.dtype && built.device == live.device &&
+                built.layout == live.layout && built.sizes == live.sizes &&
+                built.strides == live.strides &&
+                built.storage_offset == live.storage_offset &&
+                built.tensor_nbytes == live.tensor_nbytes &&
+                built.storage_nbytes == live.storage_nbytes &&
+                built.dev_addr == live.dev_addr &&
+                built.tensor_topology_id == live.tensor_topology_id &&
+                built.storage_owner.unsafeGetStorageImpl() ==
+                    built.storage_impl,
+            context,
+            ": TensorImpl/StorageImpl/data/layout/address provenance drifted");
+        return;
+    }
+
+    bool dims_match = built.sizes.size() == 7 && live.sizes.size() == 7 &&
+        built.sizes[0] == 1 && live.sizes[0] == 1 &&
+        built.sizes[1] > 0 && live.sizes[1] > 0;
+    if (dims_match) {
+        for (size_t i = 2; i < built.sizes.size(); ++i) {
+            if (built.sizes[i] != live.sizes[i]) {
+                dims_match = false;
+                break;
+            }
+        }
+    }
+    const size_t elem_bytes = (live.dtype == at::kHalf) ? size_t{2} : size_t{0};
+    bool range_ok = false;
+    if (dims_match && elem_bytes > 0 &&
+        live.strides.size() == 7 && live.strides[1] > 0 &&
+        live.storage_offset >= 0 &&
+        (live.storage_offset % live.strides[1]) == 0) {
+        const uint64_t offset_elems = static_cast<uint64_t>(live.storage_offset);
+        if (offset_elems <= std::numeric_limits<uint64_t>::max() / elem_bytes) {
+            const uint64_t offset_bytes = offset_elems * elem_bytes;
+            if (offset_bytes <= built.storage_nbytes &&
+                live.tensor_nbytes <= built.storage_nbytes - offset_bytes &&
+                live.data_ptr ==
+                    static_cast<const uint8_t*>(built.storage_data_ptr) + offset_bytes &&
+                built.storage_dev_addr != 0 &&
+                offset_bytes <= std::numeric_limits<uint64_t>::max() - built.storage_dev_addr &&
+                live.dev_addr == built.storage_dev_addr + offset_bytes) {
+                range_ok = true;
+            }
+        }
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        built.allow_subrange_rebind && live.allow_subrange_rebind &&
+            built.abi == live.abi &&
+            (built.abi.role == GraphDdrRegisterRole::KeyCache ||
+             built.abi.role == GraphDdrRegisterRole::ValueCache) &&
+            built.abi.access == GraphDdrRegisterAccess::Read &&
+            static_cast<bool>(built.storage_owner) &&
+            static_cast<bool>(live.storage_owner) &&
+            built.storage_owner.unsafeGetStorageImpl() == built.storage_impl &&
+            live.storage_owner.unsafeGetStorageImpl() == live.storage_impl &&
+#else // RHINOFORGE_QWEN4_RUNTIME
         built.abi == live.abi &&
             built.tensor_impl == live.tensor_impl &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
             built.storage_impl == live.storage_impl &&
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
             built.data_ptr == live.data_ptr &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
             built.storage_data_ptr == live.storage_data_ptr &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            built.storage_nbytes == live.storage_nbytes &&
+            built.storage_dev_addr == live.storage_dev_addr &&
+#endif // RHINOFORGE_QWEN4_RUNTIME
             built.dtype == live.dtype && built.device == live.device &&
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            built.layout == live.layout && built.strides == live.strides &&
+            built.is_contiguous && live.is_contiguous &&
+            dims_match && range_ok,
+#else // RHINOFORGE_QWEN4_RUNTIME
             built.layout == live.layout && built.sizes == live.sizes &&
             built.strides == live.strides &&
             built.storage_offset == live.storage_offset &&
@@ -391,8 +487,13 @@ void check_same_occurrence(const GraphDdrRegisterOccurrence& built,
             built.tensor_topology_id == live.tensor_topology_id &&
             built.storage_owner.unsafeGetStorageImpl() ==
                 built.storage_impl,
+#endif // RHINOFORGE_QWEN4_RUNTIME
         context,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        ": bounded KV-cache subrange provenance drifted");
+#else // RHINOFORGE_QWEN4_RUNTIME
         ": TensorImpl/StorageImpl/data/layout/address provenance drifted");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void check_same_retained_owner_snapshot(
@@ -816,7 +917,11 @@ RpuKernelGraph::snapshot_kernel_register_outer_fast_tensor(
     snapshot.dev_addr = rhino_lkn::RpuGetDevAddr(
         const_cast<void*>(snapshot.data_ptr));
     TORCH_CHECK(snapshot.dev_addr != 0,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "outer fast replay tensor owner has no RPU device address");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "outer fast replay tensor owner has no device address");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return snapshot;
 }
 

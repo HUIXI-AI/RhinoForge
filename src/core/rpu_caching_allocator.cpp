@@ -6,19 +6,34 @@
 #include "rpu_ops.h"
 #include "rpu_dma_endpoint.h"
 #include "rpu_spm_allocator.h"
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "graph/graph_async_end.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include <algorithm>
 #include <cassert>
 #include <condition_variable>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <cstdlib>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <iostream>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <memory>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <mutex>
 #include <stdexcept>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <thread>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <unordered_map>
 #include <vector>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <unistd.h>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 namespace {
 
@@ -363,7 +378,11 @@ uint64_t rpu_register_ddr_dma_logical_allocation(
 
 bool rpu_unregister_ddr_dma_logical_allocation(
         void* cpu_base, uint64_t allocation_id) noexcept {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (cpu_base == nullptr || rpu_graph_async_end_unconfirmed()) return false;
+#else // RHINOFORGE_QWEN4_RUNTIME
     if (cpu_base == nullptr) return false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     try {
         const uintptr_t cpu_address = reinterpret_cast<uintptr_t>(cpu_base);
         std::unique_lock<std::mutex> lock(g_managed_ddr_mutex);
@@ -381,8 +400,15 @@ bool rpu_unregister_ddr_dma_logical_allocation(
         // submission lease has retired; only then may a direct allocation be
         // freed or a caching block become reusable at the same address.
         g_managed_ddr_lease_cv.wait(lock, [] {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            return g_active_ddr_submission_leases == 0 || rpu_graph_async_end_unconfirmed();
+#else // RHINOFORGE_QWEN4_RUNTIME
             return g_active_ddr_submission_leases == 0;
+#endif // RHINOFORGE_QWEN4_RUNTIME
         });
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        if (rpu_graph_async_end_unconfirmed()) return false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
         // The condition-variable wait released the mutex. Revalidate all three
         // indexes before erasing so teardown remains transactional even if an
@@ -428,17 +454,85 @@ void rpu_register_ddr_dma_allocation(void* cpu_base, size_t bytes) {
 
 void rpu_unregister_ddr_dma_allocation(void* cpu_base) {
     if (cpu_base == nullptr) return;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (!rpu_unregister_ddr_dma_logical_allocation(cpu_base, /*allocation_id=*/0) &&
+        rpu_graph_async_end_unconfirmed()) return;
+#else // RHINOFORGE_QWEN4_RUNTIME
     (void)rpu_unregister_ddr_dma_logical_allocation(
         cpu_base, /*allocation_id=*/0);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     rpu_unregister_ddr_dma_segment(cpu_base);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+}
+
+// Async replay end (graph/graph_async_end.h): an RPU free issued while a Graph
+// submission is in flight keeps its memory until the wait drains it, so no
+// address the device may still read or write is reused.
+namespace {
+
+std::mutex g_async_end_deferred_free_mutex;
+std::vector<std::pair<void*, bool>> g_async_end_deferred_frees;  // (ptr, caching)
+
+}  // namespace
+
+bool rpu_graph_async_end_defer_free(void* ptr, bool caching) noexcept {
+    // The wait publishes quarantine before clearing pending. Sample in the reverse order.
+    if (!rpu_graph_async_end_pending()) return rpu_graph_async_end_unconfirmed();
+    if (rpu_graph_async_end_unconfirmed()) return true;
+    try {
+        std::lock_guard<std::mutex> lock(g_async_end_deferred_free_mutex);
+        // Recheck under the list lock: the wait clears the pending flag before
+        // it takes this lock to drain, so a free queued here is never lost.
+        if (!rpu_graph_async_end_pending()) return rpu_graph_async_end_unconfirmed();
+        if (rpu_graph_async_end_unconfirmed()) return true;
+        g_async_end_deferred_frees.emplace_back(ptr, caching);
+        return true;
+    } catch (...) {
+        // Same quarantine as an unregister failure: leak, never reuse early.
+        std::cerr << "[RPU] async replay end: deferred free bookkeeping failed; "
+                  << "quarantining " << ptr << "\n";
+        return true;
+    }
+}
+
+void rpu_graph_async_end_drain_deferred_frees() noexcept {
+    std::vector<std::pair<void*, bool>> frees;
+    {
+        std::lock_guard<std::mutex> lock(g_async_end_deferred_free_mutex);
+        frees.swap(g_async_end_deferred_frees);
+    }
+    for (const auto& [ptr, caching] : frees) {
+        if (caching) {
+            try {
+                rpu::RPUCachingAllocator::get().free(ptr);
+            } catch (...) {
+                std::cerr << "[RPU] async replay end: deferred caching free "
+                          << "failed for " << ptr << "\n";
+            }
+        } else {
+            rpu_free_registered_ddr(ptr);
+        }
+    }
+}
+
+void rpu_graph_async_end_quarantine_deferred_frees() noexcept {
+    std::lock_guard<std::mutex> lock(g_async_end_deferred_free_mutex);
+    g_async_end_deferred_frees.clear();
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_free_registered_ddr(void* cpu_base) noexcept {
     if (cpu_base == nullptr) return;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (rpu_graph_async_end_defer_free(cpu_base, /*caching=*/false)) return;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     try {
         // Registry identity is local process state and remains valid after the
         // SDK manager has shut down, so retire it for every late deleter.
         rpu_unregister_ddr_dma_allocation(cpu_base);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        if (rpu_graph_async_end_unconfirmed()) return;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     } catch (...) {
         // Never free a physical segment whose registry teardown failed: it may
         // still contain a live logical allocation. Tensor deleters cannot
@@ -1038,8 +1132,194 @@ void* RPUCachingAllocator::malloc(size_t orig_size) {
     return block->ptr;
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+bool RPUCachingAllocator::allocate_segment_batch(
+        const std::vector<size_t>& orig_sizes,
+        size_t max_segment_bytes,
+        SegmentBatchReservation* out) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+
+    if (shutdown_called_) {
+        throw std::runtime_error("RPU caching allocator is shut down");
+    }
+    TORCH_CHECK(out != nullptr,
+                "allocate_segment_batch: output reservation cannot be null");
+    out->ptrs.assign(orig_sizes.size(), nullptr);
+    out->segments.clear();
+
+    size_t cap = max_segment_bytes == 0
+        ? kDefaultSnapshotSegmentBytes
+        : max_segment_bytes;
+    cap = std::clamp(cap, kMinSnapshotSegmentBytes, kMaxSnapshotSegmentBytes);
+    cap = (cap / kRoundLarge) * kRoundLarge;
+    if (cap < kMinSnapshotSegmentBytes) {
+        cap = kMinSnapshotSegmentBytes;
+    }
+
+    std::vector<size_t> nonempty_indices;
+    std::vector<size_t> block_sizes;
+    nonempty_indices.reserve(orig_sizes.size());
+    block_sizes.reserve(orig_sizes.size());
+    for (size_t i = 0; i < orig_sizes.size(); ++i) {
+        if (orig_sizes[i] == 0) {
+            continue;
+        }
+        const size_t rounded = round_size(orig_sizes[i]);
+        if (rounded > kMaxSnapshotSegmentBytes) {
+            return false;
+        }
+        nonempty_indices.push_back(i);
+        block_sizes.push_back(rounded);
+    }
+    if (nonempty_indices.empty()) {
+        return true;
+    }
+
+    std::vector<void*> committed_ptrs;
+    committed_ptrs.reserve(nonempty_indices.size());
+    auto rollback_committed = [&]() {
+        for (void* p : committed_ptrs) {
+            free(p);
+        }
+        release_blocks(large_blocks_);
+        out->ptrs.assign(orig_sizes.size(), nullptr);
+        out->segments.clear();
+    };
+
+    size_t g_begin = 0;
+    while (g_begin < nonempty_indices.size()) {
+        size_t used_bytes = block_sizes[g_begin];
+        size_t g_end = g_begin + 1;
+        while (g_end < nonempty_indices.size() &&
+               used_bytes <= cap &&
+               block_sizes[g_end] <= cap - used_bytes) {
+            used_bytes += block_sizes[g_end];
+            ++g_end;
+        }
+        const size_t seg_alloc_bytes = std::max(
+            kRoundLarge,
+            kRoundLarge * ((used_bytes + kRoundLarge - 1) / kRoundLarge));
+        if (seg_alloc_bytes > kMaxSnapshotSegmentBytes) {
+            rollback_committed();
+            return false;
+        }
+
+        void* seg_ptr = rhino_lkn::RpuDdrAlloc(seg_alloc_bytes);
+        if (!seg_ptr) {
+            stats_.num_alloc_retries++;
+            emptyCache();
+            seg_ptr = rhino_lkn::RpuDdrAlloc(seg_alloc_bytes);
+            if (!seg_ptr) {
+                stats_.num_ooms++;
+                rollback_committed();
+                return false;
+            }
+        }
+        if (reinterpret_cast<uintptr_t>(seg_ptr) % kAlignment != 0) {
+            if (log_at(1)) {
+                std::cerr << "[RPUCachingAllocator] Error: RpuDdrAlloc returned unaligned pointer "
+                          << seg_ptr << std::endl;
+            }
+            rhino_lkn::RpuDdrFree(seg_ptr);
+            stats_.num_ooms++;
+            rollback_committed();
+            return false;
+        }
+
+        try {
+            rpu_register_ddr_dma_segment(seg_ptr, seg_alloc_bytes);
+        } catch (...) {
+            ::rhino_lkn::RpuDdrFree(seg_ptr);
+            rollback_committed();
+            throw;
+        }
+
+        const size_t count_in_seg = g_end - g_begin;
+        const size_t rem = seg_alloc_bytes - used_bytes;
+        std::vector<std::unique_ptr<Block>> pending_blocks;
+        std::unique_ptr<Block> pending_tail;
+        try {
+            pending_blocks.reserve(count_in_seg);
+            char* cursor = static_cast<char*>(seg_ptr);
+            for (size_t k = g_begin; k < g_end; ++k) {
+                pending_blocks.push_back(
+                    std::make_unique<Block>(cursor, block_sizes[k], &large_blocks_));
+                cursor += block_sizes[k];
+            }
+            if (rem > 0) {
+                pending_tail = std::make_unique<Block>(cursor, rem, &large_blocks_);
+            }
+        } catch (...) {
+            rpu_unregister_ddr_dma_segment(seg_ptr);
+            ::rhino_lkn::RpuDdrFree(seg_ptr);
+            rollback_committed();
+            throw;
+        }
+
+        total_allocated_memory_ += seg_alloc_bytes;
+        stats_.reserved_bytes.increase(seg_alloc_bytes);
+        stats_.segment.increase(1);
+        stats_.num_device_alloc++;
+
+        Block* prev_block = nullptr;
+        std::vector<Block*> seg_blocks;
+        seg_blocks.reserve(count_in_seg);
+        for (size_t j = 0; j < count_in_seg; ++j) {
+            const size_t orig_idx = nonempty_indices[g_begin + j];
+            Block* b = pending_blocks[j].release();
+            b->prev = prev_block;
+            if (prev_block) {
+                prev_block->next = b;
+            }
+            prev_block = b;
+            b->allocated = true;
+            b->requested_size = orig_sizes[orig_idx];
+            active_blocks_.insert(b);
+            ptr_to_block_[b->ptr] = b;
+            stats_.allocation.increase(1);
+            stats_.allocated_bytes.increase(b->size);
+            stats_.active_bytes.increase(b->size);
+            seg_blocks.push_back(b);
+            committed_ptrs.push_back(b->ptr);
+            out->ptrs[orig_idx] = b->ptr;
+        }
+        if (pending_tail) {
+            Block* tail = pending_tail.release();
+            tail->prev = prev_block;
+            if (prev_block) {
+                prev_block->next = tail;
+            }
+            large_blocks_.insert(tail);
+            stats_.inactive_split_bytes.increase(rem);
+        }
+
+        try {
+            for (size_t j = 0; j < count_in_seg; ++j) {
+                const size_t orig_idx = nonempty_indices[g_begin + j];
+                Block* b = seg_blocks[j];
+                b->allocation_id = rpu_register_ddr_dma_logical_allocation(
+                    b->ptr, orig_sizes[orig_idx]);
+            }
+        } catch (...) {
+            rollback_committed();
+            throw;
+        }
+
+        out->segments.push_back({seg_ptr, used_bytes, seg_alloc_bytes});
+        g_begin = g_end;
+    }
+
+    return true;
+}
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void RPUCachingAllocator::free(void* ptr) {
     if (!ptr) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        return;
+    }
+    if (rpu_graph_async_end_defer_free(ptr, /*caching=*/true)) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
         return;
     }
 
@@ -1243,7 +1523,13 @@ void RPUCachingAllocator::release_blocks(BlockPool& pool) {
 }
 
 void RPUCachingAllocator::emptyCache() {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (rpu_graph_async_end_unconfirmed()) return;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (rpu_graph_async_end_unconfirmed()) return;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Release all blocks in size-class lists
     for (size_t i = 0; i < kNumSizeClasses; i++) {
@@ -1437,4 +1723,39 @@ void reset_accumulated_memory_stats() {
     RPUCachingAllocator::get().resetAccumulatedStats();
 }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+int resolve_rpubin_io_threads(
+        int64_t requested_threads,
+        size_t total_bytes,
+        long online_cpus) {
+    long cpus = online_cpus > 0 ? online_cpus : ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus <= 0) {
+        cpus = static_cast<long>(std::thread::hardware_concurrency());
+    }
+    if (cpus <= 1) {
+        return 1;
+    }
+    int cap = static_cast<int>(std::min<long>(cpus, 8));
+    if (requested_threads > 0) {
+        const int clamped_req = static_cast<int>(
+            std::min<int64_t>(requested_threads, 64));
+        return std::max(1, std::min(clamped_req, cap));
+    }
+    const char* omp_env = std::getenv("OMP_NUM_THREADS");
+    if (omp_env != nullptr && *omp_env != '\0') {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(omp_env, &end, 10);
+        if (end != omp_env && parsed > 0) {
+            cap = std::min<int>(
+                cap, static_cast<int>(std::min<unsigned long>(parsed, 64UL)));
+        }
+    }
+    constexpr size_t kMinParallelIoBytes = 4ULL * 1024 * 1024;
+    if (total_bytes > 0 && total_bytes < kMinParallelIoBytes) {
+        return 1;
+    }
+    return std::max(1, cap);
+}
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
 } // namespace rpu

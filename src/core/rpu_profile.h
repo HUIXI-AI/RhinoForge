@@ -225,8 +225,10 @@ struct HwPerfConfig {
 };
 
 HwPerfConfig rpu_hw_perf_snapshot();
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 bool rpu_hw_perf_runtime_compatible() noexcept;
 bool rpu_hw_perf_enabled_fast() noexcept;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_set_hw_perf_trace(bool enabled,
                            const std::string& output_dir,
                            int64_t max_dumps);

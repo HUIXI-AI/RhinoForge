@@ -526,7 +526,11 @@ at::Tensor rpu_argmax(const at::Tensor &self, c10::optional<int64_t> dim,
                       bool keepdim) {
     // Check device
     TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "rpu_argmax: input must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "rpu_argmax: input must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Convert to FP16 if needed
     at::Tensor input = self;
@@ -688,7 +692,11 @@ at::Tensor rpu_argmin(const at::Tensor &self, c10::optional<int64_t> dim,
                       bool keepdim) {
     // Same logic as argmax, just use argmin kernel
     TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "rpu_argmin: input must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "rpu_argmin: input must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     at::Tensor input = self;
     if (self.scalar_type() != at::ScalarType::Half) {

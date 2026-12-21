@@ -73,11 +73,19 @@ void rpu_launch_cast_uint8_fp16_kernel(uint32_t in_spm_addr,
 at::Tensor rpu_cast_uint8_fp16(const at::Tensor &input)
 {
     RECORD_FUNCTION("rpu::cast_uint8_fp16", {});
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(!graph_dma::active(),
+                "cast_uint8_fp16: eager only; use cast_uint8_fp16_into inside Graph capture");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(input.scalar_type() == at::kByte,
                 "cast_uint8_fp16: input must be uint8, got ", input.scalar_type());
     TORCH_CHECK(input.is_contiguous(), "cast_uint8_fp16: input must be contiguous");
     TORCH_CHECK(input.device().type() == at::kPrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "cast_uint8_fp16: input must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "cast_uint8_fp16: input must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     const int64_t n = input.numel();
     TORCH_CHECK(n > 0, "cast_uint8_fp16: empty input");
@@ -94,6 +102,24 @@ at::Tensor rpu_cast_uint8_fp16(const at::Tensor &input)
     const uint32_t in_spm = SPM_ALLOC.addr(0, in_off);
     const uint32_t out_spm = SPM_ALLOC.addr(0, out_off);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const bool eager_batch = !graph_dma::active();
+    {
+        ScopedEagerAtomicBatch batch(eager_batch, /*num_cores=*/1);
+        // 1. uint8 DDR → SPM (reinterpreted as n/2 fp16 elements so the 16B-aligned
+        //    byte copy records into one atomic batch alongside the cast and writeback).
+        rpu_launch_ddr_broadcast_spm_dma(
+            reinterpret_cast<c10::Half *>(input.data_ptr()), n / 2, in_spm, /*num_cores=*/1);
+        // 2. cast SPM(uint8) → SPM(fp16).
+        rpu_launch_cast_uint8_fp16_kernel(in_spm, out_spm, n);
+        // 3. fp16 SPM → DDR.
+        rpu_launch_spm_copy_ddr_dma(out_spm, out.data_ptr<c10::Half>(), n);
+        if (eager_batch) {
+            batch.submit();
+            rpu_ddr_flush(out.data_ptr<c10::Half>());
+        }
+    }
+#else // RHINOFORGE_QWEN4_RUNTIME
     // 1. uint8 DDR → SPM (immediate: build_batch + enqueu_batch(true) WAITS, so
     //    SPM holds the input before the cast runs). Step 2 direct-launches on
     //    the dedicated PASSTHROUGH kernel queue, isolated from this immediate
@@ -104,6 +130,7 @@ at::Tensor rpu_cast_uint8_fp16(const at::Tensor &input)
     rpu_launch_cast_uint8_fp16_kernel(in_spm, out_spm, n);
     // 3. fp16 SPM → DDR.
     rpu_launch_spm_copy_ddr_dma_immediate(out_spm, out.data_ptr<c10::Half>(), n);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     SPM_ALLOC.reset_temporary();
     return out;
@@ -127,7 +154,11 @@ void rpu_cast_uint8_fp16_into(const at::Tensor &input, at::Tensor &output)
                 "cast_uint8_fp16_into: input and output must be contiguous");
     TORCH_CHECK(input.device().type() == at::kPrivateUse1
                 && output.device().type() == at::kPrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "cast_uint8_fp16_into: input and output must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "cast_uint8_fp16_into: input and output must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t n = input.numel();
     TORCH_CHECK(n > 0 && output.numel() == n,
                 "cast_uint8_fp16_into: numel mismatch (in ", n, " out ", output.numel(), ")");
@@ -139,20 +170,33 @@ void rpu_cast_uint8_fp16_into(const at::Tensor &input, at::Tensor &output)
     const uint32_t in_spm = SPM_ALLOC.addr(0, in_off);
     const uint32_t out_spm = SPM_ALLOC.addr(0, out_off);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const bool eager_batch = !graph_dma::active();
+    {
+        ScopedEagerAtomicBatch batch(eager_batch, /*num_cores=*/1);
+#else // RHINOFORGE_QWEN4_RUNTIME
     if (graph_dma::active()) {
         // Graph path: fixed DMAs record as nodes (replayed in one batch). The uint8
         // input is reinterpreted as n/2 fp16 elements so the fp16 broadcast helper moves
         // exactly n bytes DDR→core-0 SPM (dtype-agnostic byte copy). Coherency: the
         // caller flushes the input buffer via its per-frame upload; the output is
         // consumed on-device by the following GEMM.
+#endif // RHINOFORGE_QWEN4_RUNTIME
         rpu_launch_ddr_broadcast_spm_dma(
             reinterpret_cast<c10::Half *>(input.data_ptr()), n / 2, in_spm, /*num_cores=*/1);
         rpu_launch_cast_uint8_fp16_kernel(in_spm, out_spm, n);
         rpu_launch_spm_copy_ddr_dma(out_spm, output.data_ptr<c10::Half>(), n);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        if (eager_batch) {
+            batch.submit();
+            rpu_ddr_flush(output.data_ptr<c10::Half>());
+        }
+#else // RHINOFORGE_QWEN4_RUNTIME
     } else {
         rpu_launch_ddr_spm_bytes_immediate(input.data_ptr(), n, in_spm);
         rpu_launch_cast_uint8_fp16_kernel(in_spm, out_spm, n);
         rpu_launch_spm_copy_ddr_dma_immediate(out_spm, output.data_ptr<c10::Half>(), n);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     SPM_ALLOC.reset_temporary();

@@ -1,18 +1,23 @@
 # Qwen4 R45 native build profile
 
-This directory isolates the host-side Launch 1.3/operator-ABI-3 implementation
-needed by Qwen4. The default `src/CMakeLists.txt` continues to compile the existing
-Launch 1.2/operator-ABI-1 source set. No default source file includes this tree.
+This directory contains Qwen4-only host code and the Launch 1.3/operator-ABI-3
+tables. Common runtime, Graph and operator implementations live in the existing
+`src/core`, `src/graph` and `src/ops` directories. Their version-dependent paths
+are selected at compile time by `RHINOFORGE_QWEN4_RUNTIME`, defined only on this
+target. The default target retains the Launch 1.2/operator-ABI-1 paths.
 
 Enable this profile with `-DRHINOFORGE_BUILD_QWEN4=ON` in a separate build directory.
-Use the matching SDK package described in [the Qwen4 example](../../../examples/internal/qwen4/README.md).
+Use the matching SDK package described in [the Qwen4 example](../../examples/internal/qwen4/README.md).
 
-`sources.json` lists every compilation unit and local include. Identical files
-reuse the existing public source. ABI-dependent implementations remain here to
-avoid changing layouts, Graph lifecycle or launch parameters for other models.
-CMake assembles only that manifest into its build tree, preserving local include
-resolution. It does not download sources, use a submodule, or inspect a private
-repository. Do not merge this profile's source list into the default target.
+`sources.json` lists every compilation unit and local include. CMake compiles
+the mapped sources directly, without copying a second source tree. Only three
+same-name headers remain versioned here: `rpu_graph_program_contracts.h`,
+`rpu_grouped_linear_tiling.h` and `rpu_linear_tiling.h`. They describe different
+operator layouts and tiling policies; the shared headers select them only for
+Qwen4. All other files here have no counterpart in the default source tree.
+The build does not download sources, use a submodule, or inspect a private
+repository. Keep this profile's source list and dependencies separate from the
+default target.
 
 The host implementations originate from rpu_backend commit
 `484f5769551cd8783b15f20211e84ee948da1083`. The public profile retains the Qwen4

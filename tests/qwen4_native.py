@@ -10,6 +10,24 @@ import tempfile
 import pytest
 
 
+def runtime_source(text, *, qwen4):
+    """Select the build profile before extracting snippets for mock-queue tests."""
+    flag = "RHINOFORGE_QWEN4_RUNTIME"
+    active, parents, lines = True, [], []
+    for line in text.splitlines(keepends=True):
+        if line in (f"#if defined({flag})\n", f"#if !defined({flag})\n"):
+            parents.append(active)
+            active = active and (qwen4 if "!defined" not in line else not qwen4)
+        elif line == f"#else // {flag}\n":
+            active = parents[-1] and not active
+        elif line == f"#endif // {flag}\n":
+            active = parents.pop()
+        elif active:
+            lines.append(line)
+    assert not parents, "Unterminated runtime-profile branch"
+    return "".join(lines)
+
+
 @cache
 def native_root():
     path = os.environ.get("QWEN4_RUNTIME_ROOT")
@@ -23,7 +41,7 @@ def native_root():
     for destination, origin in manifest["files"].items():
         output = root / "src" / destination
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.symlink_to(source / origin)
+        output.write_text(runtime_source((source / origin).read_text(), qwen4=True))
     for name in ("rhinoOpLib_current.ref", "rhinoOpLib_current.ref.kernels"):
         assert (sdk / "ops" / name).is_file(), sdk
         (root / "src" / name).symlink_to(sdk / "ops" / name)

@@ -433,7 +433,11 @@ at::Tensor rpu_rope_2d_test_ddr(
                 && cos.device().type() == at::kPrivateUse1
                 && sin.device().type() == at::kPrivateUse1
                 && position_idx.device().type() == at::kPrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "rope_2d_test_ddr: all inputs must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "rope_2d_test_ddr: all inputs must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     const int64_t num_tokens = input.size(0);
     const int64_t num_heads = input.size(1);
@@ -519,7 +523,11 @@ at::Tensor rpu_rope_2d_test_spm(
                 && cos.device().type() == at::kPrivateUse1
                 && sin.device().type() == at::kPrivateUse1
                 && position_idx.device().type() == at::kPrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "rope_2d_test_spm: all inputs must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "rope_2d_test_spm: all inputs must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     const int64_t num_tokens = input.size(0);
     const int64_t num_heads = input.size(1);

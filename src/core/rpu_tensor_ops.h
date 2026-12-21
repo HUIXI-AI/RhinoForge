@@ -3,7 +3,13 @@
 
 #include <ATen/ATen.h>
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <cstdint>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <optional>
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include <string>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <vector>
 
 // Called exactly once by the pybind composition root before KernelCache init.
@@ -111,3 +117,34 @@ at::Tensor rpu_dropout(
     const at::Tensor& input, double p, bool training);
 std::vector<at::Tensor> rpu_broadcast(
     c10::ArrayRef<at::Tensor> tensors);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+struct RpubinStorageSpec {
+  uint64_t file_offset{0};
+  uint64_t nbytes{0};
+  c10::ScalarType base_dtype{c10::ScalarType::Byte};
+};
+
+struct RpubinTensorSpec {
+  int64_t storage_index{0};
+  c10::ScalarType dtype{c10::ScalarType::Half};
+  std::vector<int64_t> sizes;
+  std::vector<int64_t> strides;
+  int64_t storage_offset{0};
+};
+
+struct RpubinLoadResult {
+  std::vector<at::Tensor> tensors;
+  std::string active_loader;
+  int io_threads{1};
+  int64_t segment_count{0};
+};
+
+RpubinLoadResult rpu_load_rpubin_tensors(
+    const std::string& path,
+    const std::vector<RpubinStorageSpec>& storages,
+    const std::vector<RpubinTensorSpec>& tensors,
+    int64_t max_segment_bytes = 0,
+    int64_t requested_threads = 0,
+    const std::string& loader_mode_override = "");
+#endif // RHINOFORGE_QWEN4_RUNTIME

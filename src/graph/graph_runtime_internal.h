@@ -44,8 +44,13 @@ inline void apply_register_patch_to_kernel(RpuKernelGraph& graph,
 #else
         TORCH_CHECK(
             false,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            "64-bit raw-address RegisterPatch is unavailable with the "
+            "Release launch library");
+#else // RHINOFORGE_QWEN4_RUNTIME
             "64-bit raw-address RegisterPatch is unavailable with "
             "rhino-launch-kernel v1.0.0 Release");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #endif
     default:
         TORCH_CHECK(false,

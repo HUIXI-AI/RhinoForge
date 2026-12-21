@@ -11,6 +11,9 @@
 #pragma once
 
 #include "rpu_ops.h"  // KernelId, KernelCache, QueueCache, g_rpu_ddr_flush_enabled 等
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "rpu_dma_endpoint.h"
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "graph/execution_coordinator.h"
 #include "graph/graph_infra.h"
 #include "rpu_dma_endpoint.h"
@@ -20,7 +23,9 @@
 #include <ATen/core/stack.h>
 #include <c10/core/Storage.h>
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <array>
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <memory>
 #include <optional>
 #include <string>
@@ -231,7 +236,11 @@ private:
 void validate_graph_runtime_policy(const GraphRuntimePolicy& runtime_policy);
 bool prepare_graph_runtime_arenas(const GraphRuntimePolicy& runtime_policy);
 std::shared_ptr<RpuKernelGraph> make_registered_rpu_kernel_graph(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    GraphRuntimePolicy runtime_policy = {}, bool require_single_segment = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     GraphRuntimePolicy runtime_policy = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
 void invalidate_registered_rpu_kernel_graphs();
 
 // Public allocator bindings route through these process-coordinated helpers.
@@ -250,7 +259,11 @@ void process_guarded_spm_alloc_reset_all();
 
 struct QueueLaunchState {
     bool broadcast_mode = true;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool flush_icache = true;
+#else // RHINOFORGE_QWEN4_RUNTIME
     bool flush_icache = false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     bool operator==(const QueueLaunchState& other) const {
         return broadcast_mode == other.broadcast_mode &&
@@ -352,6 +365,9 @@ struct GraphDdrRegisterAbi {
 struct GraphDdrRegisterOperandSpec {
     GraphDdrRegisterAbi abi;
     at::Tensor tensor;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    bool allow_subrange_rebind = false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 struct GraphKernelRegisterRule {
@@ -428,6 +444,11 @@ struct GraphDdrRegisterOccurrence {
     size_t tensor_nbytes = 0;
     size_t storage_nbytes = 0;
     uint64_t dev_addr = 0;  // runtime location: excluded from topology hashes
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint64_t storage_dev_addr = 0;  // runtime location: excluded from topology hashes
+    bool is_contiguous = true;
+    bool allow_subrange_rebind = false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 struct GraphKernelRegisterCensus {
@@ -1116,12 +1137,30 @@ struct Segment {
         std::vector<uint8_t> core_ids;
         uint64_t graph_lifetime_id = 0;
         uint64_t build_generation = 0;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        std::vector<std::pair<size_t, size_t>> prologue_spans;
+#endif // RHINOFORGE_QWEN4_RUNTIME
         size_t start_idx = 0;
         size_t end_idx = 0;
         bool broadcast_mode = false;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        bool flush_icache = true;
+#else // RHINOFORGE_QWEN4_RUNTIME
         bool flush_icache = false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     };
     std::shared_ptr<const PreparedBatchSnapshot> batch_snapshot;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    std::vector<std::pair<size_t, size_t>> prologue_spans;
+
+    template <typename Fn>
+    void for_each_node_index(Fn&& fn) const {
+        for (const auto& [b, e] : prologue_spans) {
+            for (size_t i = b; i < e; ++i) fn(i);
+        }
+        for (size_t i = start_idx; i < end_idx; ++i) fn(i);
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 struct ReplayPlan {
@@ -1239,7 +1278,12 @@ public:
         REPLAYING
     };
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    explicit RpuKernelGraph(GraphRuntimePolicy runtime_policy = {},
+                            bool require_single_segment = false);
+#else // RHINOFORGE_QWEN4_RUNTIME
     explicit RpuKernelGraph(GraphRuntimePolicy runtime_policy = {});
+#endif // RHINOFORGE_QWEN4_RUNTIME
     ~RpuKernelGraph();
     RpuKernelGraph(const RpuKernelGraph&) = delete;
     RpuKernelGraph& operator=(const RpuKernelGraph&) = delete;
@@ -1640,7 +1684,9 @@ public:
     // and raw allocation addresses are outside the public diagnostic surface.
     std::string dump_replay_plan() const;
     std::string dump_tree() const;
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
     std::string dump_resources() const;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     std::string dump_nodes_jsonl() const;
     std::string dump_kernel_args_jsonl() const;
     std::string dump_segments_jsonl() const;
@@ -1653,6 +1699,32 @@ public:
     GraphLocalSpmPool& local_spm_pool() { return local_spm_pool_; }
     // 对称 GlobalSPM 池。rpu_sdpa 等用 GlobalSPM_t 作临时 buffer 的 op 走这条。
     GraphGlobalSpmPool& global_spm_pool() { return global_spm_pool_; }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+    // Mark a clean Temp-SPM-dead node boundary (e.g. between chunks/layers in
+    // DDR_PINGPONG) so resource-budget AUTO-SPLIT prefers cutting here instead
+    // of mid-chunk across live Temporary SPM buffers.
+    void mark_safe_split_boundary();
+
+    // Mark an idempotent preload span [begin_idx, end_idx) recorded near the
+    // start of segment 0 (e.g. forward-constant Temp tables or Persistent
+    // preloads under RPU_CONCURRENT_SAFE_SPM=1) so segments_[1..] re-emit it
+    // atomically at the head of their own hardware batch.
+    void mark_segment_preload_prologue(size_t begin_idx, size_t end_idx);
+    bool has_any_preload_prologue() const noexcept {
+        return !preload_prologue_spans_.empty();
+    }
+    bool has_preload_prologue_covering(size_t begin_idx,
+                                       size_t end_idx) const noexcept {
+        if (begin_idx >= end_idx) return true;
+        for (const auto& [b, e] : preload_prologue_spans_) {
+            if (b <= begin_idx && end_idx <= e) return true;
+        }
+        return false;
+    }
+
+    size_t recorded_node_count() const noexcept { return nodes_.size(); }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // ==================== _to_copy admission ====================
     //
@@ -1737,6 +1809,15 @@ public:
     // 反查:transient_resource_id → device tensor 引用。Tier3Oneshot executor 用它
     // 把 fresh return copy_ 进去并替换 stack slot。
     const at::Tensor& tier3_transient_tensor_at(size_t idx) const;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+    // ==================== dump_resources =====
+    //
+    // 渲染 owner tree 全量内容(每条资源:idx / kind / owner_node_id / ptr /
+    // dev_addr / nbytes / state)。不持有用户 tensor 强引用,只读 ptr/dev_addr
+    // 数值化 + 描述符元数据,跟 dump_replay_plan / dump_tree 同设计。
+    std::string dump_resources() const;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 private:
     friend class RpuKernelGraphContractTestAccess;
@@ -1832,7 +1913,12 @@ private:
     bool has_semantic_spm_producer_yield_marker_nodes() const;
     void verify_semantic_spm_producer_yield_replay_arm(
         const char* operation) const;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Returns the marker scan it compared with the retained flag.
+    bool verify_semantic_spm_producer_yield_end_preflight();
+#else // RHINOFORGE_QWEN4_RUNTIME
     void verify_semantic_spm_producer_yield_end_preflight();
+#endif // RHINOFORGE_QWEN4_RUNTIME
     void verify_composite_fmb_end_preflight() const;
 
     // 取 kernel 的原始入口：PASSTHROUGH 返回共享 kernel；RECORDING 创建私有 kernel；
@@ -1928,9 +2014,20 @@ private:
     // 复用，不由 segment 持有。
     void execute_graph_for_recording();
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // REPLAYING 收尾：按 segment 走 QueueCache::get + build_batch +
+    // enqueu_batch。段间 data nodes 重复执行 (capture_data 已在 REPLAYING
+    // 期覆写过各 data node 的 dst/src)。
+    // async_end: submit the final segment without waiting when it takes the
+    // prepared sync-only path (graph/graph_async_end.h); *async_end_submitted
+    // reports whether that happened.
+    void execute_graph_for_replaying(bool async_end = false,
+                                     bool* async_end_submitted = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
     // Replay entry-owned prepared batches where their fingerprints match;
     // otherwise rebuild. Interleaved data nodes consume current bindings.
     void execute_graph_for_replaying();
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Prepare a segment and snapshot both mutable and fixed DMA bindings.
     // Optional retained slots may fall back when the SDK rejects build_batch.
@@ -1939,8 +2036,20 @@ private:
         RpuDmaSubmissionLease& submission_lease,
         bool retain_replay_state = true);
     struct PreparedQueueSlot;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    struct KernelTokenScan;
+    struct KernelTokenPrescan;
+    // `token_prescan` (replay entry only) carries a first-segment token scan
+    // taken before the async-end wait; the first launch consumes or drops it.
+#endif // RHINOFORGE_QWEN4_RUNTIME
     ::rhino_lkn::Queue_t* launch_segment_for_replay(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        Segment& seg, bool hw_perf_enabled, bool async_end = false,
+        bool* async_end_submitted = nullptr,
+        KernelTokenPrescan* token_prescan = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
         Segment& seg, bool hw_perf_enabled);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     bool capture_segment_kernel_register_tokens(
         const Segment& seg,
         std::vector<std::pair<size_t, uint64_t>>& tokens) const;
@@ -1950,7 +2059,14 @@ private:
     void capture_segment_batch_snapshot(
         Segment& seg, PreparedQueueSlot& slot, bool hw_perf_enabled) noexcept;
     uint32_t launch_segment_sync_only(
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        Segment& seg, PreparedQueueSlot& slot, bool async_end = false,
+        bool* async_end_submitted = nullptr,
+        const KernelTokenScan* prescanned = nullptr,
+        RpuDmaSubmissionLease* extra_lease = nullptr);
+#else // RHINOFORGE_QWEN4_RUNTIME
         Segment& seg, PreparedQueueSlot& slot);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     ::rhino_lkn::Queue_t* ensure_private_queue(size_t queue_slot_idx,
                                               size_t num_cores);
     size_t prepared_queue_slot_index(size_t segment_idx, bool retain);
@@ -1973,6 +2089,11 @@ private:
     // g_rpu_ddr_flush_enabled 为 false 则整体跳过。不 clear 集合,clear 由
     // 调用方控制(便于在 batch 前后各刷一次后再 clear)。
     void flush_boundary_ptrs();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Async replay end: what the two post-execution flushes above would flush
+    // now, deferred to rpu_graph_async_end_wait().
+    std::vector<void*> post_execution_flush_ptrs();
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // 执行单个 data node（Memcpy / Memset）；末尾统一 __sync_synchronize()。
     // 三条 execute_graph_* 路径共享此 helper。
@@ -2061,6 +2182,11 @@ private:
     uint64_t semantic_spm_producer_yield_id_digest_ = 0;
     uint64_t semantic_spm_producer_yield_replay_arm_id_digest_ = 0;
     bool has_semantic_spm_producer_yield_nodes_ = false;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // end()'s marker scan, handed once to the execute_graph_for_replaying()
+    // it calls next. Nothing between the two touches nodes_.
+    std::optional<bool> end_scanned_semantic_spm_producer_yield_markers_;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     bool semantic_spm_producer_yield_replay_armed_ = false;
     bool semantic_spm_producer_yield_poisoned_ = false;
 
@@ -2149,6 +2275,9 @@ private:
     // Immutable per-Graph policy. Python freezes all legacy environment inputs
     // before construction; BUILD and every REPLAY consume this same snapshot.
     const GraphRuntimePolicy runtime_policy_;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    const bool require_single_segment_ = false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     struct ReplayChildSkipState {
         bool active = false;
@@ -2407,6 +2536,10 @@ private:
     std::vector<std::unique_ptr<::rhino_lkn::Kernel_t>> kernels_;
     std::vector<GraphNode> nodes_;
     std::vector<Segment> segments_;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    std::vector<size_t> safe_split_boundaries_;
+    std::vector<std::pair<size_t, size_t>> preload_prologue_spans_;
+#endif // RHINOFORGE_QWEN4_RUNTIME
     bool batch_snapshot_admission_bound_ = false;
     bool batch_snapshot_available_ = false;
     uint32_t batch_snapshot_contracts_ = 0;
@@ -2483,6 +2616,30 @@ private:
     };
     std::array<PreparedQueueSlot, kMaxPreparedQueueSlots>
         private_queue_slots_{};
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Kernel register-token comparison for the sync-only fast path. It only
+    // reads host Kernel_t tokens: no allocator lease, DMA or device access.
+    struct KernelTokenScan {
+        bool current_tokens_valid = false;
+        bool tokens_unchanged = false;
+    };
+    KernelTokenScan scan_kernel_register_tokens(
+        const Segment& seg, const PreparedQueueSlot& slot,
+        std::vector<std::pair<size_t, uint64_t>>& pending) const;
+    // While another Graph's async end is still running, replay scans its
+    // first segment's tokens before the wait. A use requires the same
+    // segment, slot 0 and committed-token basis; anything else rescans.
+    struct KernelTokenPrescan {
+        bool armed = false;
+        const Segment* seg = nullptr;
+        const PreparedQueueSlot* slot = nullptr;
+        bool basis_tokens_valid = false;
+        size_t basis_token_count = 0;
+        KernelTokenScan scan;
+        std::vector<std::pair<size_t, uint64_t>> tokens;
+    };
+    KernelTokenPrescan kernel_token_prescan_;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Synchronous DDR data nodes use a separate one-shot queue. A data copy
     // may run between segments whose completed batch remains in slot 0;
@@ -3099,3 +3256,35 @@ inline void emit_barrier(uint8_t self_stream, uint8_t target_stream) {
 }
 
 }  // namespace graph_dma
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// =============================================================================
+// ScopedEagerAtomicBatch — Reusable one-shot atomic batch for PASSTHROUGH ops
+// =============================================================================
+//
+// Packages a multi-step eager sequence (DDR->SPM DMA + compute kernel(s) +
+// SPM->DDR DMA) into a single signature-less RpuKernelGraph one-shot hardware
+// submission when no outer Graph is active, eliminating both per-step ioctl
+// round-trip overhead and inter-submission Low-SPM preemption windows across
+// concurrent RPU processes.
+class ScopedEagerAtomicBatch {
+public:
+    ScopedEagerAtomicBatch(bool enabled, int num_cores);
+    ScopedEagerAtomicBatch(const ScopedEagerAtomicBatch&) = delete;
+    ScopedEagerAtomicBatch& operator=(const ScopedEagerAtomicBatch&) = delete;
+    ~ScopedEagerAtomicBatch();
+
+    bool active() const noexcept { return graph_ != nullptr; }
+    size_t recorded_node_count() const noexcept {
+        return graph_ ? graph_->recorded_node_count() : 0;
+    }
+    static size_t default_flush_node_threshold() noexcept;
+    void flush_and_reopen();
+    void submit();
+
+private:
+    static RpuKernelGraph& graph_for(int num_cores);
+    RpuKernelGraph* graph_ = nullptr;
+    int num_cores_ = 0;
+};
+#endif // RHINOFORGE_QWEN4_RUNTIME

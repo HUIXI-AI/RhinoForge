@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from qwen4_native import runtime_source
 
 from rpu_backend.adapters.qwen3_5 import text as qwen3_5_text
 from rpu_backend.adapters.qwen3_5 import vision as qwen3_5_vision
@@ -19,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_wall_and_mixed_precision_ids_have_expansion_preload_routes() -> None:
-    header = (ROOT / "src/core/rpu_kernel_cache.h").read_text()
-    cache = (ROOT / "src/core/rpu_kernel_cache.inc").read_text()
+    header = runtime_source((ROOT / "src/core/rpu_kernel_cache.h").read_text(), qwen4=False)
+    cache = runtime_source((ROOT / "src/core/rpu_kernel_cache.inc").read_text(), qwen4=False)
     enum = header.split("enum class KernelId : uint16_t {", 1)[1].split("};", 1)[0]
     enum = re.sub(r"//[^\n]*|/\*.*?\*/", "", enum, flags=re.DOTALL)
     ids = [item.split("=", 1)[0].strip() for item in enum.split(",")
@@ -121,6 +122,8 @@ def test_operator_kernel_manifest_is_strict_and_asset_stays_opaque(
         encoding="utf-8"
     )
     mrope = (ROOT / "src/ops/rpu_mrope.cpp").read_text(encoding="utf-8")
+    cache = runtime_source(cache, qwen4=False)
+    cache_header = runtime_source(cache_header, qwen4=False)
     for forbidden in (
         "ref_kernel_names",
         "SYMTAB",

@@ -78,6 +78,21 @@ void rpu_launch_bmm_kernel(const at::Tensor &input_a, const at::Tensor &input_b,
     tile_n_per_warp = 192;
   } else {
     tile_n_per_warp = 128;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  }
+
+  // Each VLM entry holds 256 FP16 elements across the warp.
+  const uint64_t vlm_usage =
+      (tile_m_per_warp * tile_k_per_warp +
+       tile_n_per_warp * tile_k_per_warp +
+       tile_m_per_warp * tile_n_per_warp) / 256;
+  if (vlm_usage >= 400) {
+    if (tile_m_per_warp >= tile_n_per_warp && tile_m_per_warp > 128) {
+      tile_m_per_warp = 128;
+    } else if (tile_m_per_warp < tile_n_per_warp && tile_n_per_warp > 128) {
+      tile_n_per_warp = 128;
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
   }
 
   uint64_t tile_m = tile_m_per_warp, tile_n = tile_n_per_warp, tile_k = tile_k_per_warp;
@@ -207,6 +222,7 @@ void rpu_launch_bmm_kernel(const at::Tensor &input_a, const at::Tensor &input_b,
   /* Kv16Tail */
   kernel->set_regs(20, (uint16_t)Kv16Tail);
 
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   /* kernel tiling size checkpoint */
   uint16_t vlm_usage = (tile_m_per_warp * tile_k_per_warp / 16) +
                        (tile_n_per_warp * tile_k_per_warp / 16) +
@@ -221,6 +237,7 @@ void rpu_launch_bmm_kernel(const at::Tensor &input_a, const at::Tensor &input_b,
     }
   }
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
   /* Kv16Pad */
   // uint16_t Kv16Pad = Align(Kv16, (tile_k_per_warp / 16));
   kernel->set_regs(21, (uint16_t)Kv16Pad);
@@ -331,6 +348,21 @@ void rpu_launch_bmm_spm_kernel(uint32_t a_spm_addr, uint32_t b_spm_addr,
     tile_n_per_warp = 128;
   }
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  // Each VLM entry holds 256 FP16 elements across the warp.
+  const uint64_t vlm_usage =
+      (tile_m_per_warp * tile_k_per_warp +
+       tile_n_per_warp * tile_k_per_warp +
+       tile_m_per_warp * tile_n_per_warp) / 256;
+  if (vlm_usage >= 400) {
+    if (tile_m_per_warp >= tile_n_per_warp && tile_m_per_warp > 128) {
+      tile_m_per_warp = 128;
+    } else if (tile_m_per_warp < tile_n_per_warp && tile_n_per_warp > 128) {
+      tile_n_per_warp = 128;
+    }
+  }
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
   uint64_t tile_k = tile_k_per_warp;
 
   Mv16 = CeilDiv(M, 16);
@@ -390,6 +422,7 @@ void rpu_launch_bmm_spm_kernel(uint32_t a_spm_addr, uint32_t b_spm_addr,
   kernel->set_regs(18, (uint16_t)K);
   kernel->set_regs(19, (uint16_t)Kv16);
   kernel->set_regs(20, (uint16_t)Kv16Tail);
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 
   /* kernel tiling size checkpoint (verbatim from eager) */
   uint16_t vlm_usage = (tile_m_per_warp * tile_k_per_warp / 16) +
@@ -402,6 +435,7 @@ void rpu_launch_bmm_spm_kernel(uint32_t a_spm_addr, uint32_t b_spm_addr,
       tile_n_per_warp = 128;
     }
   }
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   kernel->set_regs(21, (uint16_t)Kv16Pad);
   c10::Half alpha = 1.0;

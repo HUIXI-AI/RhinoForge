@@ -1,3 +1,6 @@
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+#include "../qwen4_runtime/ops/rpu_linear_tiling.h"
+#else // RHINOFORGE_QWEN4_RUNTIME
 // rpu_linear_tiling.h — host-side auto-tile selection and register ABI for
 // tiled parallel_linear kernels.
 //
@@ -879,3 +882,4 @@ inline void set_parallel_linear_int4_group_regs(
 }
 
 }  // namespace rpu_pl_tiling
+#endif // RHINOFORGE_QWEN4_RUNTIME

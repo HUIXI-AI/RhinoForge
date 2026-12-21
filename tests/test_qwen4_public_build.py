@@ -14,6 +14,9 @@ def test_qwen4_build_is_opt_in_and_uses_public_source():
     assert 'find_package(rhino_launch 1.3.0 EXACT CONFIG REQUIRED)' in qwen4
     assert 'git archive' not in qwen4
     assert 'FetchContent' not in qwen4
+    assert 'configure_file(' not in qwen4
+    assert 'RHINOFORGE_QWEN4_RUNTIME=1' in qwen4
+    assert 'RHINOFORGE_QWEN4_RUNTIME' not in (ROOT / 'src/CMakeLists.txt').read_text()
     assert '1.2.0' == json.loads((ROOT / 'release/runtime-dependencies.json').read_text())['launch_kernel']['version']
     assert 'qwen4_decode_graph.cpp' not in (ROOT / 'src/CMakeLists.txt').read_text()
 
@@ -29,6 +32,19 @@ def test_qwen4_source_manifest_has_no_external_inputs():
     for source in manifest['sources']:
         assert source in manifest['files']
     assert not any(p.startswith('fused/') for p in manifest['sources'])
+
+
+def test_qwen4_shares_common_implementations():
+    source_root = ROOT / 'src'
+    manifest = json.loads((source_root / 'qwen4_runtime/sources.json').read_text())
+    abi_tables = {
+        'core/rpu_graph_program_contracts.h',
+        'core/rpu_grouped_linear_tiling.h',
+        'ops/rpu_linear_tiling.h',
+    }
+    for destination, source in manifest['files'].items():
+        if (source_root / destination).is_file() and destination not in abi_tables:
+            assert source == destination, f'Common implementation duplicated: {destination}'
 
 
 def test_qwen4_runtime_rejects_other_adapters_without_importing_them(monkeypatch):
@@ -74,6 +90,16 @@ int main() {
 }
 ''')
     binary = tmp_path / 'manifest'
-    subprocess.run(['c++', '-std=c++17', '-I', str(ROOT / 'src/qwen4_runtime/core'),
+    subprocess.run(['c++', '-std=c++17', '-DRHINOFORGE_QWEN4_RUNTIME=1', '-I', str(ROOT / 'src/qwen4_runtime/core'),
                     '-I', str(ROOT / 'src/core'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_mock_sources_select_only_the_qwen4_profile():
+    from qwen4_native import runtime_source
+    text = ('shared\n#if !defined(RHINOFORGE_QWEN4_RUNTIME)\nlegacy\n'
+            '#else // RHINOFORGE_QWEN4_RUNTIME\nqwen4\n'
+            '#endif // RHINOFORGE_QWEN4_RUNTIME\n#if EXISTING_FEATURE\n'
+            'existing\n#endif\n')
+    assert runtime_source(text, qwen4=True) == 'shared\nqwen4\n#if EXISTING_FEATURE\nexisting\n#endif\n'
+    assert runtime_source(text, qwen4=False) == 'shared\nlegacy\n#if EXISTING_FEATURE\nexisting\n#endif\n'

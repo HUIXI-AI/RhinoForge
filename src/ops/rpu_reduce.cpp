@@ -130,7 +130,11 @@ at::Tensor rpu_mean_dim(const at::Tensor &self, at::OptionalIntArrayRef dim,
                         bool keepdim, c10::optional<at::ScalarType> dtype) {
     // Check device
     TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "rpu_mean_dim: input must be on RPU device");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "rpu_mean_dim: input must be on device");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Only support fp16
     if (self.scalar_type() != at::kHalf) {

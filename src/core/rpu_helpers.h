@@ -116,7 +116,11 @@ inline uint32_t GetMhaAttnUnivVlmNeed(
 //   mode_bit: 0=aggressive, 1=conservative.
 // GraphCacheKey embeds kSdpaTilePolicyVersion so cache invalidates on any
 // algorithm change or mode flip.
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+constexpr int kSdpaTilePolicyBase = 3;
+#else // RHINOFORGE_QWEN4_RUNTIME
 constexpr int kSdpaTilePolicyBase = 2;
+#endif // RHINOFORGE_QWEN4_RUNTIME
 #ifdef RPU_SDPA_TILE_K_CONSERVATIVE_MODE
 constexpr int kSdpaTilePolicyMode = 1;
 #else
@@ -313,6 +317,42 @@ inline bool sdpa_try_compute_tiling(const SdpaConfig& cfg, int64_t seq_q,
     }
     if (!tk_opt) return false;  // exhausted shrink iterations
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Halving tm can skip a legal LTM tile (for example 80 rows between
+    // 128 and 64). Preserve an existing legal tiling; only repair a sync
+    // product that the shared planner/launcher would otherwise reject.
+    if (cfg.attn_mask_type == 1 && seq_q > 176 && seq_q % 16 == 0
+            && cfg.num_cores > 0 && cfg.num_q_heads > 0
+            && cfg.num_q_heads % cfg.num_cores == 0
+            && cfg.num_kv_heads > 0) {
+        const int64_t q_per_core = cfg.num_q_heads / cfg.num_cores;
+        const int64_t kv_per_core = CeilDiv(cfg.num_kv_heads,
+                                          (int64_t)cfg.num_cores);
+        const int64_t gqa = q_per_core / kv_per_core;
+        const int64_t product = CeilDiv(seq_q, tile_m_v16 * 16) * gqa;
+        if (gqa > 0 && product > 8 && product % 8 != 0) {
+            for (int64_t candidate_m = sdpa_tile_m_v16_initial(seq_q);
+                    candidate_m >= 1; --candidate_m) {
+                if ((seq_q / 16) % candidate_m != 0) continue;
+                const int64_t candidate_product =
+                    (seq_q / (candidate_m * 16)) * gqa;
+                if (candidate_product > 8 && candidate_product % 8 != 0)
+                    continue;
+                if (cfg.max_sync_product > 0
+                        && candidate_product > cfg.max_sync_product)
+                    continue;
+                auto candidate_k = choose_tile_k(candidate_m, tile_n_v16,
+                                                 cfg.attn_mask_type,
+                                                 head_dim_v16);
+                if (!candidate_k) continue;
+                tile_m_v16 = candidate_m;
+                tk_opt = candidate_k;
+                break;
+            }
+        }
+    }
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t tile_k_v16 = *tk_opt;
 
     // Defensive post-conditions — should hold given choose_tile_k passed.
@@ -333,7 +373,11 @@ inline bool sdpa_try_compute_tiling(const SdpaConfig& cfg, int64_t seq_q,
 inline SdpaTiling sdpa_compute_tiling(const SdpaConfig& cfg, int64_t seq_q) {
     SdpaTiling t;
     TORCH_CHECK(sdpa_try_compute_tiling(cfg, seq_q, &t),
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "sdpa_compute_tiling: cannot shrink to fit VLM/treg/LTM "
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "sdpa_compute_tiling: cannot shrink to fit VLM/LTM "
+#endif // RHINOFORGE_QWEN4_RUNTIME
                 "constraints (seq_q=", seq_q, ", head_dim=", cfg.head_dim,
                 ", attn_mask_type=", cfg.attn_mask_type, ")");
     return t;
@@ -415,7 +459,12 @@ static inline bool sdpa_call_valid(const SdpaConfig& cfg,
 }
 
 inline bool sdpa_is_valid_chunk_size(const SdpaConfig& cfg, int64_t cs,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                                     int64_t seq_len, int64_t position,
+                                     int64_t reserved_tail_tmp_v16 = 0) {
+#else // RHINOFORGE_QWEN4_RUNTIME
                                      int64_t seq_len, int64_t position) {
+#endif // RHINOFORGE_QWEN4_RUNTIME
     if (cfg.max_sync_product < 0) return false;
     if (cs < 16 || cs % 16 != 0) return false;
     if (seq_len <= 0 || position < 0) return false;
@@ -457,7 +506,13 @@ inline bool sdpa_is_valid_chunk_size(const SdpaConfig& cfg, int64_t cs,
             }
             const int64_t full_tmp = sdpa_compute_tmp_v16_size(cfg, cs);
             const int64_t tail_tmp = sdpa_compute_tmp_v16_size(tail_cfg, rem);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            // Owners normally allocate the full-call workspace. An owner
+            // that declares a larger tail workspace must also pass its size.
+            if (tail_tmp > std::max(full_tmp, reserved_tail_tmp_v16)) return false;
+#else // RHINOFORGE_QWEN4_RUNTIME
             if (tail_tmp > full_tmp) return false;
+#endif // RHINOFORGE_QWEN4_RUNTIME
         }
     }
 
@@ -555,7 +610,11 @@ inline void sdpa_validate_kernel_call(int64_t seq_q, int64_t seq_k,
     TORCH_CHECK(grid_dim_x > 0 && gqa_group_size > 0,
         "SDPA grid_dim_x(", grid_dim_x, "), gqa(", gqa_group_size, ") must be > 0");
     TORCH_CHECK(tile_k_v16 >= 1 && tile_k_v16 <= 16,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "SDPA tile_k_v16(", tile_k_v16, ") must be in [1, 16] (treg limit)");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "SDPA tile_k_v16(", tile_k_v16, ") must be in [1, 16]");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(tile_m_v16 >= 1 && tile_m_v16 <= 11,
                 "SDPA tile_m_v16(", tile_m_v16, ") must be in [1, 11] "
                 "(runtime _dp boundary: ceil(176/16)=11)");
@@ -588,7 +647,11 @@ inline void sdpa_validate_kernel_call(int64_t seq_q, int64_t seq_k,
     if (attn_mask_type == 1) {
         TORCH_CHECK(tile_k_v16 % tile_m_v16 == 0,
             "LTM requires tile_k_v16(", tile_k_v16, ") % tile_m_v16(", tile_m_v16,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+            ") == 0 (runtime _dp llama_common.cc:1722). seq_q=", seq_q);
+#else // RHINOFORGE_QWEN4_RUNTIME
             ") == 0. seq_q=", seq_q);
+#endif // RHINOFORGE_QWEN4_RUNTIME
         int64_t seq_q_acc = seq_k - seq_q;
         if (seq_q_acc != 0) {
             TORCH_CHECK(product != 6,
@@ -601,8 +664,13 @@ inline void sdpa_validate_kernel_call(int64_t seq_q, int64_t seq_k,
                 tile_m, ")");
             TORCH_CHECK(seq_q_acc % seq_q == 0,
                 "LTM sQryAcc(", seq_q_acc, ") must be multiple of seq_q(", seq_q,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                "). NOTE: runtime _dp doesn't enforce this (TODO at line 1724-1726). "
+                "We do — masks misalign without it.");
+#else // RHINOFORGE_QWEN4_RUNTIME
                 "). "
                 "Masks misalign without it.");
+#endif // RHINOFORGE_QWEN4_RUNTIME
         }
     }
 }

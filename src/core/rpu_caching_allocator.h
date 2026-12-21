@@ -53,6 +53,24 @@ constexpr size_t kSmallBuffer = 2097152;
 
 // Round large allocations to 2 MB
 constexpr size_t kRoundLarge = 2097152;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+// Segment bounds for batch snapshot weight loading: [2 MiB, 3.5 GiB]
+constexpr size_t kMinSnapshotSegmentBytes = kRoundLarge;
+constexpr size_t kMaxSnapshotSegmentBytes = 3584ULL * 1024 * 1024;
+constexpr size_t kDefaultSnapshotSegmentBytes = 512ULL * 1024 * 1024;
+
+struct SegmentBatchSpan {
+    void* cpu_base{nullptr};
+    size_t used_bytes{0};
+    size_t reserved_bytes{0};
+};
+
+struct SegmentBatchReservation {
+    std::vector<void*> ptrs;
+    std::vector<SegmentBatchSpan> segments;
+};
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // Maximum split size - blocks larger than this won't be split (default: no limit)
 constexpr size_t kMaxSplitSize = std::numeric_limits<size_t>::max();
@@ -256,6 +274,17 @@ public:
     // Allocate memory
     void* malloc(size_t size);
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    // Reserve contiguous 512B-aligned blocks carved out of bounded [2 MiB, 3.5 GiB]
+    // HostDDR segments in large_blocks_. Returns false (rolling back any partial
+    // reservation) when HostDDR cannot satisfy a segment allocation so callers
+    // can fall back cleanly to per-tensor allocation.
+    bool allocate_segment_batch(
+        const std::vector<size_t>& orig_sizes,
+        size_t max_segment_bytes,
+        SegmentBatchReservation* out);
+
+#endif // RHINOFORGE_QWEN4_RUNTIME
     // Free memory
     void free(void* ptr);
 
@@ -379,5 +408,11 @@ void empty_cache();
 DeviceStats get_memory_stats();
 void reset_peak_memory_stats();
 void reset_accumulated_memory_stats();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+int resolve_rpubin_io_threads(
+    int64_t requested_threads,
+    size_t total_bytes,
+    long online_cpus);
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
 } // namespace rpu

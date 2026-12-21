@@ -9,18 +9,42 @@
 static std::string runtime_shared_object_path(
     const void* address, const char* label) {
   Dl_info info{};
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(address && dladdr(address, &info) && info.dli_fname && *info.dli_fname,
+              "cannot resolve loaded ", label);
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(
       address != nullptr && dladdr(address, &info) != 0 &&
           info.dli_fname != nullptr && *info.dli_fname != '\0',
       "cannot resolve loaded ", label);
+#endif // RHINOFORGE_QWEN4_RUNTIME
   return canonical_payload_path(info.dli_fname);
 }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+void qwen4_check_programs();
+void bind_qwen4_session(py::module_&);
+void bind_qwen4_ple(py::module_&);
+#else // RHINOFORGE_QWEN4_RUNTIME
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
 PYBIND11_MODULE(rpu_backend, m) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  m.attr("runtime_profile") = "qwen4-r45";
+#else // RHINOFORGE_QWEN4_RUNTIME
   m.doc() = "Rhino RPU backend extension";
 
   // Explicit startup chain: PrivateUse1 allocator/guard, then kernel cache.
+#endif // RHINOFORGE_QWEN4_RUNTIME
   initialize_rpu_backend_runtime();
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  m.def("qwen4_check_programs", &qwen4_check_programs);
+  bind_qwen4_session(m);
+  bind_qwen4_ple(m);
+  m.def("rpu_runtime_is_available", &rpu_runtime_is_available);
+  m.def("rpu_add", &rpu_add);
+  m.def("rpu_copy_", &rpu_copy_);
+  m.def("rpu_view", &rpu_view);
+#else // RHINOFORGE_QWEN4_RUNTIME
 
   m.def("rpu_runtime_is_available", &rpu_runtime_is_available,
         "Return whether the initialized backend can access required device nodes");
@@ -28,6 +52,7 @@ PYBIND11_MODULE(rpu_backend, m) {
   m.def("rpu_add", &rpu_add, "rpu_add");
   m.def("rpu_copy_", &rpu_copy_, "rpu_copy_");
   m.def("rpu_view", &rpu_view, "rpu_view");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   m.def("get_lkn_batch_config", &rpu_get_lkn_batch_config,
         "Get the immutable SDK-load batch-buffer configuration twice for ABI compatibility");
   m.def("get_runtime_payload_paths", [] {
@@ -44,8 +69,12 @@ PYBIND11_MODULE(rpu_backend, m) {
         launch_symbol, "Rhino launch library");
     result["oplibs"] = KernelCache::instance().loaded_oplib_paths();
     py::dict oplib_roles;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    oplib_roles["oplib"] = FROZEN_KERNEL_LIB_PATH();
+#else // RHINOFORGE_QWEN4_RUNTIME
     oplib_roles["main"] = FROZEN_KERNEL_LIB_PATH();
     oplib_roles["expansion"] = FROZEN_KERNEL_LIB_PATH_EXPANSION();
+#endif // RHINOFORGE_QWEN4_RUNTIME
     result["oplib_roles"] = std::move(oplib_roles);
     // Hash only the sealed snapshots used by Program_t, never the mutable
     // source paths. Each library is hashed once regardless of kernel count.
@@ -58,8 +87,48 @@ PYBIND11_MODULE(rpu_backend, m) {
       oplib_payloads[py::str(path)] = std::move(payload);
     }
     result["oplib_payloads"] = std::move(oplib_payloads);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (rpu_oplib_identity::allow_uncertified_oplib_env() ||
+        KernelCache::instance().has_uncertified_oplib()) {
+      result["uncertified"] = true;
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return result;
   }, "Return loaded library paths and immutable loaded op-library identities");
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+
+  m.def("get_runtime_oplib_digests", [] {
+    py::dict result;
+    if (KernelCache::instance().is_initialized()) {
+      for (const auto& [role, sha] : KernelCache::instance().loaded_oplib_role_digests()) {
+        result[py::str(role)] = py::str(sha);
+      }
+    } else {
+      result["oplib"] = py::str(KernelCache::instance().active_oplib_sha256());
+    }
+    return result;
+  }, "Return cached SHA-256 digests of the sealed op library without re-reading snapshots");
+
+  // Op-library identity answers "is this the payload I expect"; it cannot answer
+  // "does it carry the symbol this route needs". A fused route gated on an
+  // absent payload runs its unfused fallback and reports real numbers, so
+  // without this surface nothing distinguishes a fast path that fired from one
+  // that was never there.
+  m.def("get_kernel_resolution", [] {
+    static constexpr const char* kIntentNames[] = {
+        "required", "optional", "pending", "rejected"};
+    py::list rows;
+    for (const auto& row : KernelCache::instance().kernel_resolution()) {
+      py::dict entry;
+      entry["name"] = row.name;
+      entry["role"] = row.role;
+      entry["intent"] = kIntentNames[static_cast<size_t>(row.intent)];
+      entry["resolved"] = row.resolved;
+      rows.append(std::move(entry));
+    }
+    return rows;
+  }, "Per-declaration kernel resolution against the active op-library pair");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   // Debug and profile switches
   m.def("rpu_set_debug_level", &rpu_set_debug_level,
@@ -83,7 +152,88 @@ PYBIND11_MODULE(rpu_backend, m) {
         "Reset device allocator peak stats");
   m.def("reset_accumulated_memory_stats",
         &rpu::reset_accumulated_memory_stats,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+        "Reset RPU allocator accumulated stats");
+  m.def("resolve_rpubin_io_threads",
+        &rpu::resolve_rpubin_io_threads,
+        "Resolve bounded snapshot I/O threads (clamped to 1 on 1-CPU systems)",
+        py::arg("requested_threads") = 0,
+        py::arg("total_bytes") = 0,
+        py::arg("online_cpus") = 0);
+  m.def("load_rpubin_tensors",
+        [](const std::string& path,
+           const py::sequence& storages_py,
+           const py::sequence& tensors_py,
+           int64_t max_segment_bytes,
+           int64_t num_threads,
+           const std::string& loader_mode,
+           int64_t op_abi_epoch,
+           const std::string& oplib_sha256) {
+          TORCH_CHECK(
+              op_abi_epoch == rpu_oplib_identity::kOpAbiEpoch,
+              "load_rpubin_tensors: snapshot op_abi_epoch=", op_abi_epoch,
+              " mismatches active runtime op_abi_epoch=",
+              rpu_oplib_identity::kOpAbiEpoch,
+              "; re-capture the .rpubin snapshot under the active RPU runtime");
+          TORCH_CHECK(
+              !oplib_sha256.empty(),
+              "load_rpubin_tensors: snapshot oplib_sha256 must be non-empty");
+          const std::string active_oplib_sha =
+              KernelCache::instance().active_oplib_sha256();
+          TORCH_CHECK(
+              oplib_sha256 == active_oplib_sha,
+              "load_rpubin_tensors: snapshot oplib_sha256='", oplib_sha256,
+              "' mismatches active runtime oplib_sha256='", active_oplib_sha,
+              "'; re-capture the .rpubin snapshot under the active RPU runtime");
+          std::vector<RpubinStorageSpec> storages;
+          storages.reserve(py::len(storages_py));
+          for (const py::handle item : storages_py) {
+            const auto tup = item.cast<py::tuple>();
+            TORCH_CHECK(
+                tup.size() == 3,
+                "load_rpubin_tensors: each storage entry must be (file_offset, nbytes, dtype)");
+            RpubinStorageSpec s;
+            s.file_offset = tup[0].cast<uint64_t>();
+            s.nbytes = tup[1].cast<uint64_t>();
+            s.base_dtype = tup[2].cast<at::ScalarType>();
+            storages.push_back(s);
+          }
+          std::vector<RpubinTensorSpec> tensors;
+          tensors.reserve(py::len(tensors_py));
+          for (const py::handle item : tensors_py) {
+            const auto tup = item.cast<py::tuple>();
+            TORCH_CHECK(
+                tup.size() == 5,
+                "load_rpubin_tensors: each tensor entry must be "
+                "(storage_index, dtype, sizes, strides, storage_offset)");
+            RpubinTensorSpec t;
+            t.storage_index = tup[0].cast<int64_t>();
+            t.dtype = tup[1].cast<at::ScalarType>();
+            t.sizes = tup[2].cast<std::vector<int64_t>>();
+            t.strides = tup[3].cast<std::vector<int64_t>>();
+            t.storage_offset = tup[4].cast<int64_t>();
+            tensors.push_back(std::move(t));
+          }
+          RpubinLoadResult loaded = rpu_load_rpubin_tensors(
+              path, storages, tensors, max_segment_bytes, num_threads, loader_mode);
+          return py::make_tuple(
+              std::move(loaded.tensors),
+              loaded.active_loader,
+              loaded.io_threads,
+              loaded.segment_count);
+        },
+        "Batch-load pre-swizzled RPU tensors from a .rpubin payload file",
+        py::arg("path"),
+        py::arg("storages"),
+        py::arg("tensors"),
+        py::arg("max_segment_bytes"),
+        py::arg("num_threads"),
+        py::arg("loader_mode"),
+        py::arg("op_abi_epoch"),
+        py::arg("oplib_sha256"));
+#else // RHINOFORGE_QWEN4_RUNTIME
         "Reset device allocator accumulated stats");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
   // DDR flush switch
   m.def("set_ddr_flush", &rpu_set_ddr_flush, "Enable/disable DDR flush operations");
@@ -256,7 +406,12 @@ PYBIND11_MODULE(rpu_backend, m) {
 
   auto sdpa = m.def_submodule("sdpa_helpers", "Internal SDPA helpers (test only)");
   sdpa.def("tile_m_v16", &sdpa_tile_m_v16,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      "Initial tile_m_v16 rule (sQry<=176: ceil(sQry,16), else 8). "
+      "Aligned with rhino-runtime llama_common.cc:1693.",
+#else // RHINOFORGE_QWEN4_RUNTIME
       "Initial tile_m_v16 rule (sQry<=176: ceil(sQry,16), else 8).",
+#endif // RHINOFORGE_QWEN4_RUNTIME
       py::arg("seq_q"));
   sdpa.def("compute_tiling", [](int64_t head_dim, int64_t seq_q, int attn_mask_type) {
       SdpaConfig cfg{SdpaKernelType::FLASH_ATTN_SPM, head_dim, 0, 0, 0, attn_mask_type};
@@ -296,7 +451,11 @@ PYBIND11_MODULE(rpu_backend, m) {
                          attn_mask_type, max_sync_product};
           return sdpa_is_valid_chunk_size(cfg, cs, seq_len, position);
       },
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      "Generator validity predicate: returns whether chunk_size cs is legal for "
+#else // RHINOFORGE_QWEN4_RUNTIME
       "Validity predicate: returns whether chunk_size cs is legal for "
+#endif // RHINOFORGE_QWEN4_RUNTIME
       "a chunked-prefill pass with seq_len, position. Used by Qwen3 auto chunk picker. "
       "max_sync_product is an optional profile capability ceiling (0=structural rule only).",
       py::arg("num_q_heads"), py::arg("num_kv_heads"), py::arg("num_cores"),
@@ -305,7 +464,11 @@ PYBIND11_MODULE(rpu_backend, m) {
       py::arg("max_sync_product") = 0);
   sdpa.def("validate_kernel_call",
       &sdpa_validate_kernel_call,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      "Keeper-side runtime validator. Throws TORCH_CHECK if any generator constraint "
+#else // RHINOFORGE_QWEN4_RUNTIME
       "Keeper-side runtime validator. Throws TORCH_CHECK if any call constraint "
+#endif // RHINOFORGE_QWEN4_RUNTIME
       "fails. Called at every SDPA kernel launcher entry.",
       py::arg("seq_q"), py::arg("seq_k"),
       py::arg("tile_m_v16"), py::arg("tile_n_v16"), py::arg("tile_k_v16"),
@@ -347,7 +510,11 @@ PYBIND11_MODULE(rpu_backend, m) {
               (uint16_t)hd_q_v16, (uint16_t)hd_k_v16, (uint16_t)hd_v_v16,
               (uint16_t)attn_mask_type);
       },
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      "Direct exposure of GetMhaAttnUnivVlmNeed (mha_util.h) for golden-table tests.",
+#else // RHINOFORGE_QWEN4_RUNTIME
       "Direct exposure of GetMhaAttnUnivVlmNeed for golden-table tests.",
+#endif // RHINOFORGE_QWEN4_RUNTIME
       py::arg("tm_v16"), py::arg("tn_v16"), py::arg("tk_v16"),
       py::arg("hd_q_v16"), py::arg("hd_k_v16"), py::arg("hd_v_v16"),
       py::arg("attn_mask_type"));

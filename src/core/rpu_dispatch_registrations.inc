@@ -3,6 +3,11 @@
 // not an independently compiled registration component.
 
 TORCH_LIBRARY(rpu, m) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  m.def("scaled_dot_product_attention_unified(Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, float? scale=None, bool enable_gqa=False) -> Tensor");
+  m.def("linear_w4a16(Tensor input, Tensor weight, Tensor scale, Tensor? bias=None, int logical_out_features=-1) -> Tensor",
+        TORCH_FN(rpu_linear_w4a16));
+#else // RHINOFORGE_QWEN4_RUNTIME
   m.def("lingbot_v2_moe_debug_packed", &rpu_lingbot_v2_moe_debug_packed);
   m.def("lingbot_v2_moe_debug_sparse_route_stage", &rpu_lingbot_v2_moe_debug_sparse_route_stage);
   m.def("lingbot_v2_moe_debug_ccap", &rpu_lingbot_v2_moe_debug_ccap);
@@ -185,8 +190,12 @@ TORCH_LIBRARY(rpu, m) {
         TORCH_FN(rpu_vision_input_fp32_to_fp16_into));
   m.def("linear_into(Tensor input, Tensor weight, Tensor? bias, Tensor(a!) out, bool linear_acc32=True) -> ()",
         TORCH_FN(rpu_linear_into));
+#endif // RHINOFORGE_QWEN4_RUNTIME
   m.def("linear_w8a16(Tensor input, Tensor weight, Tensor scale, Tensor? bias=None) -> Tensor",
         TORCH_FN(rpu_linear_w8a16));
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  m.def("linear_with_accumulation(Tensor input, Tensor weight, Tensor? bias, int partition, int num_cores, bool linear_acc32, Tensor? scale=None, int logical_out_features=-1, bool gelu_erf=False) -> Tensor",
+#else // RHINOFORGE_QWEN4_RUNTIME
   m.def("linear_w8a16_into(Tensor input, Tensor weight, Tensor scale, Tensor? bias, Tensor(a!) out, bool linear_acc32=False) -> ()",
         TORCH_FN(rpu_linear_w8a16_into));
   m.def("linear_w4a16(Tensor input, Tensor weight, Tensor scale, Tensor? bias=None) -> Tensor",
@@ -194,7 +203,12 @@ TORCH_LIBRARY(rpu, m) {
   m.def("linear_with_core_count(Tensor input, Tensor weight, Tensor? bias, int partition, int num_cores) -> Tensor",
         TORCH_FN(rpu_linear_with_core_count));
   m.def("linear_with_accumulation(Tensor input, Tensor weight, Tensor? bias, int partition, int num_cores, bool linear_acc32, Tensor? scale=None) -> Tensor",
+#endif // RHINOFORGE_QWEN4_RUNTIME
         TORCH_FN(rpu_linear_with_accumulation));
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  m.def("w4_pgrp_prepare_metadata(Tensor weight, Tensor metadata, int num_cores=8) -> Tensor",
+        TORCH_FN(rpu_retain_linear_quant_scale));
+#else // RHINOFORGE_QWEN4_RUNTIME
   m.def("tts_codec_conv1d(Tensor input, Tensor weight, Tensor? bias, int kernel, int dilation, int out_channels) -> Tensor",
         TORCH_FN(rpu_tts_codec_conv1d));
   m.def("tts_codec_conv_pair(Tensor input, Tensor first_weight, Tensor affine, Tensor second_weight, Tensor second_bias, int dilation, int channels) -> Tensor",
@@ -454,8 +468,10 @@ TORCH_LIBRARY(rpu, m) {
   // `logits.cpu().float().argmax(-1)` pays. An explicit op rather than an
   // aten::argmax override, so callers opt in and generic argmax is untouched.
   m.def("argmax_lastdim_host(Tensor self) -> Tensor");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   m.def("zero_contiguous_tensor_blocks_sized(Tensor(a!)[] tensors, "
         "int block_index) -> ()");
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   m.def("lm_head_logits_top2_rescore_cpu(Tensor logits, Tensor hidden, "
         "Tensor raw_weight, int candidate_count=2) -> Tensor");
   // Qwen3-VL precomputed-vision assembly. Scatter/gather publish their completed
@@ -1681,6 +1697,7 @@ TORCH_LIBRARY(rpu, m) {
   // (v5-12 D-09: 7 smoke_model_v3_* / smoke_preload_fire_count_get /
   //  smoke_reset_preload_fire_count m.def + TORCH_FN bindings removed; the smoke ops
   //  live in librpu_conformance.so via TORCH_LIBRARY_FRAGMENT — see Ledger §6 T1.)
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // (v2 per-layer adarms wrapper deleted in v5-10; v3 path: adarms_create /
@@ -1688,12 +1705,17 @@ TORCH_LIBRARY(rpu, m) {
 
 // Implementation for device
 TORCH_LIBRARY_IMPL(rpu, PrivateUse1, m) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  m.impl("scaled_dot_product_attention_unified", TORCH_FN(rpu_scaled_dot_product_attention_unified));
+#else // RHINOFORGE_QWEN4_RUNTIME
   m.impl("rhino_vla_debug_flush_dumps", TORCH_FN(rpu_rhino_vla_debug_flush_dumps));
   m.impl("qwenpi05_debug_flush_dumps", TORCH_FN(rpu_qwenpi05_debug_flush_dumps));
 
   m.impl("wall_oss_action_step_set_weight_residency", TORCH_FN(rpu_wall_oss_action_step_set_weight_residency));
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
   m.impl("zero_contiguous_tensor_blocks_sized", TORCH_FN(rpu_zero_contiguous_tensor_blocks_sized));
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
   m.impl("lm_head_logits_top2_rescore_cpu", TORCH_FN(rpu_lm_head_logits_top2_rescore_cpu));
   m.impl("qwen3vl_scatter_row_parts_unflushed_", TORCH_FN(rpu_qwen3vl_scatter_row_parts_unflushed_));
   m.impl("qwen3vl_gather_embedding_from_rpu_unflushed_", TORCH_FN(rpu_qwen3vl_gather_embedding_from_rpu_unflushed_));
@@ -1904,13 +1926,21 @@ TORCH_LIBRARY_IMPL(rpu, PrivateUse1, m) {
          TORCH_FN(rpu_dinov3_vision_set_final_norm));
   m.impl("dinov3_vision_set_output_mlp",
          TORCH_FN(rpu_dinov3_vision_set_output_mlp));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+TORCH_LIBRARY_IMPL(rpu, AutogradPrivateUse1, m) {
+  m.impl("scaled_dot_product_attention_unified", torch::CppFunction::makeFallthrough());
+  m.impl("zero_contiguous_tensor_blocks_sized", torch::CppFunction::makeFallthrough());
+#else // RHINOFORGE_QWEN4_RUNTIME
 
 TORCH_LIBRARY_IMPL(rpu, CPU, m) {
   m.impl("argmax_lastdim_host", TORCH_FN(rpu_argmax_lastdim_host));
   m.impl("gemma_set_prefill_rope", TORCH_FN(rpu_gemma_set_prefill_rope));
   m.impl("qwen3_5_moe_set_prefill_rope", TORCH_FN(rpu_qwen3_5_moe_set_prefill_rope));
+#endif // RHINOFORGE_QWEN4_RUNTIME
 }
+#if !defined(RHINOFORGE_QWEN4_RUNTIME)
 
 // AutogradPrivateUse1 注册成 per-op fallthrough,而不是直接调真 impl。
 // 原因:Autograd 在 dispatch key 优先级里高于 Python,如果 AutogradPrivateUse1
@@ -2110,6 +2140,7 @@ TORCH_LIBRARY_IMPL(rpu, AutogradPrivateUse1, m) {
 }
 
 
+#endif // RHINOFORGE_QWEN4_RUNTIME
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // Register empty / creation ops
   m.impl("empty_strided", TORCH_FN(rpu_empty_strided));

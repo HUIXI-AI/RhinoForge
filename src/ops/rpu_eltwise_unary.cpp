@@ -29,15 +29,36 @@ at::Tensor rpu_gelu_erf(const at::Tensor& input) {
   constexpr int64_t block = 25600;
   const uint32_t spm = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(
       std::min(input.numel(), block) * sizeof(c10::Half)));
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  ScopedEagerAtomicBatch batch(/*enabled=*/true, /*num_cores=*/1);
+  const size_t flush_threshold = ScopedEagerAtomicBatch::default_flush_node_threshold();
+#endif // RHINOFORGE_QWEN4_RUNTIME
   for (int64_t offset = 0; offset < input.numel(); offset += block) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    if (batch.recorded_node_count() >= flush_threshold) {
+      batch.flush_and_reopen();
+    }
+#endif // RHINOFORGE_QWEN4_RUNTIME
     const int64_t count = std::min(input.numel() - offset, block);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    rpu_launch_ddr_broadcast_spm_dma(
+#else // RHINOFORGE_QWEN4_RUNTIME
     rpu_launch_ddr_broadcast_spm_dma_immediate(
+#endif // RHINOFORGE_QWEN4_RUNTIME
         input.data_ptr<c10::Half>() + offset, count, spm, 1);
     rpu_launch_eltwise_unary_spm_kernel(
         spm, spm, count, ValuOpType::ADD, GeluMode::ERF, 1);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    rpu_launch_spm_copy_ddr_dma(
+#else // RHINOFORGE_QWEN4_RUNTIME
     rpu_launch_spm_copy_ddr_dma_immediate(
+#endif // RHINOFORGE_QWEN4_RUNTIME
         spm, output.data_ptr<c10::Half>() + offset, count);
   }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  batch.submit();
+  rpu_ddr_flush(output.data_ptr<c10::Half>());
+#endif // RHINOFORGE_QWEN4_RUNTIME
   return output;
 }
 
@@ -98,13 +119,34 @@ void rpu_launch_eltwise_unary_kernel(const at::Tensor &input,
     const int64_t block = op_type == ValuOpType::SILU ? 15872 : 25600;
     const uint32_t spm = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(
         static_cast<size_t>(std::min(count, block)) * sizeof(c10::Half)));
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    ScopedEagerAtomicBatch batch(/*enabled=*/true, /*num_cores=*/1);
+    const size_t flush_threshold = ScopedEagerAtomicBatch::default_flush_node_threshold();
+#endif // RHINOFORGE_QWEN4_RUNTIME
     for (int64_t offset = 0; offset < count; offset += block) {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      if (batch.recorded_node_count() >= flush_threshold) {
+        batch.flush_and_reopen();
+      }
+#endif // RHINOFORGE_QWEN4_RUNTIME
       const int64_t elements = std::min(count - offset, block);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      rpu_launch_ddr_broadcast_spm_dma(in + offset, elements, spm, 1);
+#else // RHINOFORGE_QWEN4_RUNTIME
       rpu_launch_ddr_broadcast_spm_dma_immediate(in + offset, elements, spm, 1);
+#endif // RHINOFORGE_QWEN4_RUNTIME
       rpu_launch_eltwise_unary_spm_kernel(
           spm, spm, elements, op_type, GeluMode::NONE, 1, precision);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      rpu_launch_spm_copy_ddr_dma(spm, out + offset, elements);
+#else // RHINOFORGE_QWEN4_RUNTIME
       rpu_launch_spm_copy_ddr_dma_immediate(spm, out + offset, elements);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     }
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    batch.submit();
+    rpu_ddr_flush(out);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     return;
   }
 
@@ -234,9 +276,20 @@ void rpu_launch_eltwise_unary_spm_kernel(
       if (op_type == ValuOpType::SILU) {
         kid = KernelId::UNARY_SILU_HIGH_PRECISION;
         normal_blk_n = 15872;
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+      } else if (op_type == ValuOpType::SIGMOID) {
+        kid = KernelId::UNARY_SIGMOID_HIGH_PRECISION;
+        // Pinned EltwiseUnaryGenerator: highest slice 330 + 15360/256
+        // stays below the 400 FP16 gauto-unit limit.
+        normal_blk_n = 15360;
+#endif // RHINOFORGE_QWEN4_RUNTIME
       } else {
         TORCH_CHECK(op_type == ValuOpType::TANH,
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+                    "HIGH unary supports SiLU, sigmoid, TANH and explicit TANH/ERF GELU only");
+#else // RHINOFORGE_QWEN4_RUNTIME
                     "HIGH unary supports SiLU, TANH and explicit TANH/ERF GELU only");
+#endif // RHINOFORGE_QWEN4_RUNTIME
         kid = KernelId::UNARY_TANH_HIGH_PRECISION;
         normal_blk_n = 25600;
       }
@@ -672,7 +725,11 @@ void rpu_launch_rhinovla_silu_high_mul_spm_kernel(
                   (output == up || disjoint(output, up)),
               "RhinoVLA HIGH SiLU/Mul rejects partial output alias");
   auto* kernel = GET_KERNEL(KernelId::RHINOVLA_SILU_HIGH_MUL);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+  TORCH_CHECK(kernel, "RhinoVLA HIGH SiLU/Mul additive kernel is unavailable");
+#else // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(kernel, "RhinoVLA HIGH SiLU/Mul kernel is unavailable");
+#endif // RHINOFORGE_QWEN4_RUNTIME
   kernel->reset_regs();
   const int64_t blocks = (elements + block - 1) / block;
   kernel->set_regs(0, uint16_t(block));

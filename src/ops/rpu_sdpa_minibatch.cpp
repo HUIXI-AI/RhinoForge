@@ -39,6 +39,12 @@ void rpu_launch_sdpa_spm_minibatch_kernel(
     int tile_m_override,
     bool use_16b)
 {
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    constexpr int kMaxCores = 8;
+    TORCH_CHECK(num_cores >= 1 && num_cores <= kMaxCores &&
+                    virtual_num_cores >= -1 && virtual_num_cores <= kMaxCores,
+                "minibatch SDPA requires 1..8 real cores and -1/0 or 1..8 virtual cores");
+#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t core_num = num_cores;
     int64_t vtp = (virtual_num_cores > 0) ? virtual_num_cores : core_num;
 
@@ -46,8 +52,22 @@ void rpu_launch_sdpa_spm_minibatch_kernel(
     TORCH_CHECK(num_heads == num_kv_heads,
                 "minibatch SDPA requires num_kv_heads == num_heads (MHA); got nq=",
                 num_heads, " nkv=", num_kv_heads);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(num_heads > 0 && num_heads <= UINT16_MAX && num_heads % core_num == 0,
+                "minibatch SDPA requires positive uint16 heads divisible by core_num");
+    // Both kernels read the packed Q count from a single u16 (reg 2).
+    // Bounding the factors also protects the 16B per-image KV count (reg 0)
+    // and makes the product safe for malformed int64 inputs.
+    TORCH_CHECK(seq_q > 0 && seq_q <= UINT16_MAX,
+                "minibatch SDPA requires packed seq_q in [1, 65535], got ", seq_q);
+    TORCH_CHECK(image_batch_count >= 1 && image_batch_count <= seq_q,
+                "image_batch_count must be in [1, seq_q], got ", image_batch_count);
+    TORCH_CHECK(per_image_ctx_len > 0 && per_image_ctx_len <= seq_q &&
+                    per_image_ctx_len * image_batch_count == seq_q,
+#else // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(image_batch_count >= 1, "image_batch_count must be >= 1");
     TORCH_CHECK(per_image_ctx_len > 0 && per_image_ctx_len * image_batch_count == seq_q,
+#endif // RHINOFORGE_QWEN4_RUNTIME
                 "seq_q (", seq_q, ") must equal per_image_ctx_len (", per_image_ctx_len,
                 ") * image_batch_count (", image_batch_count, ")");
 
@@ -57,8 +77,13 @@ void rpu_launch_sdpa_spm_minibatch_kernel(
     int64_t virtual_num_heads = q_heads_per_core * vtp;
     int64_t virtual_num_kv_heads = kv_heads_per_core * vtp;
 
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    TORCH_CHECK(virtual_num_heads <= UINT16_MAX,
+                "minibatch SDPA virtual head count exceeds uint16 registers");
+#else // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(num_heads % core_num == 0,
                 "num_heads must be divisible by core_num (", core_num, ")");
+#endif // RHINOFORGE_QWEN4_RUNTIME
 
     int64_t num_heads_per_core = q_heads_per_core;
     int64_t nkv_head_per_core = CeilDiv(virtual_num_kv_heads, vtp);
@@ -145,7 +170,11 @@ void rpu_launch_sdpa_spm_minibatch_kernel(
     uint64_t ddr_v_cache_v128 = RpuGetDevAddr(v_ptr) >> 8;
 
     // Pre-compute tmp SPM addresses (stack array, core_num always ≤ 8)
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    uint32_t tmp_addr_v16_arr[kMaxCores];
+#else // RHINOFORGE_QWEN4_RUNTIME
     uint32_t tmp_addr_v16_arr[8];
+#endif // RHINOFORGE_QWEN4_RUNTIME
     for (int i = 0; i < core_num; ++i) {
         tmp_addr_v16_arr[i] = SPM_ALLOC.addr(i, sdpa_tmp_off) >> 5;
     }
@@ -274,7 +303,11 @@ void rpu_launch_sdpa_spm_minibatch_kernel(
 
     auto* wq = GET_QUEUE(core_num);
     wq->set_broadcast_mode(true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    wq->set_flush_icache(true);
+#else // RHINOFORGE_QWEN4_RUNTIME
     wq->set_flush_icache(false);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     wq->enqueu_kernel(*kernel, {grid_dim_x, grid_dim_y, grid_dim_z}, core_list);
 }
 
@@ -349,6 +382,10 @@ void rpu_launch_lingbot2_vision_sdpa_spm_kernel(
         rpu_set_scm_u32_checked(kernel, kv_base + 2, a[2], "Lingbot2 Vision V transpose");
     }
     queue->set_broadcast_mode(true);
+#if defined(RHINOFORGE_QWEN4_RUNTIME)
+    queue->set_flush_icache(true);
+#else // RHINOFORGE_QWEN4_RUNTIME
     queue->set_flush_icache(false);
+#endif // RHINOFORGE_QWEN4_RUNTIME
     queue->enqueu_kernel(*kernel, {6, 2, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }

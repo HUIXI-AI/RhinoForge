@@ -16,7 +16,7 @@ MTP = "mtp.layers.0.self_attn"
 
 
 class NativeDecoder:
-    def __init__(self, generator, mtp, *, optimize_m1=False):
+    def __init__(self, generator, mtp, *, optimize_m1=False, serial_ple=False):
         if optimize_m1 and mtp:
             raise ValueError("M1 optimizations require greedy decoding")
         from rpu_backend._cpp_ext import Qwen4Session
@@ -33,12 +33,20 @@ class NativeDecoder:
                  for name in ("norm_key", "norm_query", "norm_conv")]
         head, scales = zip(*weights.dense_parts("lm_head"))
         bind = dict(optimize_m1=optimize_m1, embeddings=weights.token_embeddings(resident=optimize_m1),
-                    target_head=head, target_scales=scales,
+                    target_head=head, target_scales=tuple(s for s in scales if s is not None),
                     target_mixer=weights.hc_weights(BASE + "hyper_connection_mixer", True)[:3],
                     ple=projection, gains=torch.stack(gains) + 1,
                     taps=weights.param(PLE + ".conv1d.weight").select(1, 0).T.contiguous(),
                     table=table.table, lookup=table.lut, eos=table.eos, budget=table.row_budget,
                     multipliers=table.mult.tolist(), sizes=table.sizes.tolist(), offsets=table.offsets.tolist())
+        if serial_ple:
+            if not optimize_m1 or getattr(table, "parallel_ple", False):
+                raise ValueError("serial_ple requires greedy M1 with parallel_ple disabled")
+            from rpu_backend._cpp_ext import Qwen4RowReader
+
+            bind.update(ple_reader=Qwen4RowReader(1), ple_fd=table.stream.fileno())
+        elif getattr(table, "parallel_ple", False) and (reader := table.parallel_reader()):
+            bind.update(ple_reader=reader, ple_fd=table.stream.fileno())
         if mtp:
             mapping, packed, metadata = weights.cache.get("draft_vocab", (None, head, scales))
             bind.update(mtp_head=packed, mtp_scales=metadata, mtp_map=mapping,

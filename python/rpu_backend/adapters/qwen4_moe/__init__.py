@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import threading
@@ -34,6 +34,13 @@ class Profile:
     merge_rows: int
     ple_file: Path | None = None
     verify_k256: bool = False
+    parallel_ple: bool = False
+    w8_attention_layers: tuple[int, ...] = ()
+    w8_expert_layers: tuple[int, ...] = ()
+    expert_fp8_source: Path | None = None
+    full_w8: bool = False
+    guarded_qsa: bool = False
+    compact_top512: bool = False
 
     @property
     def mtp(self):
@@ -87,17 +94,24 @@ def _install(profile, limit, resources):
     from .speculative_decode import Generator
     from .text_model import Text
 
-    table = resources.enter_context(PleTable(profile.root, ple_file=profile.ple_file))
+    table = resources.enter_context(PleTable(
+        profile.root, ple_file=profile.ple_file, parallel_ple=profile.parallel_ple,
+    ))
     weights = Weights(
         profile.root, "rpu", grouped=True, join_projections=True, decode_graph=True,
-        expert_cache=profile.expert_cache, head_precision="w4", rpu_selection=True,
-        wide_prefill=True, sparse_kv=True, stack_w4=True, packed_stack=True, fast_stack=True,
-        branch_w4=True, compact_gates=True, fused_draft=profile.mtp,
+        expert_cache=profile.expert_cache, head_precision="w8" if profile.full_w8 else "w4",
+        rpu_selection=True, wide_prefill=True, sparse_kv=True, packed_stack=True, fast_stack=True,
+        stack_w4=not profile.full_w8, stack_w8=profile.full_w8, branch_w4=not profile.full_w8,
+        projection_precision="fp16", compact_gates=True, fused_draft=profile.mtp,
+        w8_attention_layers=profile.w8_attention_layers, w8_expert_layers=profile.w8_expert_layers,
+        expert_fp8_source=profile.expert_fp8_source,
     )
     resources.callback(weights.close)
     weights.merge_rows = profile.merge_rows
     if profile.optimize_m1:
         _install_m1_plan(weights.graph)
+        if profile.guarded_qsa:
+            weights.graph.set_guarded_qsa(True)
     if profile.verify_k256:
         weights.graph.set_verify_k256(True)
     if profile.mtp:
@@ -109,6 +123,19 @@ def _install(profile, limit, resources):
     stack.install_chunk(model)
     stack.install_index(model)
     stack.install_selection(model)
+    if profile.compact_top512:
+        # The native gate checks the installed index and frozen REF before capture.
+        try:
+            admitted = weights.graph.set_compact_top512(True)
+        except (AttributeError, RuntimeError) as exc:
+            raise RPUBackendError(
+                f"compact_top512 requires a compatible Qwen4Decode graph before first capture: {exc}"
+            ) from exc
+        if admitted is not True:
+            raise RPUBackendError(
+                "compact_top512 requires the installed TP8 index and an approved REF "
+                "with audited qwen4_qsa_top512_m1 graph contracts"
+            )
     weights.release_sources()
     generator = Generator(model)
     generator.decode_session = NativeDecoder(generator, profile.mtp, optimize_m1=profile.optimize_m1)
@@ -131,6 +158,7 @@ class Qwen4Generation(torch.nn.Module):
         self._gate = threading.RLock()
         self._resources = ExitStack()
         self._engine = None
+        self._shared_prefix = None
         self._closed = False
         self._context_limit = MAX_CONTEXT
         self.last_metrics = {}
@@ -148,6 +176,7 @@ class Qwen4Generation(torch.nn.Module):
         with self._gate:
             if self._closed:
                 return
+            self._shared_prefix = None
             self._closed = True
             self._engine = None
             try:
@@ -155,11 +184,24 @@ class Qwen4Generation(torch.nn.Module):
             finally:
                 _release_live_instance(self)
 
+    @property
+    def expert_scale_method(self):
+        """Report the installed routed experts' RTN scale policy."""
+        with self._gate:
+            if self._engine is None:
+                raise RPUBackendError("Qwen4 is not installed")
+            return self._engine.model.w.expert_scale_method
+
     def graph_stats(self):
         with self._gate:
             if self._engine is None:
                 raise RPUBackendError("Qwen4 is not installed")
-            return self._engine.model.w.graph_stats()
+            weights = self._engine.model.w
+            stats = weights.graph_stats()
+            if self._profile.guarded_qsa:
+                # Graph replay reuses the sequence without a new host emission.
+                stats["guarded_qsa_emissions"] = weights.graph.guarded_qsa_count()
+            return stats
 
     @torch.inference_mode()
     def forward(self, input_ids, *, logits_to_keep=1, use_cache=False):
@@ -172,6 +214,7 @@ class Qwen4Generation(torch.nn.Module):
             if self._engine is None:
                 raise RPUBackendError("install Qwen4 on the RPU before forward")
             ids = _check_inputs(input_ids, 0, self._context_limit, prefill_only=True)
+            self._shared_prefix = None
             self.last_metrics = {}
             mark_first_forward_done(self)
             try:
@@ -186,9 +229,92 @@ class Qwen4Generation(torch.nn.Module):
                 self.close()
                 raise
 
+    def clear_prefix_cache(self):
+        """Discard the one opt-in prompt snapshot. Serialized with generate and close."""
+        with self._gate:
+            self._shared_prefix = None
+
+    def _shared_length(self, requested, length):
+        if type(requested) is not int or not 0 <= requested <= length:
+            raise ValueError("shared_prefix_tokens must be an integer within the prompt")
+        if requested == 0:
+            return 0
+        if not self._profile.optimize_m1 or self._profile.mtp:
+            raise ValueError("shared_prefix_tokens requires optimize_m1=True without a draft")
+        from .sparse_kv_cache import DEVICE_INDEX_START, PREFILL_WINDOW
+
+        # Preserve the normal window boundaries. At DEVICE_INDEX_START the
+        # preceding window still uses the host index. Require a full device window.
+        aligned = requested // PREFILL_WINDOW * PREFILL_WINDOW
+        if aligned < DEVICE_INDEX_START + PREFILL_WINDOW:
+            return 0
+        # Keep earlier windows and the <128-row tail on the ordinary path.
+        # _prompt_spans only groups whole blocks, starting at the same offset
+        # in the last window. A standalone block selects a different graph.
+        if self._profile.merge_rows != 512:
+            return aligned
+        end = length // 128 * 128
+        start = (end - 1) // PREFILL_WINDOW * PREFILL_WINDOW
+        if aligned != start or end - start < 256:
+            return aligned
+        if requested >= end:
+            return end
+        # The full window also supports the verified 30 + 2 block split.
+        if end - start == PREFILL_WINDOW and requested >= end - 256:
+            return end - 256
+        cut = requested // 512 * 512
+        if end - cut == 128:
+            cut -= 512
+        return max(start, cut)
+
+    def _prefill_shared(self, engine, ids, length, budget, cleanup):
+        from .native_session import ATTENTION
+        from .sparse_kv_cache import CompactKV, private_suffix
+
+        tokens = tuple(ids[:length])
+        session = engine.decode_session
+        cached = self._shared_prefix
+        if (cached is not None and cached[0] is session and cached[1].owner is engine.owner
+                and cached[1].ids == tokens):
+            base, reused = cached[1], length
+        else:
+            # Release the previous banks before allocating the replacement.
+            self._shared_prefix = None
+            del cached
+            base = engine.prefill(ids[:length], mtp=False)
+            if (base.owner is not engine.owner or base.ids != tokens or base.draft is not None
+                    or base.target["position"] != length):
+                raise RPUBackendError("invalid Qwen4 shared prefix")
+            for name in ATTENTION:
+                bank = base.target[name]
+                if (not isinstance(bank, CompactKV) or not bank.device_index
+                        or bank.length != length or bank.arena.used != length):
+                    raise RPUBackendError("incomplete Qwen4 shared attention bank")
+                # Only an explicit private cursor may write beyond this boundary.
+                bank.arena.sealed = True
+            base = replace(base, next_logits=base.next_logits.clone())
+            self._shared_prefix = (session, base)
+            reused = 0
+        views = private_suffix([base.target[k] for k in ATTENTION], length, len(ids), budget - 1, cleanup)
+        if views is not None:
+            target = base.target.copy()
+            target.update(zip(ATTENTION, views, strict=True))
+            base = replace(base, target=target)
+        if length != len(ids):
+            base = engine.prefill(ids, mtp=False, prefix=base)
+        return base, reused, views is not None
+
     @torch.inference_mode()
-    def generate(self, input_ids, *, max_new_tokens, eos_token_id=None, do_sample=False):
-        """Greedy targets, optionally verified with the installed single-candidate draft."""
+    def generate(self, input_ids, *, max_new_tokens, eos_token_id=None, do_sample=False,
+                 shared_prefix_tokens=0):
+        """Greedy targets with optional draft verification or explicit m=1 prefix reuse.
+
+        Pass a positive shared_prefix_tokens on each related request to retain
+        one exact prefix of at least 36864 tokens. With 512-row merging the
+        last window also accepts cuts between groups, or 256 rows before
+        the end of a full window. Other windows stay intact.
+        The default discards any retained prefix.
+        """
         if do_sample is not False:
             raise ValueError("Qwen4 supports deterministic generation only")
         with self._gate:
@@ -197,24 +323,40 @@ class Qwen4Generation(torch.nn.Module):
                 raise RPUBackendError("install Qwen4 on the RPU before generation")
             ids = _check_inputs(input_ids, max_new_tokens, self._context_limit)
             stop = _stop_ids(eos_token_id)
+            shared = self._shared_length(shared_prefix_tokens, len(ids))
             mtp = self._profile.mtp
             self.last_metrics = {}
             mark_first_forward_done(self)
             try:
                 started = time.perf_counter()
-                prefix = engine.prefill(ids, mtp=mtp)
-                prefill_s = time.perf_counter() - started
-                answer, stats = engine.generate(prefix, max_new_tokens, k=int(mtp), stop=stop,
-                                                experimental_batch=mtp)
-                if not mtp and (stats["accepted"] or stats["proposed"]):
-                    raise RPUBackendError("draft computation in a greedy Qwen4 session")
+                borrowed = False
+                with ExitStack() as cleanup:
+                    if shared:
+                        prefix, reused, borrowed = self._prefill_shared(
+                            engine, ids, shared, max_new_tokens, cleanup
+                        )
+                    else:
+                        self._shared_prefix = None
+                        reused = 0
+                        prefix = engine.prefill(ids, mtp=mtp)
+                    prefill_s = time.perf_counter() - started
+                    answer, stats = engine.generate(prefix, max_new_tokens, k=int(mtp), stop=stop,
+                                                    experimental_batch=mtp)
+                    if not mtp and (stats["accepted"] or stats["proposed"]):
+                        raise RPUBackendError("draft computation in a greedy Qwen4 session")
+                    if shared_prefix_tokens:
+                        finishing = time.perf_counter()
+                if shared_prefix_tokens:
+                    cleanup_s = time.perf_counter() - finishing
             except BaseException:
                 # Native graphs may have advanced a private suffix or failed
                 # mid-capture. Do not reuse their mutable inputs on retry.
                 self.close()
                 raise
             self.last_metrics = dict(prefill_s=prefill_s, decode_s=stats["seconds"],
-                                     accepted=stats["accepted"], proposed=stats["proposed"], reused=0)
+                                     accepted=stats["accepted"], proposed=stats["proposed"], reused=reused)
+            if shared_prefix_tokens:
+                self.last_metrics.update(cached_prefix_tokens=shared, borrowed_kv=borrowed, cache_cleanup_s=cleanup_s)
             return torch.tensor([ids + list(answer)], dtype=torch.long, device="cpu")
 
 
@@ -249,13 +391,32 @@ class Qwen4MoeAdapter:
     @staticmethod
     def load_pretrained(path, *, config, dtype, expert_cache=None, draft_vocab=None,
                         optimize_m1=False, merge_rows=512, ple_file=None, verify_k256=False,
-                        local_files_only=True, **unsupported):
-        from .checkpoint_weights import validate
+                        parallel_ple=False, guarded_qsa=False, compact_top512=False,
+                        w8_attention_layers=(), w8_expert_layers=(), expert_fp8_source=None,
+                        full_w8=False, local_files_only=True, **unsupported):
+        from .checkpoint_weights import attention_layers_w8, expert_layers_w8, validate
 
         if unsupported:
             raise ValueError(f"Unsupported Qwen4 options: {sorted(unsupported)}")
         if dtype is not torch.float16 or type(optimize_m1) is not bool:
             raise ValueError("Qwen4 requires FP16 activations and a boolean optimize_m1")
+        for name, enabled in (("guarded_qsa", guarded_qsa), ("compact_top512", compact_top512)):
+            if type(enabled) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+            if enabled and (not optimize_m1 or draft_vocab is not None or verify_k256):
+                raise ValueError(f"{name} requires optimize_m1=True without a draft or verification")
+        layers = attention_layers_w8(w8_attention_layers)
+        if type(full_w8) is not bool or (full_w8 and (layers or w8_expert_layers)):
+            raise ValueError("full_w8 must be boolean and cannot be combined with layer overrides")
+        if full_w8 and not isinstance(w8_expert_layers, (list, tuple)):
+            raise ValueError("w8_expert_layers must be a list or tuple")
+        experts = expert_layers_w8(tuple(range(40)) if full_w8 else w8_expert_layers, expert_fp8_source)
+        if experts and (not optimize_m1 or draft_vocab is not None or verify_k256):
+            raise ValueError("W8 experts require optimize_m1=True without a draft or verification")
+        if layers and (not optimize_m1 or draft_vocab is not None):
+            raise ValueError("w8_attention_layers requires optimize_m1=True without a draft")
+        if type(parallel_ple) is not bool:
+            raise ValueError("parallel_ple must be a boolean")
         if type(merge_rows) is not int or merge_rows not in (0, 256, 384, 512):
             raise ValueError("merge_rows must be 0, 256, 384 or 512")
         if type(verify_k256) is not bool or (verify_k256 and draft_vocab is None):
@@ -271,7 +432,14 @@ class Qwen4MoeAdapter:
         ple = Path(ple_file).resolve(strict=True) if ple_file is not None else None
         if ple is not None and not ple.is_file():
             raise ValueError("ple_file must be a regular copy of ple_ngram_fp8.bin")
-        return Qwen4Generation(config, Profile(root, cache, vocab, optimize_m1, merge_rows, ple, verify_k256))
+        source = Path(expert_fp8_source).resolve(strict=True) if experts else None
+        if source is not None and not source.is_dir():
+            raise ValueError("expert_fp8_source must be an FP8 checkpoint directory")
+        profile = Profile(root, cache, vocab, optimize_m1, 0 if full_w8 else merge_rows, ple,
+                          verify_k256, parallel_ple, w8_attention_layers=layers,
+                          w8_expert_layers=experts, expert_fp8_source=source, full_w8=full_w8,
+                          guarded_qsa=guarded_qsa, compact_top512=compact_top512)
+        return Qwen4Generation(config, profile)
 
     @torch.inference_mode()
     def to_rpu(self):
@@ -293,7 +461,7 @@ class Qwen4MoeAdapter:
             _claim_live_instance(model)
             try:
                 if not hasattr(_cpp_ext, "qwen4_check_programs"):
-                    raise RPUBackendError("Qwen4 needs the matching R14 native backend. See examples/internal/qwen4.")
+                    raise RPUBackendError("Qwen4 needs the matching R45 native backend. See examples/internal/qwen4.")
                 _cpp_ext.qwen4_check_programs()
                 model._rpu_swizzle_started = True
                 engine = _install(model._profile, limit, model._resources)

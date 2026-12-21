@@ -21,26 +21,29 @@
     }
 
     template<class Kernel>
-    static void set_k2048_regs(Kernel* kernel, uint32_t input, uint32_t output, bool qkv) {
-        const uint16_t width = qkv ? 1152 : 1600;
+    static void set_n64_regs(Kernel* kernel, uint32_t input, uint32_t output, uint16_t width, uint16_t k) {
         const uint16_t tiles = width / 64;
         rpu_pl_tiling::set_parallel_linear_w4_group_regs(*kernel, {
-            {input, 0, output, 0, 1, width, 2048, 0, 8, 4096, 2u * width, 0, 1, 1},
-            32, 64, 4096u * tiles, 0, false});
+            {input, 0, output, 0, 1, width, k, 0, 8, 2u * k, 2u * width, 0, 1, 1},
+            32, static_cast<uint16_t>(k / 32), 4096u * tiles, 0, false});
         TORCH_CHECK(kernel->set_regs(64, tiles) == 0 &&
                         kernel->set_regs(65, uint16_t{1}) == 0 &&
                         kernel->set_regs(66, uint16_t{1}) == 0,
-                    "Qwen4 K2048 projection grid register setup failed");
+                    "Qwen4 N64 projection grid register setup failed");
     }
 
     // All specializations use the signed G32 graph address slots. Census
     // is handled by the regular projection path. Keep both DDR owners live.
-    enum class M1Projection { Gate, Up, K2048 };
+    enum class M1Projection { Gate, Up, K2048, GdnInput, SharedDown };
     static void launch_m1_projection(const at::Tensor& w, const at::Tensor& s,
                                      uint32_t input, uint32_t output, M1Projection op,
-                                     std::optional<uint32_t> alpha = std::nullopt) {
-        const bool up = op == M1Projection::Up, k2048 = op == M1Projection::K2048;
-        const auto id = k2048 ? KernelId::PL_U_INT4_ACC32_M32N64K768
+                                     std::optional<uint32_t> alpha = std::nullopt,
+                                     bool short_gate = false, bool shared_gate = false) {
+        TORCH_CHECK((!short_gate || op == M1Projection::Gate) && (!shared_gate || short_gate), "Invalid Qwen4 HC gate route");
+        const bool up = op == M1Projection::Up, k2048 = op == M1Projection::K2048 || op == M1Projection::GdnInput;
+        const bool down = op == M1Projection::SharedDown;
+        const auto id = down ? KernelId::PL_U_INT4_ACC32_M352N64K128
+                           : k2048 ? KernelId::PL_U_INT4_ACC32_M32N64K768
                            : up ? KernelId::PL_U_INT4_ACC32_M112N128K256
                                 : KernelId::PL_U_INT4_ACC32_M64N32K768;
         auto& graph = RpuKernelGraph::active();
@@ -55,12 +58,16 @@
                     "Unaligned Qwen4 W4 operands");
         rpu_ddr_flush(w.data_ptr());
         rpu_ddr_flush(s.data_ptr());
-        auto* kernel = graph.get_kernel_reset(alpha ? "qwen4_hc_silu_up_m1" :
+        auto* kernel = graph.get_kernel_reset(shared_gate ? "r28_gate_one" :
+                                              short_gate ? "r27_gate_direct" :
+                                              alpha ? "qwen4_hc_silu_up_m1" :
+                                              down ? "r27_down_n64" :
+                                              op == M1Projection::GdnInput ? "r27_gdn_thin" :
                                               k2048 ? "qwen4_gdn_in_m1" :
                                               up ? "qwen4_hc_up_m1" : "qwen4_hc_w4a16_m1_gate4");
         TORCH_CHECK(kernel, "Missing Qwen4 W4 M1 kernel");
-        if (k2048)
-            set_k2048_regs(kernel, input, output, w.size(0) == 9216);
+        if (k2048 || down)
+            set_n64_regs(kernel, input, output, w.size(0) / tp, down ? 512 : 2048);
         else if (up)
             set_hc_up_regs(kernel, input, output);
         else
@@ -70,11 +77,28 @@
         writer.write(*kernel);
         auto* queue = GET_QUEUE(tp);
         queue->set_broadcast_mode(true);
-        queue->enqueu_kernel(*kernel, {static_cast<uint16_t>(k2048 ? w.size(0) / (tp * 64) : up ? 8 : 2), 1, 1}, qwen4::ranks(tp));
+        queue->enqueu_kernel(*kernel, {static_cast<uint16_t>((k2048 || down) ? w.size(0) / (tp * 64) : up ? 8 : 2), 1, 1}, qwen4::ranks(tp));
     }
 
-    // GDN and shared-KV QKV have 25 and 18 full N64 tiles per rank.
-    static void launch_k2048(uint32_t input, const Projections& q, uint32_t output, int n) {
+    // Shared expert gate/up uses two full N64 tiles per rank and the
+    // same K2048 address steps as GDN. Down has one K512 block and four tiles.
+    static void shared_projection27(uint32_t input, const Projections& tensors, uint32_t output, bool down) {
+        const auto& w = tensors.at(down ? 2 : 0);
+        const auto& s = tensors.at(down ? 3 : 1);
+        const int k = down ? 512 : 2048, n = down ? 2048 : 1024;
+        TORCH_CHECK(w.device().type() == at::kPrivateUse1 && w.scalar_type() == at::kByte &&
+                    w.is_contiguous() && w.dim() == 2 && w.size(0) == n && w.size(1) == k/2 &&
+                    s.device() == w.device() && s.scalar_type() == at::kHalf && s.is_contiguous() &&
+                    s.dim() == 2 && s.size(0) == 32 && s.size(1) == n * k / 1024 &&
+                    ((input | output) & 31u) == 0, "Invalid Qwen4 shared W4 G32 projection");
+        launch_m1_projection(w, s, input, output, down ? M1Projection::SharedDown : M1Projection::K2048);
+    }
+
+    // QKV consumes 18 full N64 tiles per rank. Direct GDN consumes 24
+    // full tiles and two groups of four gates at offsets 1536 and 1552.
+    static void launch_k2048(uint32_t input, const Projections& q, uint32_t output, int n,
+                             bool gate_tail = false) {
+        TORCH_CHECK(!gate_tail || n == 12800, "Qwen4 gate tail requires direct GDN");
         const auto& w = q.at(0);
         const auto& s = q.at(1);
         TORCH_CHECK(w.device().type() == at::kPrivateUse1 && w.dim() == 2 &&
@@ -83,14 +107,15 @@
                         s.device() == w.device() && s.dim() == 2 && s.is_contiguous() &&
                         s.scalar_type() == at::kHalf && s.size(0) == 32 && s.size(1) == 2 * n,
                     "Invalid Qwen4 W4 G32 K2048 matrix or scales");
-        launch_m1_projection(w, s, input, output, M1Projection::K2048);
+        launch_m1_projection(w, s, input, output, gate_tail ? M1Projection::GdnInput : M1Projection::K2048);
     }
 
     // The HC matrix has 32 bottleneck channels and four gate channels per
     // rank. Its last 28 physical rows are padding. The M1-only kernel reads
     // the first four threads of the second N32 block, producing one gate
     // vector at offset 32. Keep both packed owners and their DDR steps.
-    static void launch_hc_gate4(uint32_t input, const Projections& hc, uint32_t output) {
+    static void launch_hc_gate4(uint32_t input, const Projections& hc, uint32_t output,
+                                bool short_gate = false, bool shared_gate = false) {
         const auto& w = hc[1];
         const auto& s = hc[2];
         TORCH_CHECK(w.device().type() == at::kPrivateUse1 && w.dim() == 2 &&
@@ -99,7 +124,7 @@
                         s.device() == w.device() && s.dim() == 2 && s.is_contiguous() &&
                         s.scalar_type() == at::kHalf && s.size(0) == 32 && s.size(1) == 4096,
                     "Invalid Qwen4 W4 G32 HC matrix or scales");
-        launch_m1_projection(w, s, input, output, M1Projection::Gate);
+        launch_m1_projection(w, s, input, output, M1Projection::Gate, std::nullopt, short_gate, shared_gate);
     }
 
     // Each rank owns 1024 outputs. Eight full N128 tiles consume one
@@ -121,12 +146,12 @@
     // read. Each rank emits its 32 bottleneck channels and a 16-wide gate tile.
     template<class Alloc>
     static uint32_t packed_mix(uint32_t z, const Projections& hc, uint32_t alpha,
-                               Alloc alloc, int rows, bool gate4_m1 = false) {
+                               Alloc alloc, int rows, bool gate4_m1 = false, bool short_gate = false, bool shared_gate = false) {
         const int stride = hc[1].size(0) / tp;
         const auto joined = alloc(rows * stride);
         const auto all = alloc(rows * 256), out = alloc(rows * 1024);
         if (gate4_m1 && rows == 1 && stride == 64 && hc[1].scalar_type() == at::kByte)
-            launch_hc_gate4(z, hc, joined);
+            launch_hc_gate4(z, hc, joined, short_gate, shared_gate);
         else
             decode_projection(z, hc[1], joined, rows, tp * stride, 8192, &hc, 1);
         // Keep peer shards live until every receiver has gathered all 256
@@ -183,6 +208,49 @@
         return out;
     }
 
+    // These private programs use the stock W8 DDR register contract. A block
+    // writes 32 FP16 columns or a final 16, with a K2048 reduction in two steps.
+    static bool try_m1_w8(uint32_t input, const at::Tensor& w, const at::Tensor& s,
+                          uint32_t output, int64_t rows, int n, int k) {
+        if (rows != 1 || k != 2048 || (n != 384 && n != 640 && n != 9216) ||
+            ((input | output) & 31u) != 0 || w.scalar_type() != at::kChar ||
+            w.device().type() != at::kPrivateUse1 || w.dim() != 2 ||
+            w.size(0) != n || w.size(1) != k || !w.is_contiguous() ||
+            s.scalar_type() != at::kHalf || !(s.device() == w.device()) ||
+            s.dim() != 1 || s.size(0) != n || !s.is_contiguous() ||
+            rhino_lkn::RpuGetDevAddr(w.data_ptr()) % 256 != 0 ||
+            rhino_lkn::RpuGetDevAddr(s.data_ptr()) % 256 != 0)
+            return false;
+        const auto id = n == 384 ? KernelId::PL_U_INT8_ACC32_M176N32K384 :
+                        n == 640 ? KernelId::PL_U_INT8_ACC32_M112N64K384 :
+                                   KernelId::PL_U_INT8_ACC32_M128N32K512;
+        auto& graph = RpuKernelGraph::active();
+        auto writer = graph.stage_kernel_ddr_registers(id, {
+            {{GraphDdrRegisterRole::Int8ModelWeight, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 2, 3}, w},
+            {{GraphDdrRegisterRole::PerChannelScale, GraphDdrRegisterAccess::Read,
+              GraphDdrRegisterEncoding::DevAddrShift8LoHi, 20, 21}, s},
+        });
+        rpu_ddr_flush(w.data_ptr());
+        rpu_ddr_flush(s.data_ptr());
+        auto* kernel = graph.get_kernel_reset(n == 384 ? "r27_w8_wide" :
+                                              n == 640 ? "r27_index_wide" : "r27_qkv_ahead");
+        TORCH_CHECK(kernel, "Missing Qwen4 W8 M1 kernel");
+        const auto cols = static_cast<uint32_t>(n / tp);
+        const auto blocks = static_cast<uint16_t>((cols + 31) / 32);
+        rpu_pl_tiling::set_parallel_linear_regs(*kernel, {
+            input, 0, output, 0, 1, cols, 2048, 0, 8, 4096, cols * 2, 0, 1, 1});
+        writer.write(*kernel);
+        TORCH_CHECK(kernel->set_regs(64, blocks) == 0 &&
+                        kernel->set_regs(65, uint16_t{1}) == 0 &&
+                        kernel->set_regs(66, uint16_t{1}) == 0,
+                    "Qwen4 W8 M1 grid register setup failed");
+        auto* queue = GET_QUEUE(tp);
+        queue->set_broadcast_mode(true);
+        queue->enqueu_kernel(*kernel, {blocks, 1, 1}, qwen4::ranks(tp));
+        return true;
+    }
+
     // Each rank needs just its own 256 columns of each normalized stream.
     // Preserve the (0+2)+(1+3) reduction before exchanging the folded row.
     template<class Alloc>
@@ -212,17 +280,20 @@
 
     template<class Alloc>
     static bool hc_four(uint32_t x, uint32_t z, uint32_t gamma, uint64_t* norm_live,
-                        Alloc alloc, int rows, const at::Tensor* fixed_norm = nullptr, bool m1 = false) {
+                        Alloc alloc, int rows, const at::Tensor* fixed_norm = nullptr, bool m1 = false,
+                        bool send = false, bool reuse_norm = false, bool* published = nullptr) {
         constexpr bool enabled = true;
         if (!enabled || rows > 4) return false;
         SpmAllocator::ScopedTemporary scope;
         constexpr int streams = 4;
         const int span = rows * hidden;
         const auto local = alloc(span), norm = alloc(span);
-        if (fixed_norm)
-            rpu_launch_ddr_scatter_spm_dma(*fixed_norm, 0, hidden, 2 * hidden, gamma, streams);
-        else
-            rpu_launch_ddr_scatter_spm_dma_mutable(norm_live, 0, hidden, 2 * hidden, gamma, streams);
+        if (!reuse_norm) {
+            if (fixed_norm)
+                rpu_launch_ddr_scatter_spm_dma(*fixed_norm, 0, hidden, 2 * hidden, gamma, streams);
+            else
+                rpu_launch_ddr_scatter_spm_dma_mutable(norm_live, 0, hidden, 2 * hidden, gamma, streams);
+        }
         auto source = x;
         if (rows > 1) {
             source = alloc(streams * span);
@@ -230,6 +301,16 @@
         }
         const bool direct = m1 && rows == 1 && ((x | z | gamma | norm) & 31u) == 0 &&
             !RpuKernelGraph::active().kernel_register_census_active();
+        if (direct && send) {
+            if (published) *published = true;
+            // x, gamma and the four output rows occupy disjoint live buffers.
+            // Owner i reads only x[i] and its own gamma. Publish row i to the
+            // same offset on all peers before the packed mix can consume z.
+            graph_dma::emit_barrier(0, 0);
+            qwen4::launch_local("r27_hc_send8", 1, {x, z, gamma}, std::nullopt, streams);
+            graph_dma::emit_barrier(0, 0);
+            return true;
+        }
         if (direct && rpu_graph_program_contracts::audited_contracts(
                 KernelCache::instance().active_oplib_sha256(), "qwen4_hc_norm_m1")) {
             qwen4::launch_local("qwen4_hc_norm_m1", 1, {x, norm, gamma}, std::nullopt, streams);
@@ -246,12 +327,39 @@
         return true;
     }
 
+    // The pending projection and gate survive one sublayer scope. Core i
+    // owns row i until the two boundaries where only core zero exports x.
+    // Require barriers across *all* peers before overwriting either input.
+    static void update_hc(uint32_t x, uint32_t part, uint32_t gates,
+                          uint32_t z = 0, uint32_t gamma = 0) {
+        TORCH_CHECK(x && part && gates && bool(z) == bool(gamma) &&
+                    ((x | part | gates | z | gamma) & 31u) == 0,
+                    "Invalid Qwen4 HC owner buffers");
+        graph_dma::emit_barrier(0, 0);
+        if (z)
+            qwen4::launch_local("r30_hc_join", 1, {x, z, gamma, part, gates}, std::nullopt, 4);
+        else
+            qwen4::launch_local("r30_hc_end", 1, {x, part, gates}, std::nullopt, 4);
+        graph_dma::emit_barrier(0, 0);
+    }
+
     template<class Alloc>
     static uint32_t stack_hc(uint32_t x, const std::vector<at::Tensor>& hc,
-                             uint32_t injection, uint64_t* norm_live, Alloc alloc, bool gate4_m1 = false, bool fixed_weights = false) {
+                             uint32_t injection, uint64_t* norm_live, Alloc alloc, bool gate4_m1 = false,
+                             bool fixed_weights = false, bool send = false, bool blend = false,
+                             uint32_t kept_gamma = 0, bool load_gamma = false, bool shared_gate = false,
+                             uint32_t previous = 0) {
         constexpr int streams = 4, width = streams * hidden;
-        const auto gamma = alloc(width), normalized = alloc(width);
-        if (!hc_four(x, normalized, gamma, norm_live, alloc, 1, fixed_weights ? &hc[0] : nullptr, gate4_m1)) {
+        const auto gamma = kept_gamma ? kept_gamma : alloc(width), normalized = alloc(width);
+        bool published = false;
+        if (previous) {
+            TORCH_CHECK(shared_gate && send && kept_gamma && !load_gamma,
+                        "Qwen4 HC update requires replicated gates and resident normalization");
+            update_hc(x, previous, injection, normalized, gamma);
+            published = true;
+        } else if (!hc_four(x, normalized, gamma, norm_live, alloc, 1, fixed_weights ? &hc[0] : nullptr,
+                            gate4_m1, send, kept_gamma && !load_gamma, &published)) {
+            TORCH_CHECK(!kept_gamma, "Qwen4 retained gamma requires four HC streams");
             if (fixed_weights)
                 rpu_launch_ddr_broadcast_spm_dma(hc[0], 0, width, gamma, tp);
             else
@@ -262,7 +370,7 @@
         }
         uint32_t projected = 0;
         if (hc.size() > 4) {
-            projected = packed_mix(normalized, hc, injection, alloc, 1, gate4_m1);
+            projected = packed_mix(normalized, hc, injection, alloc, 1, gate4_m1, blend, shared_gate && published);
         } else {
             const auto logits = alloc(16);
             rpu_launch_linear_spm_to_spm_kernel(normalized, hc[3], logits, 1, tp * 16, width, 1, tp);
@@ -275,7 +383,10 @@
             rpu_graph_program_contracts::audited_contracts(
                 KernelCache::instance().active_oplib_sha256(), "qwen4_hc_blend_m1")) {
             const auto out = alloc(hidden);
-            peer_read("qwen4_hc_blend_m1", 8, {normalized, projected, out});
+            // Shard i of z is identical on all ranks. Two CTAs on rank i
+            // publish the same 256 columns to disjoint sets of four receivers.
+            peer_read(blend ? "r27_blend_pair" : "qwen4_hc_blend_m1", blend ? 2 : 8,
+                      {normalized, projected, out});
             return out;
         }
         return fold_streams(normalized, hc, alloc, projected);
@@ -337,11 +448,12 @@
     static void moe_select(uint32_t input, const StackLayer& layer, uint32_t ids, uint32_t joint,
                            uint32_t partial, uint32_t logits, uint32_t probabilities, uint32_t scores,
                            uint32_t selected, int rows, Alloc allocate, const GdnRead* read = nullptr,
-                           bool sorted_top8 = false) {
+                           bool sorted_top8 = false, bool addr23 = false, bool network = false) {
         constexpr int local_experts = experts / tp;
         if (layer.router.scalar_type() != at::kChar) {
             rpu_launch_linear_spm_to_spm_kernel(input, layer.router, partial, rows, experts, hidden, 1, tp);
-        } else {
+        } else if (!(fast_w8_ && network && !read &&
+                     try_m1_w8(input, layer.router, layer.gate, joint, rows, 384, hidden))) {
             rpu_launch_linear_spm_to_spm_acc16_kernel(input, layer.router, joint, rows, 384, hidden,
                                                      1, tp, 0, layer.gate, 0, 0, true);
             if (rows != 1)
@@ -350,11 +462,22 @@
         // The next GDN bank owns a distinct allocation. Its seven DMA
         // streams can overlap the local router gather and the selection.
         if (read) read->start();
+        // The first 32 FP16 logits of each packed W8 shard are consecutive.
+        // Protect both peer reads and SPM reuse. Keep the split path whenever
+        // a GDN prefetch can overlap it, or the input cannot be read directly.
+        if (network && !read && layer.router.scalar_type() == at::kChar && (partial & 31u) == 0) {
+            peer_read("r27_rotate_route", 1, {partial, ids, scores, selected});
+            return;
+        }
         gather(partial, logits, local_experts, rows);
         rpu_launch_softmax_c16_spm_kernel(logits, probabilities, rows, experts, tp);
         if (sorted_top8) {
             // Emit the eight probabilities in expert order and raw uint16 IDs.
-            qwen4::launch_local("qwen4_moe_top8_m1", 1, {probabilities, ids, scores, selected});
+            // Sort the FP16 probabilities. Choosing logits before the softmax
+            // rounding would change the selected set at an eighth-place tie.
+            qwen4::launch_local(network ? "r27_route_inline" :
+                                addr23 ? "r23_qwen4_moe_top8_addr" : "qwen4_moe_top8_m1",
+                                1, {probabilities, ids, scores, selected});
             return;
         }
         auto top = [&](uint32_t prob, int count, uint32_t values, uint32_t indices) {
@@ -376,12 +499,14 @@
 
     template<class Alloc>
     static void moe_shared(uint32_t input, const StackLayer& layer, uint32_t joint,
-                           uint32_t output, int rows, Alloc allocate, bool indexed_m1 = false) {
-        SpmAllocator::ScopedTemporary shared;
+                           uint32_t output, int rows, Alloc allocate, bool indexed_m1 = false,
+                           bool retain_down = false, bool shared = false) {
+        SpmAllocator::ScopedTemporary scratch_shared;
         const bool packed = layer.router.scalar_type() == at::kChar;
         auto gates = packed ? joint + 2*32 : allocate(rows*16);
         const auto local_gate_up = allocate(rows*128), gate_up = allocate(rows*1024);
-        const auto product = allocate(rows*512), local_down = allocate(rows*hidden/tp);
+        const auto product = allocate(rows*512);
+        const auto local_down = retain_down ? output : allocate(rows*hidden/tp);
         if (!packed)
             rpu_launch_linear_spm_to_spm_kernel(input, layer.gate, gates, rows, 128, hidden, 1, tp);
         if (rows > 1) {
@@ -395,11 +520,15 @@
             !RpuKernelGraph::active().kernel_register_census_active() &&
             rpu_graph_program_contracts::audited_contracts(
                 KernelCache::instance().active_oplib_sha256(), "qwen4_moe_shared_gate_m1");
+        TORCH_CHECK(!retain_down || fuse_gate, "Qwen4 gated shard requires a packed one-row router");
         if (!fuse_gate)
             rpu_launch_eltwise_unary_spm_kernel(gates, gates, rows > 1 ? rows : 16,
                                                ValuOpType::SIGMOID, false, tp);
         const auto* weights = layer.shared.empty() ? nullptr : &layer.shared;
-        decode_projection(input, layer.gu, local_gate_up, rows, 1024, hidden, weights, 0);
+        TORCH_CHECK(!shared || (retain_down && weights && weights->size() == 4 && rows == 1),
+                    "Invalid Qwen4 shared expert route");
+        if (shared) shared_projection27(input, *weights, local_gate_up, false);
+        else decode_projection(input, layer.gu, local_gate_up, rows, 1024, hidden, weights, 0);
         // TP8 splits the four gate shards and four up shards across
         // paired ranks. Each receiver forms a complete local product.
         const bool fused_product = indexed_m1 && rows == 1 &&
@@ -413,7 +542,9 @@
             gather(local_gate_up, gate_up, 128, rows);
             rpu_launch_silu_mul_exact_strided_spm_kernel(gate_up, product, rows, 512, tp);
         }
-        decode_projection(product, layer.down, local_down, rows, hidden, 512, weights, 2);
+        if (shared) shared_projection27(product, *weights, local_down, true);
+        else decode_projection(product, layer.down, local_down, rows, hidden, 512, weights, 2);
+        if (retain_down) return;
         if (fuse_gate) {
             // Every receiver applies its own first gate to all eight peer shards.
             peer_read("qwen4_moe_shared_gate_m1", 8, {local_down, gates, output});
@@ -430,6 +561,19 @@
                                    uint32_t activations, uint32_t gate_up, uint32_t gated,
                                    std::optional<uint32_t> destination = std::nullopt) {
         constexpr int gate_columns = 128, product_columns = gate_columns / 2;
+        // Both callers validate the complete bank before capture. TP-local
+        // gate/up halves must remain adjacent for the strided SiLU.
+        if (weights.size() == 4) {
+            constexpr auto mode = static_cast<int64_t>(GroupedParallelLinearWeightMode::INT8);
+            rpu_launch_grouped_parallel_linear_spm_kernel(
+                activations, weights[0], counts, weights[1], gate_up, 0,
+                gate_columns, hidden, experts, true, tp, rows, mode, true);
+            rpu_launch_silu_mul_exact_strided_spm_kernel(gate_up, gated, rows, product_columns, tp);
+            rpu_launch_grouped_parallel_linear_spm_kernel(
+                gated, weights[2], counts, weights[3], destination.value_or(activations), 0,
+                hidden, product_columns, experts, false, tp, rows, mode, true);
+            return;
+        }
         rpu_launch_grouped_parallel_linear_uint4_spm_kernel(
             activations, weights[0], counts, weights[1], weights[2], gate_up,
             gate_columns, hidden, experts, true, tp, gate_columns, rows);
@@ -444,8 +588,14 @@
                           const StackLayer& w, Alloc alloc, int t = 1,
                           uint32_t token_table = 0, bool indexed_m1 = false,
                           bool verify_k256 = false, const GdnRead* read = nullptr,
-                          bool identity_ids = false) {
+                          bool identity_ids = false, bool z22 = false, bool addr23 = false,
+                          bool owner_sum = false, bool shared = false, bool network = false) {
         const int r = t * routes;
+        // Selection, probability reduction and the shared branch depend on
+        // the row layout. Only the indexed expert projections require W4.
+        const bool indexed_w4 = indexed_m1 && w.experts_w.size() == 6;
+        TORCH_CHECK(!verify_k256 || w.experts_w.size() == 6,
+                    "Qwen4 W8 experts require the grouped path");
         const bool packed_router = w.router.scalar_type() == at::kChar;
         const auto joint = packed_router ? alloc(t * 48) : 0;
         const auto local = packed_router && t == 1 ? joint : alloc(t * 32);
@@ -461,7 +611,9 @@
             !RpuKernelGraph::active().kernel_register_census_active() &&
             rpu_graph_program_contracts::audited_contracts(
                 KernelCache::instance().active_oplib_sha256(), "qwen4_moe_top8_m1");
-        moe_select(x, w, ids, joint, local, logits, probs, scores, selected, t, alloc, read, sorted_top8);
+        TORCH_CHECK(!network || (owner_sum && sorted_top8 && addr23 && identity_ids && indexed_w4),
+                    "Invalid Qwen4 Top8 network route");
+        moe_select(x, w, ids, joint, local, logits, probs, scores, selected, t, alloc, read, sorted_top8, addr23, network);
         const bool combine = (t == 64 || t == 128) && qwen4::vector_enabled();
         constexpr bool bins = true;
         const bool counting = combine && bins;
@@ -478,7 +630,7 @@
             const char* name = single ? "qwen4_moe_route_one_row" : (t == 2 ? "qwen4_moe_route_two_rows" : "qwen4_moe_route_four_rows");
             // Only lanes 0..7 of the first CTA emit the ordered IDs, scores
             // and token IDs. The other CTAs only fill the unused count table.
-            const int blocks = indexed_m1 ? 1 : (single ? 16 : t / 2);
+            const int blocks = indexed_w4 ? 1 : (single ? 16 : t / 2);
             qwen4::launch_local(name, blocks,
                                 {selected, scores, sorted, ordered, tokens, single ? counts : inverse});
             selected = sorted;
@@ -505,7 +657,12 @@
                     selected, keys, selected, tokens, 0, 0, 1, r, r, false, tp);
             }
         }
-        if (!single && !counting)
+        if (sorted_top8 && !indexed_w4) {
+            // Top8 already emits sorted uint16 IDs. Populate the complete
+            // 256-bin table without converting these IDs through FP16.
+            rpu_launch_moe_bincount_scalar_spm_kernel(
+                selected, selected, counts, r, experts, false, false, tp);
+        } else if (!single && !counting)
             rpu_launch_moe_bincount_scalar_spm_kernel(
                 selected, selected, counts, r, experts, true, true, tp);
         // Only an identity ID table lets us bypass the probability lookup.
@@ -516,8 +673,11 @@
             rpu_launch_moe_topk_prob_norm_fp16_spm_kernel(probs, scores, probs, t, experts, routes, tp);
 
         if (read) read->join();
-        const auto residual = alloc(t * hidden);
-        moe_shared(x, w, joint, residual, t, alloc, indexed_m1);
+        TORCH_CHECK(!owner_sum || (indexed_w4 && fused_reduce && packed_router && z22 && addr23),
+                    "Qwen4 shard reduction requires the packed one-row W4 route");
+        // Keep both the local down shard and the router gate live across the expert MLP.
+        const auto residual = alloc(owner_sum ? hidden / tp : t * hidden);
+        moe_shared(x, w, joint, residual, t, alloc, indexed_m1, owner_sum, shared);
         // The grouped down projection consumes only product. Reuse the
         // shuffled rows for its output and the not-yet-live destination
         // for gate, up and product. This bounds TP-local storage for T128.
@@ -525,7 +685,7 @@
         const auto gu = t == 128 ? y : alloc(r * 128);
         const auto product = t == 128 ? y + r * 128 * 2 : alloc(r * 64);
         if (t == 1) {
-            if (!indexed_m1)
+            if (!indexed_w4)
                 rpu_launch_tile_spm_kernel(x, expanded, 1, 1, hidden, 1, routes, 1, tp);
         } else {
             const auto indices = alloc(2 * r);
@@ -535,13 +695,14 @@
                 rpu_launch_cast_uint16_int32_spm_kernel(tokens, indices, r, tp);
             rpu_launch_gather_fp16_spm_kernel(x, indices, expanded, t, hidden, 0, r, tp);
         }
-        if (indexed_m1) {
+        if (indexed_w4) {
             TORCH_CHECK(single && r == 8 && !verify_k256, "indexed expert path requires sorted single-row routes");
             const auto& weights = w.experts_w;
-            rpu_launch_qwen4_m1_indexed_uint4_spm_kernel(
+            const auto project = z22 ? r22_launch_fixed_expert : rpu_launch_qwen4_m1_indexed_uint4_spm_kernel;
+            project(
                 x, weights[0], selected, weights[1], weights[2], gu, true);
             rpu_launch_silu_mul_exact_strided_spm_kernel(gu, product, 8, 64, tp);
-            rpu_launch_qwen4_m1_indexed_uint4_spm_kernel(
+            project(
                 product, weights[3], selected, weights[4], weights[5], expanded, false);
         } else if (verify_k256) {
             TORCH_CHECK(t == 2 && r == 16, "paired verification requires 16 expert assignments");
@@ -585,6 +746,16 @@
                 rpu_launch_scatternd_add_u16_fp16_spm_kernel(partial, tokens, expanded, t, r, hidden, tp);
             }
         }
+        if (owner_sum) {
+            // The collective takes the gate from the owner of each 256-column
+            // shard. Preserve its cyclic accumulation order. The following HC
+            // peer_read supplies the completion barrier and protects reuse.
+            TORCH_CHECK(((partial | residual | joint | y) & 31u) == 0,
+                        "Unaligned Qwen4 MoE shard");
+            graph_dma::emit_barrier(0, 0);
+            qwen4::launch_local("r27_moe_owner", 1, {partial, residual, joint + 2*32, y});
+            return;
+        }
         rpu_launch_all_reduce_sum_residual_kernel(partial, residual, y, t, hidden, tp, tp);
     }
 
@@ -594,15 +765,24 @@
         return i == target_layers || i % attention_period == attention_period - 1;
     }
 
-    static void check_projections(const std::vector<Projections>& weights, at::Device dev, bool packed) {
+    static void check_projections(const std::vector<Projections>& weights, at::Device dev, bool packed,
+                                  int64_t attention_mask = 0) {
         TORCH_CHECK((weights.size() == 40 || (packed && weights.size() == 41)) &&
                     (!packed || weights.front().size() == 16),
                     "invalid Qwen4 projection table count");
         const bool compact = packed && weights.front()[4].scalar_type() == at::kByte;
-        const bool w4 = !weights.front().empty() && weights.front()[0].scalar_type() == at::kByte;
+        const bool primary_w4 = !weights.front().empty() && weights.front()[0].scalar_type() == at::kByte;
+        // A bit selects one full-attention layer (3, 7, ..., 39). Only the
+        // compact greedy target may use shared-KV W8 attention with W4 GDN.
+        TORCH_CHECK(!attention_mask || (attention_mask > 0 &&
+                    attention_mask < (1LL << (target_layers / attention_period)) &&
+                    packed && compact && primary_w4 && weights.size() == target_layers),
+                    "invalid Qwen4 W8 attention mask or layout");
         for (size_t i = 0; i < weights.size(); ++i) {
             const auto& rows = weights[i];
             const bool full = full_attention(i);
+            const bool attention_w8 = full && (attention_mask & (1LL << (i / attention_period)));
+            const bool w4 = primary_w4 && !attention_w8;
             const int base = full && !packed ? 6 : 4;
             const bool draft_kv = i == 40 && packed && w4 && rows.size() == 18;
             TORCH_CHECK(draft_kv || rows.size() == static_cast<size_t>(base + (packed ? 12 : 0)),
@@ -627,7 +807,8 @@
                             " slot ", slot, " matrix ", matrix.sizes(), " scales ", scales.sizes(),
                             " scale offset ", scales.storage_offset());
             };
-            const bool share = packed && w4 && full && i < 40 && shared_kv(&rows);
+            const bool share = packed && primary_w4 && full && i < target_layers && shared_kv(&rows);
+            TORCH_CHECK(!attention_mask || !full || share, "Qwen4 mixed attention requires shared KV");
             check(0, full ? (packed && !share ? 12288 : 9216) : (packed ? 12800 : 12288), hidden);
             check(2, hidden, 4096);
             if (full && !packed) check(4, 12288, hidden);
@@ -664,10 +845,14 @@
     }
 
     void install_layers(const std::vector<Projections>& layers, const at::Tensor& ids,
-                        LayerLayout layout, const std::vector<Projections>* weights = nullptr) {
+                        LayerLayout layout, const std::vector<Projections>* weights = nullptr,
+                        int64_t attention_mask = 0, int64_t expert_mask = 0) {
         std::lock_guard<std::mutex> lock(mu_);
         const bool packed = layout != LayerLayout::Legacy;
         const bool sharded = layout == LayerLayout::Sharded;
+        TORCH_CHECK(!expert_mask || (expert_mask > 0 && (expert_mask >> target_layers) == 0 &&
+                    sharded && layers.size() == target_layers && indexed_m1_ && !verify_k256_),
+                    "Qwen4 W8 experts require a 40-layer greedy M1 target");
         TORCH_CHECK(stack_.empty() && !RpuKernelGraph::has_active() &&
                     (layers.size() == target_layers || (sharded && layers.size() == target_layers + 1)),
                     "Qwen4 requires a fresh owner and forty target layers with an optional draft");
@@ -675,7 +860,7 @@
         if (packed) {
             TORCH_CHECK(slots_.empty(), "install packed Qwen4 layers before capturing graphs");
             TORCH_CHECK(weights && weights->size() == layers.size(), "missing Qwen4 layer projections");
-            check_projections(*weights, dev, true);
+            check_projections(*weights, dev, true, attention_mask);
         }
         auto half = [&](const at::Tensor& w, at::IntArrayRef shape) {
             check_layout(w, dev, at::kHalf, shape, "invalid Qwen4 stack tensor, expected ", shape, ", got ", w.sizes());
@@ -695,7 +880,8 @@
             const int auxiliaries = attention ? 3 : 2;
             const int router = packed ? auxiliaries + 2 : 13;
             const int gate = packed ? router + 1 : 16;
-            TORCH_CHECK(v.size() == size_t(gate + 7), "invalid Qwen4 stack layer ", i);
+            const bool w8_experts = (expert_mask >> i) & 1;
+            TORCH_CHECK(v.size() == size_t(gate + (w8_experts ? 5 : 7)), "invalid Qwen4 stack layer ", i);
             StackLayer layer;
             const int start = packed ? 0 : 2;
             if (attention) {
@@ -753,11 +939,15 @@
                 half(layer.gate, {128, hidden});
             }
             layer.experts_w.assign(v.begin() + gate + 1, v.end());
-            check_expert_weights(layer.experts_w, dev, true);
+            if (w8_experts) check_w8_experts(layer.experts_w, dev);
+            else check_expert_weights(layer.experts_w, dev, true);
             pending.emplace_back(std::move(layer));
         }
         if (packed) stack_w8_ = *weights;
         stack_ = std::move(pending);
+        expert_w8_mask_ = expert_mask;
+        allow22_ = sharded && identity && !expert_mask && attention_mask == 1023 &&
+                   layers.size() == 40 && tp == 8 && routes == 8 && experts == 256;
         expert_ids_ = ids;
         identity_expert_ids_ = identity;
     }
@@ -775,6 +965,18 @@ public:
     void install_sharded_stack(const std::vector<Projections>& layers, const at::Tensor& ids,
                                const std::vector<Projections>& weights) {
         install_layers(layers, ids, LayerLayout::Sharded, &weights);
+    }
+
+    void install_mixed_attention(const std::vector<Projections>& layers, const at::Tensor& ids,
+                                 const std::vector<Projections>& weights, int64_t attention_mask) {
+        TORCH_CHECK(attention_mask > 0, "Qwen4 mixed attention requires selected layers");
+        install_layers(layers, ids, LayerLayout::Sharded, &weights, attention_mask);
+    }
+
+    void install_w8_experts(const std::vector<Projections>& layers, const at::Tensor& ids,
+                            const std::vector<Projections>& weights, int64_t attention_mask, int64_t expert_mask) {
+        TORCH_CHECK(expert_mask > 0, "Qwen4 requires selected W8 expert layers");
+        install_layers(layers, ids, LayerLayout::Sharded, &weights, attention_mask, expert_mask);
     }
 
     // Legacy prefill still needs its FP16 table alongside quantized decode.
@@ -808,7 +1010,7 @@ public:
     // the CPU FP32 mix. Issue both in one graph with one staging buffer.
     std::vector<at::Tensor> stack_ple(const at::Tensor& embedding, const at::Tensor& lexical,
                                      const Projections& weights, int64_t pos,
-                                     const at::Tensor& gdn, bool reuse) {
+                                     const at::Tensor& gdn, bool reuse) override {
         check_input(embedding);
         check_input(lexical);
         TORCH_CHECK(embedding.size(1) == hidden && lexical.size(1) == hidden && weights.size() == 2,
@@ -817,10 +1019,10 @@ public:
                           reuse ? StackUse::UpdateGdn : StackUse::Decode, &weights, &lexical);
     }
 
+    // Public entry points always return independent initial snapshots.
     // Only the native greedy loop owns its post-prefix recurrent banks.
-    // On the initial step both stack() and stack_ple() take independent snapshots.
     std::vector<at::Tensor> stack_update_gdn_(const at::Tensor& x, int64_t first, int64_t count,
-                                              int64_t pos, std::vector<at::Tensor> state) {
+                                              int64_t pos, std::vector<at::Tensor> state) override {
         return stack_impl(x, first, count, pos, std::move(state), StackUse::UpdateGdn);
     }
 
@@ -891,12 +1093,26 @@ public:
     }
 
 private:
+    // No TorchScript entry. The caller keeps the input owners alive. The
+    // stack rechecks the lease under mu_ before using any of those tensors.
+    at::Tensor stack_resident(const at::Tensor& x, int64_t pos,
+                              std::vector<at::Tensor> state) override {
+        auto* owner = qwen4_a2::current;
+        TORCH_CHECK(owner && owner->spm_only, "Qwen4 requires an active private GDN lease");
+        auto use = pos == owner->begin27 ? StackUse::Decode : StackUse::UpdateGdn;
+        auto out = stack_impl(x, 1, 39, pos, std::move(state), use, nullptr, nullptr, true);
+        TORCH_CHECK(out.size() == 1, "unexpected Qwen4 resident GDN output");
+        return std::move(out.front());
+    }
+
     std::vector<at::Tensor> stack_impl(const at::Tensor& x, int64_t first, int64_t count,
                                        int64_t pos, std::vector<at::Tensor> state, StackUse use,
-                                       const Projections* ple = nullptr, const at::Tensor* lexical = nullptr) {
+                                       const Projections* ple = nullptr, const at::Tensor* lexical = nullptr,
+                                       bool spm_only = false) {
         const bool cache_only = use == StackUse::RefreshDraft;
         std::lock_guard<std::mutex> guard(mu_);
         const bool verify = x.dim() == 2 && (x.size(0) == 2 || x.size(0) == 4);
+        TORCH_CHECK(!verify || !expert_w8_mask_, "Qwen4 W8 experts only support greedy target decode");
         const int rows = verify ? x.size(0) : 1;
         if (verify) {
             TORCH_CHECK(!RpuKernelGraph::has_active() && x.device().is_cpu() &&
@@ -940,7 +1156,21 @@ private:
         const bool early = pos < 2051 && (target_group || draft || (verify && count > 1) ||
                            (count == 1 && full_attention(first) && state.size() == 4));
         const bool indexed_group = (verify && count > 1) || count >= 19 || full_attention(first);
-        TORCH_CHECK(count != 39 || pos < context, "compact decode requires split layer groups");
+        auto* owner27 = qwen4_a2::current;
+        const bool initial = initial_gdn_ && owner27 && use == StackUse::Decode &&
+                             joined27_ && owner27->initial_load(pos) &&
+                             ((ple && first == 0 && count == 1) ||
+                              (joined_m1 && first == 1 && owner27->join27));
+        const bool joined_compact = joined_m1 && pos >= context && joined27_ && owner27 &&
+                                    owner27->join27 && (update_gdn || initial) && first == 1 &&
+                                    owner27->active27(this, pos, first);
+        TORCH_CHECK(!spm_only || (joined_compact && !ple && !verify && !draft && !cache_only &&
+                    owner27->can_read_prefix(this, pos, first, count)),
+                    "Qwen4 invalid private read-only GDN range");
+        TORCH_CHECK(!owner27 || !owner27->spm_only || spm_only || (ple && first == 0 && count == 1),
+                    "Qwen4 cannot resume DDR updates from a read-only prefix");
+        TORCH_CHECK(count != 39 || pos < context || joined_compact,
+                    "compact decode requires split groups outside a private joined step");
         const bool compact = indexed_group && pos >= context;
         const bool sparse = early || (pos >= 2051 && indexed_group);
         TORCH_CHECK(!sparse || ((compact || pos < context) && !index_norms_.empty() &&
@@ -950,7 +1180,7 @@ private:
         TORCH_CHECK(!compact || pos+rows <= 4*tp*stripe,
                     "Qwen4 verification crosses an index stripe boundary");
         std::vector<at::Tensor> next(1);
-        next.reserve(1 + count * rows);
+        if (!spm_only) next.reserve(1 + count * rows);
         std::array<int, 40> index{};
         int cursor = 0;
         for (int j = 0; j < count; ++j) {
@@ -985,6 +1215,9 @@ private:
                 } else {
                     TORCH_CHECK(t.sizes() == at::IntArrayRef({tp, bank_size}),
                                 "invalid Qwen4 stack GDN state");
+                    // Still validate the full state and its identity. Do not
+                    // turn the prefix into a destination or a returned snapshot.
+                    if (spm_only) continue;
                     // The entire previous bank enters SPM before its writeback.
                     // The DMA slots stay mutable on both the first and later rows.
                     if (update_gdn) {
@@ -1008,14 +1241,87 @@ private:
         GraphSignature sig;
         sig.op_id = 15;
         sig.op_id_str = "qwen4.stack";
-        // Fast replay must retain the weights of each verification group.
-        sig.shapes = {count, verify && fast_replay_.enabled ? first : first % 4, tp,
+        // Eight-layer verification groups share the same offset modulo four
+        // but can use different attention precisions even without fast replay.
+        const bool exact_range = verify && (fast_replay_.enabled || count == 8);
+        sig.shapes = {count, exact_range ? first : first % 4, tp,
                       !stack_w8_.empty(), sparse, rows, draft};
+        // All multi-layer target groups containing attention have a fixed
+        // range per signature. Single-layer calls only key first modulo four.
+        if (count == 1 && full_attention(first) && !stack_w8_.empty())
+            key_attention_precision(sig, &stack_w8_[first]);
+        key_experts(sig, first, count);
+        const bool fixed22 = zero22_ && !verify && !draft && !cache_only && rows == 1 &&
+                             !RpuKernelGraph::active().kernel_register_census_active();
+        if (fixed22) {
+            TORCH_CHECK(allow22_ && bound22_ == 40 && indexed_m1_ && !guarded_qsa_ && !mtp_ &&
+                        !verify_k256_ && !RpuKernelGraph::active().kernel_register_census_active());
+            sig.shapes.push_back(200122);
+            if (addr23_) sig.shapes.push_back(230108);
+        }
         if (indexed_m1_ && !verify && !draft) sig.shapes.push_back(1001);
         const bool gate4_m1 = hc_gate4_m1_ && indexed_m1_ && !verify && !draft && !cache_only &&
                               rows == 1 && !RpuKernelGraph::active().kernel_register_census_active();
         if (gate4_m1) sig.shapes.push_back(1006);
-        const bool prefetch_gdn = joined_m1 && !draft && rows == 1 &&
+        using Recurrent = qwen4_a2::Lease;
+        static_assert(2 * bank_size == Recurrent::stride27);
+        // Paged M1 already emits one 39-layer graph. Keep the existing
+        // QSA/SDPA dispatch, KV patch locations and the layer-20 broadcast.
+        const bool joined_pages = joined_m1 && pos < context && first == 1 && joined27_ &&
+                                  update_gdn && owner27 && owner27->join27 &&
+                                  owner27->active27(this, pos, first);
+        const bool group27 = (first == 0 && count == 1 && ple && (pos >= context || joined27_)) ||
+                             joined_compact || joined_pages ||
+                             (compact && ((first == 1 && count == 19) || (first == 20 && count == 20)));
+        const bool candidate27 = resident27_ && owner27 && (update_gdn || initial) && fixed22 && group27 &&
+                                 tp == 8 && addr23_ && columns25_;
+        if (candidate27 && first == 0 && owner27->eligible27(pos) && !owner27->held27 &&
+            !rpu_graph_async_end_pending() && !rpu_graph_async_end_unconfirmed() &&
+            (!initial || retain_initial_mixer(*owner27))) {
+            owner27->acquire27(this, joined27_ && stream27_ && direct_v27_ &&
+                              compare27_ && four26_ && compact_top512_ && long23_ == 3 ? 9 : 0,
+                              hc_send27_ && gate4_m1 && owner_sum27_ && fast_replay_.enabled &&
+                              !stack_w8_.empty() && g_rpu_ddr_flush_force_enabled,
+                              short_full_index_ && owner27->short_request);
+            owner27->join27 = joined27_ && owner27->held27.has_value();
+        }
+        const bool resident = owner27 && owner27->held27.has_value();
+        const bool load27 = resident && pos == owner27->begin27;
+        const bool store27 = resident && pos == owner27->last27 && owner27->export27;
+        TORCH_CHECK(!spm_only || (resident && !store27 && load27 == initial),
+                    "Qwen4 read-only GDN cannot write its prefix");
+        if (resident) {
+            TORCH_CHECK(!initial || (load27 && !store27 && owner27->join27 && !update_gdn),
+                        "Qwen4 initial GDN load cannot overwrite its prefix");
+            TORCH_CHECK(candidate27 && owner27->active27(this, pos, first),
+                        "Qwen4 invalid private GDN range or owner");
+            for (int j = 0; j < count; ++j) {
+                const int layer = first + j;
+                if (full_attention(layer)) continue;
+                const auto *slot = owner27->states[40 + layer - layer / 4];
+                TORCH_CHECK(slot && slot->unsafeGetTensorImpl() == state[index[j]].unsafeGetTensorImpl(),
+                            "Qwen4 private GDN state identity changed");
+            }
+            // Different DMA sequences, same fixed top placement.
+            sig.shapes.push_back(270100 + int(load27) + 2 * int(store27));
+        }
+        bool split_read26 = !resident && split_prefetch26_ && fixed22 && addr23_ && columns25_ &&
+            indexed_m1_ && compact && target_group && !cache_only && !verify && tp == 8 &&
+            !mtp_ && !verify_k256_ && !guarded_qsa_ &&
+            ((first == 1 && count == 19) || (first == 20 && count == 20));
+        std::array<uint64_t, 20> split_src26;
+        if (split_read26) {
+            for (int j = 1; j < count; ++j) {
+                if (full_attention(first+j)) continue;
+                const auto addr = devaddr(state[index[j]]);
+                if (!addr || (addr & 31) || addr > UINT64_MAX - tp * bank_size * sizeof(c10::Half)) {
+                    split_read26 = false;
+                    break;
+                }
+                split_src26[j] = addr;
+            }
+        }
+        const bool prefetch_gdn = !resident && (joined_m1 || split_read26) && !draft && rows == 1 &&
             !RpuKernelGraph::active().kernel_register_census_active();
         if (prefetch_gdn) sig.shapes.push_back(1007);
         // Installed target weights are owned by this decoder for the graph
@@ -1053,8 +1359,96 @@ private:
         }
         if (verify_k256_ && verify && rows == 2) sig.shapes.push_back(1002);
         key_boundaries(sig,first);
-        if (compact) sig.shapes.push_back(cache_only ? -stripe : stripe);
-        else if (cache_only) sig.shapes.push_back(-1);
+        // Bound both passes by the source stripe. At 4096 per rank the
+        // payload range includes FP16 NaNs, even among masked candidates.
+        const bool raw_top512 = compact_top512_ && compact && tp == 8 &&
+                                (stripe == 512 || stripe == 1024 || stripe == 2048) &&
+                                rows == 1 && indexed_m1_ && !mtp_ && !verify_k256_ &&
+                                !verify && !draft && !cache_only;
+        const bool use_slots23 = long23_ && compact && tp == 8 && rows == 1 &&
+                                 !RpuKernelGraph::active().kernel_register_census_active() &&
+                                 (stripe == 4096 || stripe == 8192) && compact_top512_ &&
+                                 indexed_m1_ && !mtp_ && !verify_k256_ && !guarded_qsa_ &&
+                                 !verify && !draft && !cache_only;
+        const bool use_columns25 = columns25_ && target_group &&
+                (raw_top512 || use_slots23) && !guarded_qsa_ && !draft && !cache_only &&
+                !RpuKernelGraph::active().kernel_register_census_active();
+        // Full reads retain every score, including any nonzero suffix.
+        // The split first step checks each group here. The joined path
+        // below also publishes the checked bases for this invocation.
+        const bool short_full = short_full_index_ && owner27 && owner27->short_request &&
+                                use_columns25 && stripe == 8192 &&
+                                (joined_compact || admit_a2_24(stripe, pos, first, count, index,
+                                                              state, nullptr, stripe, true));
+        const int wanted27 = !short_full && !full27_ && index27_ && use_columns25
+                             ? qwen4_a2::width27(stripe, pos) : 0;
+        // The passed bases are only live for this invocation. The preflight
+        // checks every address and every storage alias on every append.
+        std::array<uint64_t, 70> current_bases;
+        auto* approved = joined_compact && resident ? &current_bases : nullptr;
+        int index_rows = 0;
+        if (wanted27) {
+            if (admit_a2_24(stripe, pos, first, count, index, state, approved, wanted27))
+                index_rows = wanted27;
+        } else if (!short_full && !full27_ && a2_mode24_ && use_slots23 && long23_ == 3 &&
+                   admit_a2_24(stripe, pos, first, count, index, state, approved)) {
+            index_rows = qwen4_a2::keep_rows / tp;
+        }
+        // A failed tail check keeps the original unstaged path. If there is
+        // no smaller tile, a checked full read can still hide its transfer.
+        const bool prefetch_index = joined_compact && resident && use_columns25 &&
+                                    (stripe == 512 || stripe == 1024 ||
+                                     stripe == 2048 || stripe == 4096 || stripe == 8192);
+        const bool full_index = prefetch_index && (full27_ || (stream27_ && !wanted27 && !index_rows)) &&
+                                admit_a2_24(stripe, pos, first, count, index, state, approved, stripe, true);
+        const bool stream_index = full_index || (prefetch_index && stream27_ && wanted27 &&
+                                                 index_rows == wanted27);
+        const int staged_width = full_index ? stripe : index_rows;
+        const int index_lanes = staged_width >= 4096 ? 7 : 4;
+        if (stream_index) sig.shapes.push_back(280000 + index_lanes);
+        const bool owner_sum = owner_sum27_ && (joined_compact || joined_pages) && resident && fixed22 && addr23_;
+        if (owner_sum) sig.shapes.push_back(271327);
+        const bool hc_send = hc_send27_ && owner_sum && gate4_m1;
+        if (hc_send) sig.shapes.push_back(271527);
+        const bool blend = hc_send;
+        const bool shared_gate = hc_send && same_gates_;
+        if (shared_gate) sig.shapes.push_back(287301);
+        if (blend) sig.shapes.push_back(272527);
+        const bool shared = shared27_ && owner_sum;
+        if (shared) sig.shapes.push_back(271727);
+        const bool network = route27_ && owner_sum && identity_expert_ids_;
+        if (network) sig.shapes.push_back(271827);
+        const bool direct_v = direct_v27_ && four26_ && joined_compact && resident && use_columns25;
+        if (direct_v) sig.shapes.push_back(271927);
+        const bool cmp27 = compare27_ && (raw_top512 || use_slots23) &&
+                           !RpuKernelGraph::active().kernel_register_census_active();
+        if (cmp27) sig.shapes.push_back(271127);
+        const bool fold27 = direct_v && cmp27;
+        const bool pool_q = fold27;
+        const bool norm_all = hc_send;
+        const int reserved = joined_compact && resident ? owner27->reserved_rows() : 0;
+        const bool pinned = reserved && stream_index && pool_q && staged_width == owner27->keep_width;
+        const int kept = pinned ? owner27->keep_count : 0;
+        const bool reuse = reserved && owner27->match_tiles(pos, staged_width, pinned);
+        if (reserved) {
+            TORCH_CHECK(first == 1 && count == 39 && stripe <= reserved && direct_v && fold27 &&
+                        index_rows <= reserved);
+            sig.shapes.push_back(274400 + reserved);
+            sig.shapes.push_back(274500 + kept * 2 + int(reuse));
+        }
+        const bool paged_cmp = compare27_ && paired_heads && m1_block_ids_.defined() &&
+                               tp == 8 && rows == 1 && !cache_only && !mtp_ && !verify_k256_ &&
+                               !RpuKernelGraph::active().kernel_register_census_active();
+        if (paged_cmp) sig.shapes.push_back(272927);
+        if (compact) {
+            sig.shapes.push_back(cache_only ? -stripe : stripe);
+            if (use_slots23) sig.shapes.push_back(long23_ == 3 ? 230102 : 230101);
+            if (index_rows) sig.shapes.push_back(270500 + index_rows);
+            if (use_columns25) sig.shapes.push_back(250064);
+            if (use_columns25 && four26_) sig.shapes.push_back(260004);
+            if (raw_top512) sig.shapes.push_back(1009);
+            if (!cache_only && use_guarded_qsa(rows)) sig.shapes.push_back(1008);
+        } else if (cache_only) sig.shapes.push_back(-1);
         else if (early) sig.shapes.push_back(-2);
         else if (sparse) sig.shapes.push_back(std::clamp<int64_t>(5120 - pos, 0, rows));
         if (project) sig.shapes.push_back(5 * hidden);
@@ -1063,8 +1457,38 @@ private:
             for (const auto& weight : *ple)
                 sig.shapes.push_back(rhino_lkn::RpuGetDevAddr(weight.data_ptr()));
         }
+        // The synchronous owner holds the immutable stack until the lease
+        // ends. Key both paths, including any changed physical weight bases.
+        const bool use_norms = (joined_pages || (joined_compact && direct_v && pool_q)) &&
+                               owner27->norms;
+        // Only specialize the profiled shapes. Keep the original transfer
+        // schedule for every unproven tail and every unpinned partial read.
+        const bool weighted_index = use_norms && fold27 &&
+            ((pinned && ((stripe == 4096 && index_rows == 2176) ||
+                         (stripe == 8192 && index_rows == 4352))) ||
+             (full_index && !reserved && stripe == 8192));
+        if (weighted_index) sig.shapes.push_back(620002);
+        bool fill_norms = false;
+        if (use_norms) {
+            static_assert(2 * hidden == Recurrent::gamma_bytes && 4 * index_width == 512);
+            TORCH_CHECK(fixed_weights && hc_send && first == 1 && count == 39 && sparse &&
+                        ((direct_v && pool_q) || joined_pages) && sig.dyn_dims.size() == 128,
+                        "Qwen4 invalid fixed norm binding");
+            fill_norms = load27 || owner27->norm_sources != sig.dyn_dims;
+            if (fill_norms) owner27->norm_sources.clear();
+            sig.shapes.push_back(600000 + 2 * reserved + int(fill_norms));
+            if (owner27->packed_norms) sig.shapes.push_back(610061);
+        }
+        // No pending work can escape this 39-layer graph. Keep fresh or
+        // changed normalization weights on the existing full-copy path.
+        const bool update_rows = shared_gate && hc_update_ && use_norms && !fill_norms;
+        if (update_rows) sig.shapes.push_back(308801);
         auto& b = buffers(sig, expert_ids_, rows, ple ? 5 * hidden : x.size(1), ple ? 9 * hidden : rows * 8192, false);
         const int headers = count*rows*32;
+        const bool patch27 = incremental27_ && fixed22 && compact && target_group &&
+                             indexed_m1_ && !cache_only && tp == 8 && group27 &&
+                             g_rpu_ddr_flush_force_enabled;
+        int next_complete27 = -1;
         if (compact && !cache_only) {
             if (!b.mask.defined()) {
                 b.mask = at::empty({headers + (1+rows)*tp*stripe}, expert_ids_.options());
@@ -1073,7 +1497,24 @@ private:
                 rpu_ddr_flush_force_sized(b.mask.data_ptr(), b.mask.nbytes());
             }
             auto* bias = b.mask.data_ptr<c10::Half>() + headers + tp*stripe;
-            for (int r=0; r<rows; ++r, bias+=tp*stripe) {
+            // IDs are constant for the lifetime of this shape-keyed slot.
+            // The single-row mask can move in either direction between calls.
+            const int previous = b.complete27;
+            b.complete27 = -1;
+            if (patch27 && previous >= 0) {
+                const int complete = (pos + 1) / 4;
+                const int lo = std::min(previous, complete), hi = std::max(previous, complete);
+                TORCH_CHECK(hi <= tp*stripe, "invalid Qwen4 compact bias range");
+                if (lo != hi) {
+                    std::fill(bias+lo, bias+hi, c10::Half(previous < complete ? 0.f : -65504.f));
+                    const int begin = lo / 32 * 32;
+                    const int bytes = ((hi + 31) / 32 * 32 - begin) * 2;
+                    rpu_ddr_flush_force_sized(bias+begin, bytes);
+                    stats27_[5] += bytes;
+                }
+                next_complete27 = complete;
+                ++stats27_[4];
+            } else for (int r=0; r<rows; ++r, bias+=tp*stripe) {
                 const int complete = (pos + r + 1)/4;
                 std::fill(bias, bias+complete, c10::Half(0.f));
                 std::fill(bias+complete, bias+tp*stripe, c10::Half(-65504.f));
@@ -1101,6 +1542,10 @@ private:
         request.paired_heads = paired_heads;
         request.kv_readers = kv_readers;
 
+        const bool reuse_bases = approved && (index_rows || full_index);
+        const auto state_address = [&](int slot) {
+            return reuse_bases ? current_bases[slot] : devaddr(state[slot]);
+        };
         int bank = 1;
         for (int j = 0; j < count; ++j) {
             const auto& layer = stack_[first + j];
@@ -1109,9 +1554,8 @@ private:
                 if (!fixed_weights) live[0] = devaddr(layer.mixer[2]);
                 if (sparse) {
                     const auto& raw = state[index[j] + 2];
-                    const auto& pool = state[index[j] + 3];
                     const auto begin = raw_start(state[index[j]], raw);
-                    const auto raw_addr = devaddr(raw), pool_addr = devaddr(pool);
+                    const auto raw_addr = state_address(index[j] + 2), pool_addr = state_address(index[j] + 3);
                     for (int r = 0; r < rows; ++r) {
                         auto* ptr = live.data() + 10 * r;
                         const int at = pos + r;
@@ -1127,7 +1571,7 @@ private:
                 }
                 if (compact) {
                     ++request.compact_layers;
-                    const auto k = devaddr(state[index[j]]), v = devaddr(state[index[j]+1]);
+                    const auto k = state_address(index[j]), v = state_address(index[j] + 1);
                     for (int r=0; r<rows; ++r) {
                         if (!cache_only) {
                             auto* base = reinterpret_cast<uint32_t*>(b.mask.data_ptr());
@@ -1146,11 +1590,17 @@ private:
                     if (fast_replay_.enabled) rpu_ddr_flush(t.data_ptr());
                 }
             } else {
-                live[0] = devaddr(state[index[j]]);
+                live[0] = split_read26 && j > 0 ? split_src26[j] : state_address(index[j]);
                 if (!fixed_weights) live[1] = devaddr(layer.mixer[3]);
-                for (int r = 0; r < rows; ++r) {
-                    live[verify ? 10+r : 2] = update_gdn ? live[0] : devaddr(next[bank]);
-                    ++bank;
+                if (spm_only) {
+                    // The resident load and carry signatures contain no
+                    // GDN output DMA. Clear any address left in this slot.
+                    live[2] = 0;
+                } else {
+                    for (int r = 0; r < rows; ++r) {
+                        live[verify ? 10+r : 2] = update_gdn ? live[0] : devaddr(next[bank]);
+                        ++bank;
+                    }
                 }
             }
             if (!fixed_weights) {
@@ -1158,10 +1608,35 @@ private:
                 live[4] = devaddr(layer.after[0]);
             }
         }
-        if (compact && !cache_only) rpu_ddr_flush_force_sized(b.mask.data_ptr(), b.mask.nbytes());
+        if (compact && !cache_only) {
+            if (next_complete27 >= 0) {
+                rpu_ddr_flush_force_sized(b.mask.data_ptr(), headers * 2);
+                stats27_[5] += headers * 2;
+            } else {
+                rpu_ddr_flush_force_sized(b.mask.data_ptr(), b.mask.nbytes());
+                if (patch27) stats27_[5] += b.mask.nbytes();
+            }
+            if (patch27) b.complete27 = (pos + 1) / 4;
+        }
+        // Refresh this slot even when the graph skips its op walk.
+        const uint32_t tile_base = reserved ? SPM_ALLOC.addr(0, owner27->tile_offset()) : 0;
+        const auto tile = [&](int n) {
+            return tile_base + static_cast<uint32_t>(n * staged_width * IndexRead27::bytes);
+        };
+        if (stream_index && b.index_bank27)
+            b.index_dst27 = IndexRead27::destination(b.index_bank27, staged_width, pos);
+        for (int i = 0; i < kept; ++i)
+            b.tile_dst[i] = IndexRead27::destination(tile(i), staged_width, pos);
         next[0] = execute(sig, b, [&](uint32_t streams, auto alloc) {
             const bool old_gather = gather_m1_;
-            const auto reset = c10::make_scope_exit([old_gather] { gather_m1_ = old_gather; });
+            const bool old_w8 = fast_w8_;
+            const auto reset = c10::make_scope_exit([old_gather, old_w8] {
+                gather_m1_ = old_gather;
+                fast_w8_ = old_w8;
+            });
+            // hc_send is part of the capture key. Its binding checks every
+            // W8 program, and excludes census, prefill, draft and verification.
+            fast_w8_ = hc_send;
             gather_m1_ = indexed_m1_ && !draft && !verify && rows == 1 &&
                 !RpuKernelGraph::active().kernel_register_census_active() &&
                 rpu_graph_program_contracts::audited_contracts(
@@ -1230,7 +1705,25 @@ private:
             // This bank outlives both scoped sublayers. The first GDN
             // enters normally, subsequent ones were staged by the previous MoE.
             const auto staged = prefetch_gdn ? alloc(bank_size) : 0u;
+            // Reuse after BMM. Keep the storage live through the next three
+            // GDN layers and across the layer 19 -> 20 broadcast.
+            const auto history27 = reserved ? tile(kept) :
+                                   stream_index ? alloc(staged_width * index_width) : 0u;
+            if (stream_index) {
+                TORCH_CHECK(history27 && (!b.index_bank27 || b.index_bank27 == history27),
+                            "Qwen4 prefetched bank moved");
+                b.index_bank27 = history27;
+                b.index_dst27 = IndexRead27::destination(history27, staged_width, pos);
+            }
+            // Reserve one 256-column projection and one 16-element gate
+            // outside both scopes. After the join they are free for reuse.
+            const uint32_t part = update_rows ? alloc(hidden / tp + 16) : 0;
+            const uint32_t gates = part + sizeof(c10::Half) * (hidden / tp);
+            uint32_t pending = 0;
+            const uint32_t norm_base = use_norms ? SPM_ALLOC.addr(0, owner27->held27->offset()) : 0;
             for (int j = 0; j < count; ++j) {
+                const auto n = use_norms ? norm_base + owner27->norm_offset(j) : 0u;
+                const auto mixer = use_norms ? n + Recurrent::mixer_offset : 0u;
                 const auto& layer = stack_[first + j];
                 auto* live = b.bindings[j].data();
                 const auto* quant = stack_w8_.empty() ? nullptr : &stack_w8_[first + j];
@@ -1240,6 +1733,7 @@ private:
                     continue;
                 }
                 if (joined_m1 && first + j == 20) {
+                    TORCH_CHECK(!pending, "Qwen4 HC residual missing before broadcast");
                     // The split graph exports rank zero's FP16 residual, then
                     // broadcasts it. Preserve that contract even for unequal
                     // injection gates across ranks. Both ranges stay live.
@@ -1250,8 +1744,9 @@ private:
                 // Keep all other sublayer temporaries local.
                 {
                     SpmAllocator::ScopedTemporary scope;
-                    const auto alpha = alloc(16);
-                    const auto u = stack_hc(streams, layer.before, alpha, live + 3, alloc, gate4_m1, fixed_weights);
+                    const auto alpha = update_rows ? gates : alloc(16);
+                    const auto u = stack_hc(streams, layer.before, alpha, live + 3, alloc, gate4_m1, fixed_weights, hc_send, blend,
+                                            n, fill_norms, shared_gate, pending);
                     record_boundary(first + j, u, 1);
                     // Keep the output projection sharded until the four residual updates.
                     // The TP8 peer read publishes all shards before any scratch can retire.
@@ -1259,45 +1754,81 @@ private:
                         ((streams | alpha) & 31u) == 0 &&
                         rpu_graph_program_contracts::audited_contracts(
                             KernelCache::instance().active_oplib_sha256(), "qwen4_hc_inject_m1");
-                    const auto y = alloc(inject_shards ? hidden / tp : hidden);
+                    TORCH_CHECK(!update_rows || inject_shards, "Qwen4 HC update requires sharded projection");
+                    const auto y = update_rows ? part : alloc(inject_shards ? hidden / tp : hidden);
                     if (full_attention(first + j)) {
                         uint32_t additive = 0, plan = 0;
                         if (compact) {
                             plan = alloc(2*plan_words);
                             rpu_launch_ddr_broadcast_spm_dma(b.mask, j*32, 32, plan, tp);
-                            long_selection(u, first+j, pos, stripe, live, plan, blocks, bias, alloc, fixed_weights);
+                            const int bank = j / 4;
+                            const bool saved_next = bank + 1 < kept;
+                            const auto* next_pool = stream_index && j + 4 < count && !(reuse && saved_next)
+                                ? b.bindings[j + 4].data() + 9 : nullptr;
+                            const auto* patch = bank < kept ? &b.tile_dst[bank] : &b.index_dst27;
+                            const IndexRead27 ahead{bank < kept ? tile(bank) : history27, next_pool,
+                                                    index_rows ? index_rows : stripe, weighted_index ? 7 : index_lanes,
+                                                    stream_index && (j >= 4 || reuse), patch,
+                                                    saved_next ? tile(bank + 1) : history27, weighted_index};
+                            long_selection(u, first+j, pos, stripe, live, plan, blocks, bias, alloc,
+                                           fixed_weights, raw_top512, use_slots23, index_rows,
+                                           (stream_index || reserved) ? &ahead : nullptr, cmp27, fold27, pool_q,
+                                           use_norms ? n + Recurrent::index_offset : 0u, fill_norms);
                         } else if (early) {
-                            select_blocks(u, first+j, pos, live, 0, 0, 0, alloc, true, false, fixed_weights);
+                            select_blocks(u, first+j, pos, live, 0, 0, 0, alloc, true, false, fixed_weights, false,
+                                          use_norms ? n + Recurrent::index_offset : 0u, fill_norms);
                         } else if (sparse) {
                             additive = alloc(context);
                             select_blocks(u, first+j, pos, live, bias, blocks, additive, alloc,
-                                          /*cache_only=*/false, /*shard_index=*/paired_heads, fixed_weights);
+                                          /*cache_only=*/false, /*shard_index=*/paired_heads, fixed_weights, paged_cmp,
+                                          use_norms ? n + Recurrent::index_offset : 0u, fill_norms);
                         }
                         emit_attention(b, u, layer.mixer, state[index[j]], state[index[j]+1],
                                        pos, alloc, y, live, quant, additive, false, plan,
-                                       request.paired_heads, kv_readers, fixed_weights, inject_shards);
+                                       request.paired_heads, kv_readers, fixed_weights, inject_shards, use_columns25, direct_v,
+                                       mixer, fill_norms);
                     } else {
+                        const int i = (first+j) - (first+j)/4;
+                        const uint32_t bank_addr = resident
+                            ? SPM_ALLOC.addr(0, owner27->tile_offset() + owner27->reserved_rows() * qwen4_a2::row_bytes + i * Recurrent::stride27)
+                            : (j == 0 ? 0u : staged);
                         emit_gdn(b, u, layer.mixer, alloc, y, live, quant, 1, fixed_weights,
-                                 j == 0 ? 0u : staged, inject_shards);
+                                 bank_addr, inject_shards, load27, resident && !store27, norm_all,
+                                 mixer, fill_norms);
                     }
-                    if (inject_shards)
+                    if (update_rows)
+                        pending = part;
+                    else if (inject_shards)
                         peer_read("qwen4_hc_inject_m1", 8, {streams, y, alpha});
                     else
                         inject_streams(streams, y, alpha, alloc);
                 }
                 {
                     SpmAllocator::ScopedTemporary scope;
-                    const auto alpha = alloc(16);
-                    const auto u = stack_hc(streams, layer.after, alpha, live + 4, alloc, gate4_m1, fixed_weights);
-                    const auto y = alloc(hidden);
+                    const auto alpha = update_rows ? gates : alloc(16);
+                    const auto u = stack_hc(streams, layer.after, alpha, live + 4, alloc, gate4_m1, fixed_weights, hc_send, blend,
+                                            use_norms ? n + Recurrent::gamma_bytes : 0u, fill_norms, shared_gate, pending);
+                    const auto y = update_rows ? part : alloc(owner_sum ? hidden / tp : hidden);
                     const auto* source = staged && j + 1 < count && !full_attention(first + j + 1)
                         ? b.bindings[j + 1].data() : nullptr;
                     const GdnRead read{source, staged};
                     stack_moe(u, y, ids, layer, alloc, 1, 0, indexed_m1_ && !draft, false,
-                              source ? &read : nullptr, identity_expert_ids_);
-                    inject_streams(streams, y, alpha, alloc);
+                              source ? &read : nullptr, identity_expert_ids_, fixed22, fixed22 && addr23_, owner_sum, shared, network);
+                    if (update_rows) {
+                        // Rank zero is the sole reader at both boundaries.
+                        // Publish before switching buffers or exporting DDR.
+                        if (first + j == 19 || j + 1 == count) {
+                            update_hc(streams, part, gates);
+                            pending = 0;
+                        }
+                    } else if (owner_sum) {
+                        peer_read("qwen4_hc_inject_m1", 8, {streams, y, alpha});
+                    } else {
+                        inject_streams(streams, y, alpha, alloc);
+                    }
                 }
             }
+            TORCH_CHECK(!pending, "Qwen4 HC residual missing before export");
             rpu_launch_spm_copy_ddr_dma(streams, b.y, 0, rows * 8192);
             if (ple) {
                 constexpr int width = 5 * hidden;
@@ -1307,5 +1838,22 @@ private:
                 scatter_projection(part, b.y, 4 * hidden, width / tp);
             }
         }, &request, 0, cache_only);
+        if (resident) {
+            TORCH_CHECK(owner27->active27(this, pos, first), "Qwen4 lost live GDN banks");
+            // Publish only after a successful execution under the same owner.
+            if (fill_norms) owner27->norm_sources = sig.dyn_dims;
+            if (pinned) owner27->keep_next = pos + 1;
+            const int end = first + count;
+            if (initial && ple && !owner27->export27)
+                TORCH_CHECK(owner27->start_spm_only(this, pos), "Qwen4 initial lease was not retained");
+            owner27->layer27 = end == 40 ? 0 : end;
+            ++stats27_[0];
+            if (end == 40) {
+                ++owner27->cursor27;
+                ++stats27_[1];
+                stats27_[2] += int(load27);
+                stats27_[3] += int(store27);
+            }
+        }
         return next;
     }

@@ -203,7 +203,10 @@ private:
         sig.op_id_str = "qwen4.indexed";
         const auto* quant = (n == 1 || !layer.shared.empty()) && !stack_w8_.empty() ? &stack_w8_[i] : nullptr;
         sig.shapes = {n,cap,tp,quant != nullptr,raw != nullptr,x.device().is_cpu()};
+        key_attention_precision(sig, quant);
+        key_experts(sig, i, state ? 4 : 1);
         if (grouped_mask) sig.shapes.push_back(-512);
+        if (compact && use_guarded_qsa(n)) sig.shapes.push_back(1008);
         key_boundaries(sig,i);
         if (defer_moe) sig.shapes.push_back(0);
         if (state) {

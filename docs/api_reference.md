@@ -229,7 +229,14 @@ Updates replace the hot fields of each supplied stage, including stages nested u
 
 `rpu_backend.api.RPUModelForConditionalGeneration` is the Hugging Face-style
 loader for Qwen3-VL, Qwen3.5 Dense and the exact Qwen3.5 MoE profiles.
-The [Qwen4 text adapter](../examples/internal/qwen4/README.md) uses the same loader with a local converted checkpoint and a separate R14 runtime.
+The [Qwen4 text adapter](../examples/internal/qwen4/README.md) uses the same loader with a local converted checkpoint and a separate R45 runtime.
+Its opt-in `optimize_m1`, `compact_top512` and `w8_attention_layers` loader options
+enable the R45 single-request profiles. W8 expert overrides additionally require
+`expert_fp8_source`; see the Qwen4 example for supported combinations.
+For repeated long prompts, `generate(..., shared_prefix_tokens=N)` retains one
+exact prefix with at least 36864 aligned tokens, only with `optimize_m1=True`
+and no draft. `last_metrics["reused"]` reports actual reuse; the default zero
+discards the snapshot. `clear_prefix_cache()` releases it explicitly.
 A Qwen3-VL example:
 
 ```python

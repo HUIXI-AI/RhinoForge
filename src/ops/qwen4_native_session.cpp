@@ -9,11 +9,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <c10/util/SmallVector.h>
 #include <vector>
 #include <future>
 #include <optional>
 #include <sys/mman.h>
+#include "qwen4_ple_rows.h"
+#include "qwen4_a2_private.h"
+#include "qwen4_typed_decode.h"
 
 at::Tensor qwen4_ple_m1_cpu_(const at::Tensor&, const at::Tensor&, const at::Tensor&,
                              const at::Tensor&, const at::Tensor&, const at::Tensor&, int);
@@ -90,6 +94,10 @@ bool can_batch(int64_t pos, int rows) {
 struct Graph {
     torch::jit::Object object;
     torch::jit::Method stack, update_gdn, stack_ple, hc, quantized, choose, choose_draft, correct, compact, copy;
+    // Keep the capsule alive for the whole session, including any state
+    // exports. The non-owning interface pointer is never shared across graphs.
+    c10::intrusive_ptr<torch::CustomClassHolder> owner;
+    qwen4::TypedDecode* direct = nullptr;
     explicit Graph(py::handle graph)
         : object(torch::jit::as_object(graph).value()), stack(object.get_method("stack")),
           update_gdn(object.get_method("stack_update_gdn_")),
@@ -97,7 +105,18 @@ struct Graph {
           quantized(object.get_method("quantized")),
           choose(object.get_method("choose")), choose_draft(object.get_method("choose_draft")),
           correct(object.get_method("correct_draft")), compact(object.get_method("compact_pages")),
-          copy(object.get_method("compact_copy")) {}
+          copy(object.get_method("compact_copy")) {
+        // TorchScript graph doubles and other owners retain the boxed route.
+        const c10::IValue value(object._ivalue());
+        if (value.isCustomClass() && object._ivalue()->slots().size() == 1 &&
+            object._ivalue()->getSlot(0).isCapsule()) {
+            owner = object._ivalue()->getSlot(0).toCapsule();
+            direct = dynamic_cast<qwen4::TypedDecode*>(owner.get());
+        }
+    }
+    qwen4::TypedDecode* native() const {
+        return qwen4_a2::current ? direct : nullptr;
+    }
 };
 
 // Keep the same read-only mapping and FP8 lookup table used by prompt processing.
@@ -106,6 +125,9 @@ struct LexicalTable {
     std::array<int64_t, 3> mult;
     std::array<int64_t, 16> sizes, origins;
     std::array<float, 256> lut;
+    std::array<uint16_t, 256> half_lut;
+    std::shared_ptr<qwen4_ple::RowReader> reader;
+    int fd = -1;
     const uint8_t *data;
     int64_t bytes, eos, budget, touched = 0;
 
@@ -118,6 +140,12 @@ struct LexicalTable {
         TORCH_CHECK(table.ndim == 2 && table.shape[1] == 128 && table.itemsize == 1 && table.strides[0] == 128 &&
                         table.strides[1] == 1 && codes.size == 256 && codes.itemsize == 2,
                     "invalid PLE mapping");
+        if (d.contains("ple_reader")) {
+            reader = field<std::shared_ptr<qwen4_ple::RowReader>>(d, "ple_reader");
+            fd = field<int>(d, "ple_fd");
+            TORCH_CHECK(reader && fd >= 0, "invalid parallel lexical reader");
+            std::memcpy(half_lut.data(), codes.ptr, sizeof(half_lut));
+        }
         data = static_cast<const uint8_t *>(table.ptr);
         bytes = table.size;
         for (size_t i = 0; i < lut.size(); ++i)
@@ -127,26 +155,41 @@ struct LexicalTable {
                         "invalid lexical head extent");
     }
     Tensor read(const IDs &tokens, History history) {
-        if (touched + 16 * int64_t(tokens.size()) > budget) {
+        if (!reader && touched + 16 * int64_t(tokens.size()) > budget) {
             constexpr int64_t span = 1LL << 30;
             for (int64_t offset = 0; offset < bytes; offset += span)
                 madvise(const_cast<uint8_t *>(data) + offset, std::min(span, bytes - offset), MADV_DONTNEED);
             touched = 0;
         }
-        touched += 16 * tokens.size();
+        if (!reader) touched += 16 * tokens.size();
         auto out = at::empty({int64_t(tokens.size()), width}, at::TensorOptions().dtype(at::kFloat));
         auto *dst = out.data_ptr<float>();
         for (auto token : tokens) {
             // NumPy's signed-int64 multiplication wraps before the positive remainder.
             uint64_t two = uint64_t(token) * mult[0] ^ uint64_t(history[1]) * mult[1];
             uint64_t three = two ^ uint64_t(history[1] == eos ? eos : history[0]) * mult[2];
+            std::array<int64_t, 16> rows;
             for (int h = 0; h < 16; ++h) {
                 auto index = int64_t(h < 8 ? two : three) % sizes[h];
                 if (index < 0)
                     index += sizes[h];
-                auto *src = data + 128 * (origins[h] + index);
-                for (int j = 0; j < 128; ++j)
-                    *dst++ = lut[src[j]];
+                rows[h] = origins[h] + index;
+            }
+            if (reader) {
+                // The session and prefill share the same serialized worker pool
+                // and descriptor. The model closes both after the last call.
+                std::array<uint16_t, width> values;
+                const int error = reader->read({fd, rows.data(), half_lut.data(), values.data(), rows.size(),
+                                                bytes / 128});
+                TORCH_CHECK(!error, "Qwen4 parallel PLE read failed with errno ", error);
+                for (auto bits : values)
+                    *dst++ = float(c10::Half(bits, c10::Half::from_bits()));
+            } else {
+                for (auto row : rows) {
+                    auto *src = data + 128 * row;
+                    for (int j = 0; j < 128; ++j)
+                        *dst++ = lut[src[j]];
+                }
             }
             history = {history[1], token};
         }
@@ -210,6 +253,7 @@ struct Bank {
         values = std::move(next_v);
         raw = std::move(new_raw);
         pool = std::move(new_pool);
+        if (qwen4_a2::current) qwen4_a2::current->fresh(pool, start / 4);
     }
 };
 
@@ -245,10 +289,29 @@ template <class Rows> struct LayerRows {
 };
 
 using Block = LayerRows<Tensors>;
-// Every greedy layer produces exactly one snapshot. Keep its handle inline.
+// Keep any returned greedy snapshots inline. A resident trunk returns none.
 using GreedyBlock = LayerRows<c10::SmallVector<Tensor, 1>>;
 
 Tensor rms(const Tensor &x, const Tensor &gain) { return x * at::rsqrt(x.square().mean(-1, true) + 1e-6) * gain; }
+
+// Expand a single contiguous BF16 row without a temporary Tensor view.
+// Keeping the bits also preserves signed zero and NaN payloads.
+Tensor embed_one(const Tensor &weights, int64_t token) {
+    TORCH_CHECK(token >= 0 && token < weights.size(0), "invalid Qwen4 token");
+    if (weights.device().is_cpu() && weights.scalar_type() == at::kBFloat16 &&
+        weights.dim() == 2 && weights.size(1) == width && weights.is_contiguous() && !weights.is_neg()) {
+        auto out = at::empty({1, width}, weights.options().dtype(at::kFloat));
+        auto *dst = out.data_ptr<float>();
+        const auto *src = weights.data_ptr<c10::BFloat16>() + token * width;
+        for (int i = 0; i < width; ++i) {
+            const uint32_t bits = uint32_t(src[i].x) << 16;
+            std::memcpy(dst + i, &bits, sizeof(bits));
+        }
+        return out;
+    }
+    return weights.narrow(0, token, 1).to(at::kFloat);
+}
+
 struct Model {
     Graph graph;
     const bool optimize_m1;
@@ -274,15 +337,17 @@ struct Model {
         }
     }
     Tensor embed(const IDs &ids) const {
-        if (optimize_m1 && ids.size() == 1) {
-            TORCH_CHECK(ids[0] >= 0 && ids[0] < embeddings.size(0), "invalid Qwen4 token");
-            return embeddings.narrow(0, ids[0], 1).to(at::kFloat);
-        }
+        if (optimize_m1 && ids.size() == 1)
+            return embed_one(embeddings, ids[0]);
         auto index = at::from_blob(const_cast<int64_t *>(ids.data()), {int64_t(ids.size())}, at::kLong);
         return embeddings.index_select(0, index).to(at::kFloat);
     }
     Tensor choose(const Tensor &hidden, bool draft) {
         const auto &mix = draft ? draft_mixer : mixer;
+        if (auto* target = optimize_m1 && !draft ? graph.native() : nullptr) {
+            auto result = target->hc_spm(hidden, mix[0], mix[1], mix[2], std::nullopt);
+            return target->choose(result.at(0), head, scales);
+        }
         auto z = graph.hc({hidden, mix[0], mix[1], mix[2], c10::IValue()}).toTensorVector()[0];
         if (draft && draft_map.defined()) {
             auto local = graph.choose_draft({z, draft_head, draft_scales}).toTensor();
@@ -305,7 +370,17 @@ struct Model {
                 inputs.push_back(previous.banks[i - i / 4]);
         }
         auto &stack = reuse_gdn ? graph.update_gdn : graph.stack;
-        auto outputs = stack({x.reshape({n, -1}), first, layers, previous.pos, std::move(inputs)}).toTensorVector();
+        auto* target = reuse_gdn && optimize_m1 ? graph.native() : nullptr;
+        auto rows = x.reshape({n, -1});
+        if (auto* lease = qwen4_a2::current; lease && lease->spm_only) {
+            auto* decoder = graph.native();
+            TORCH_CHECK(optimize_m1 && n == 1 && decoder && first == 1 && layers == 39 &&
+                        lease->held27 && lease->join27 && !lease->export27,
+                        "Qwen4 lost private resident trunk");
+            return decoder->stack_resident(rows, previous.pos, std::move(inputs)).view({1, 4, width});
+        }
+        auto outputs = target ? target->stack_update_gdn_(rows, first, layers, previous.pos, std::move(inputs))
+                              : stack({rows, first, layers, previous.pos, std::move(inputs)}).toTensorVector();
         size_t j = 1;
         for (int i = first; i < first + layers; ++i) {
             if (i % 4 == 3)
@@ -327,8 +402,12 @@ struct Model {
         Tensor x, projected;
         if (optimize_m1) {
             TORCH_CHECK(n == 1, "M1 requires exactly one token");
-            auto rows = graph.stack_ple({embed(ids), lexical.read(ids, prev.history), ple_params,
-                                         prev.pos, prev.banks[0], reuse_gdn}).toTensorVector();
+            auto* target = graph.native();
+            auto embedding = embed(ids);
+            auto words = lexical.read(ids, prev.history);
+            auto rows = target
+                ? target->stack_ple(embedding, words, ple_params, prev.pos, prev.banks[0], reuse_gdn)
+                : graph.stack_ple({embedding, words, ple_params, prev.pos, prev.banks[0], reuse_gdn}).toTensorVector();
             TORCH_CHECK(rows.size() == 2, "invalid first-layer output");
             result.gdn[0].push_back(rows[1]);
             x = rows[0].narrow(1, 0, 4 * width).view({1, 4, width});
@@ -354,7 +433,13 @@ struct Model {
             x = args[0].toTensor();
             result.ple = args[1].toTensor();
         }
-        if (optimize_m1 && prev.pos < page_limit) {
+        // The first graph pins the recurrent banks before joining the
+        // compact stack. Only a full, non-exported lease may omit the
+        // trunk's output banks. The first layer always owns its output.
+        const auto *lease = qwen4_a2::current;
+        const bool joined = lease && lease->held27 && lease->join27 &&
+                            (reuse_gdn || lease->initial_load(prev.pos));
+        if (optimize_m1 && (prev.pos < page_limit || joined)) {
             x = run_layers(x, prev, kv, result, 1, 39, reuse_gdn);
         } else {
             x = run_layers(x, prev, kv, result, 1, 19, reuse_gdn);
@@ -427,6 +512,24 @@ py::dict Model::generate(const py::dict &bound, int count, int k, const IDs &sto
                 "invalid native decode extent");
     lexical.touched = field<int64_t>(bound, "ple_rows");
     const bool notify = !progress.is_none(), poll = !cancelled.is_none();
+    qwen4_a2::Lease private_greedy(optimize_m1 && !k && !notify && !poll, kv, state.banks);
+    // A request ending at an unknown EOS may discard the private carry, but
+    // must never export a DDR snapshot with an unknown final writeback.
+    const int64_t final27 = start + count - 2;
+    if (qwen4_a2::current == &private_greedy && (!export_state || stops.empty()) &&
+        qwen4_a2::short_index_request(start, final27)) {
+        private_greedy.short_request = std::all_of(kv.begin(), kv.end(), [&](const Bank& bank) {
+            return bank.keys.dim() == 3 && bank.capacity() > final27;
+        });
+    }
+    int64_t plan27 = -1;
+    if (qwen4_a2::current == &private_greedy && count >= 4 &&
+        (!export_state || stops.empty()) && final27 < 262144)
+        plan27 = start + 1;
+    // This is only a candidate. The decoder checks the exact HC graph
+    // under its lock and may decline without changing the first append.
+    if (plan27 >= 0 && graph.native() && mixer.size() == 3)
+        private_greedy.plan_initial(kv, start, final27, export_state, mixer[1], mixer[2]);
     bool aborted = false;
     int accepted = 0, proposed = 0;
     IDs output;
@@ -475,20 +578,53 @@ py::dict Model::generate(const py::dict &bound, int count, int k, const IDs &sto
                 if (aborted)
                     break;
                 if (optimize_m1) {
-                    // Step one takes independent snapshots of the input prefix.
-                    // Later steps may overwrite these private banks after reading
-                    // them into SPM. We publish state only when this loop exits.
+                    // GDN destination handles may be omitted only for a
+                    // full initial lease with no publication or boundary store.
                     const int64_t step = state.pos - start;
                     if (!step)
                         state.ple = state.ple.clone();
+                    TORCH_CHECK(!private_greedy.spm_only || private_greedy.ready_for_append(state.pos),
+                                "Qwen4 lost the private recurrent lease before append");
+                    if (state.pos == plan27) {
+                        TORCH_CHECK(!private_greedy.held27, "Qwen4 recurrent range overlap");
+                        plan27 = private_greedy.plan27(kv, state.pos, final27, export_state);
+                    }
                     auto row = forward<GreedyBlock>(state, {anchor}, kv, limit, step > 0, step % 9);
-                    for (size_t i = 0; i < state.banks.size(); ++i)
-                        state.banks[i] = std::move(row.gdn[i].front());
+                    if (private_greedy.held27) {
+                        if (!step) {
+                            TORCH_CHECK(private_greedy.initial_load(start) && private_greedy.join27 &&
+                                        private_greedy.last27 == final27 &&
+                                        private_greedy.export27 == export_state,
+                                        "Qwen4 invalid initial GDN range");
+                            plan27 = -1;
+                        }
+                        TORCH_CHECK(private_greedy.held27->current() && private_greedy.layer27 == 0 &&
+                                    private_greedy.cursor27 == state.pos + 1,
+                                    "Qwen4 lost private recurrent state before publication");
+                    }
+                    if (private_greedy.spm_only) {
+                        TORCH_CHECK(!export_state && private_greedy.held27 && !private_greedy.export27 &&
+                                    private_greedy.last27 == final27 && private_greedy.begin27 == start &&
+                                    private_greedy.join27 && row.gdn[0].size() == 1,
+                                    "Qwen4 lost full-request private GDN state");
+                        state.banks[0] = std::move(row.gdn[0].front());
+                    } else {
+                        for (size_t i = 0; i < state.banks.size(); ++i)
+                            state.banks[i] = std::move(row.gdn[i].front());
+                    }
                     state.ple = std::move(row.ple);
                     state.hidden = std::move(row.hidden);
                     state.history = {state.history[1], anchor};
                     ++state.pos;
                     state.next = row.scores.data_ptr<int64_t>()[0];
+                    if (private_greedy.held27 && state.pos == private_greedy.last27 + 1 &&
+                        private_greedy.last27 < final27) {
+                        TORCH_CHECK(private_greedy.export27, "Qwen4 missing recurrent boundary write");
+                        private_greedy.held27.reset();
+                        private_greedy.join27 = false;
+                        private_greedy.decoder27 = nullptr;
+                        private_greedy.cursor27 = -1;
+                    }
                 } else {
                     auto row = forward(state, {anchor}, kv, limit);
                     state = take(state, row, {anchor}, 1);
@@ -591,6 +727,12 @@ py::dict Model::generate(const py::dict &bound, int count, int k, const IDs &sto
         timings["verify"] = verify_time;
         timings["fix"] = fix_time;
         result["metrics"] = std::move(timings);
+    }
+    if (private_greedy.held27) {
+        TORCH_CHECK(private_greedy.held27->current() &&
+                    (!export_state || state.pos == private_greedy.last27 + 1),
+                    "Qwen4 incomplete private recurrent snapshot");
+        private_greedy.held27.reset();
     }
     if (export_state && state.pos > start) {
         result["hidden"] = state.hidden;

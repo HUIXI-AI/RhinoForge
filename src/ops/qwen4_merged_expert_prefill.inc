@@ -108,6 +108,7 @@ public:
         signature.op_id = 25;
         signature.op_id_str = "qwen4.merged_window";
         signature.shapes = {n,layers,tp};
+        key_experts(signature, first, layers);
         key_boundaries(signature,first);
         auto& graph = buffers(signature, expert_ids_, 1, 16, 16, false);
         std::vector<at::Tensor> output;

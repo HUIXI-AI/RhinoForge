@@ -266,6 +266,7 @@ public:
         // device input/output and GDN banks use mutable DMA endpoints.
         const bool pin = n == 2 * T && direct && fast_replay_.enabled && !post && !stack_.front().shared.empty();
         sig.shapes = {count, post, n, tp, pin ? first : -1, partial, embed, direct};
+        key_experts(sig, first, count);
         key_boundaries(sig,first);
         const StackReplay::Request request{first, 0, {}, false};
         auto& b = buffers(sig, expert_ids_, n, x.size(1), n * 8192, false);

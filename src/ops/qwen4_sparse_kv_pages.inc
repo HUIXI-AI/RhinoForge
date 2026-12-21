@@ -40,10 +40,40 @@ private:
         rpu_ddr_flush(vc.data_ptr());
     }
 
+    static constexpr const char* guarded_qk = "qwen4_qsa_m1_qk_center64";
+    static constexpr const char* guarded_softmax = "qwen4_qsa_m1_softmax_split";
+    static constexpr const char* guarded_pv = "qwen4_qsa_m1_pv_acc32";
+
+    // Fixed 16 x 256 queries and 512 complete four-token groups with a
+    // padded causal suffix. The guarded softmax needs at least one live key.
+    bool use_guarded_qsa(int rows, int active = tp) const {
+        static_assert(tp == 8 && picked_rows == 2064);
+        return guarded_qsa_ && rows == 1 && active == tp;
+    }
+
+    static void guarded_product(const char* name, uint32_t a, uint32_t b, uint32_t y) {
+        auto* kernel = GET_KERNEL(name);
+        TORCH_CHECK(kernel, "Qwen4 compact QSA product unavailable: ", name);
+        const uint32_t base = SPM_ALLOC.addr(0, 0);
+        TORCH_CHECK(!((a | b | y) & 31) && a >= base && b >= base && y >= base,
+                    "Qwen4 compact QSA requires aligned SPM inputs and output");
+        for (int j = 64; j <= 66; ++j) kernel->set_regs(j, static_cast<uint16_t>(1));
+        for (int i = 0; i < tp; ++i) {
+            const int reg = 4096 + i * 8;
+            rpu_set_scm_u32_checked(kernel, reg, SPM_ALLOC.addr(i, a - base) >> 5, "QSA A");
+            rpu_set_scm_u32_checked(kernel, reg + 2, SPM_ALLOC.addr(i, b - base) >> 5, "QSA B");
+            rpu_set_scm_u32_checked(kernel, reg + 6, SPM_ALLOC.addr(i, y - base) >> 5, "QSA Y");
+        }
+        auto* queue = GET_QUEUE(tp);
+        queue->set_broadcast_mode(true);
+        queue->set_flush_icache(true);
+        queue->enqueu_kernel(*kernel, {1, 1, 1}, qwen4::ranks(tp));
+    }
+
     // Each of the 16 rows has 129 vectors, including the causal suffix.
-    // A single warp consumes 131 of the 253 available vectors per lane.
-    static void compact_softmax(uint32_t scores, uint32_t prob, int active = tp) {
-        auto* kernel = GET_KERNEL(KernelId::SOFTMAX_C16_GAUTO);
+    static void compact_softmax(uint32_t scores, uint32_t prob, int active, bool guarded) {
+        TORCH_CHECK(!guarded || !((scores | prob) & 31), "unaligned Qwen4 compact softmax");
+        auto* kernel = guarded ? GET_KERNEL(guarded_softmax) : GET_KERNEL(KernelId::SOFTMAX_C16_GAUTO);
         TORCH_CHECK(kernel, "Qwen4 compact softmax unavailable");
         kernel->reset_regs();
         kernel->set_regs(0, scores / 32);
@@ -64,6 +94,23 @@ private:
                                     {heads, head_width}, {0, 0}, tp, true);
     }
 
+    // At m=1, gather + slice retains exactly the first rank of
+    // each four-rank head. Use the same mutable row bases as before.
+    // Both sources stay live through the four ordered stream-zero DMAs.
+    static void append_compact27(uint64_t* write, uint32_t k, uint32_t v) {
+        static_assert(tp == 8 && kv_heads == 2 && head_width == 256);
+        constexpr uint32_t bytes = head_width * sizeof(c10::Half);
+        const auto base = SPM_ALLOC.addr(0, 0);
+        TORCH_CHECK(write && graph_dma::active());
+        for (const auto input : {k, v}) {
+            TORCH_CHECK(input >= base && (input - base) % 32 == 0 &&
+                        input - base <= SpmAllocator::SPM_USABLE - bytes);
+            graph_dma::emit_mutable_dst(input, write, 0, bytes, 0);
+            graph_dma::emit_mutable_dst(SPM_ALLOC.addr(4, input - base), write, bytes, bytes, 0);
+            ++write;
+        }
+    }
+
     template<class Alloc>
     static void write_compact(uint64_t* write, int n, uint32_t k, uint32_t v, Alloc alloc) {
         SpmAllocator::ScopedTemporary scratch;
@@ -82,13 +129,81 @@ private:
         return true;
     }
 
+    // Single-token indexed TP8 only. Preserve the old Q * 1, including its
+    // FP16 special-value behaviour. The peer copy fills all unused query rows.
+    template<class Alloc>
+    static void column_heads25(uint32_t plan, uint32_t q, uint32_t gate, uint32_t full, Alloc alloc,
+                               bool four, bool direct_v) {
+        static_assert(tp == 8 && picked_rows == 2064);
+        // The fused reader multiplies Q by one before packing. Only the
+        // last 16 bias entries are live. The 2048-row prefix always adds +0.
+        const bool fuse = direct_v;
+        const auto local_q = fuse ? q : alloc(512);
+        const auto packed_k = alloc(528 * 256);
+        const uint32_t selected_v = direct_v ? 0 : alloc(picked_rows * 256);
+        const auto bias = alloc(picked_rows), query = alloc(16 * 256);
+        const auto part_qk = alloc(16 * 528), scores = alloc(16 * picked_rows);
+        const auto prob = alloc(16 * picked_rows), columns = alloc(picked_rows * 64);
+        const auto part_pv = alloc(16 * 64), result = fuse ? 0 : alloc(16 * 256);
+        if (!fuse) {
+            rpu_launch_eltwise_binary_scalar_spm_kernel(q, c10::Half(1.f), local_q, 512, ValuOpType::MUL, tp);
+            rpu_launch_fill_spm_kernel(bias, 2048, c10::Half(0.f), tp);
+        }
+        // The first barrier releases earlier users of all peer buffers.
+        // Each reader fills a disjoint V row range on four sibling ranks.
+        // The barrier before query packing publishes the packed columns.
+        if (direct_v) {
+            TORCH_CHECK(four && ((plan | packed_k | columns | bias) & 31u) == 0,
+                        "Invalid Qwen4 direct V layout");
+            graph_dma::emit_barrier(0, 0);
+            qwen4::launch_local("r27_qsa_direct_v", 33, {plan, packed_k, columns, bias}, 4);
+        } else {
+            qwen4::launch_local(four ? "r26_qsa_read_four" : "r24_qsa_read_packed_k",
+                                33, {plan, packed_k, selected_v, bias}, 4);
+        }
+        peer_read(fuse ? "r27_query" : "peer_q", 1, {local_q, query});
+        rpu_launch_bmm_spm_kernel(query, packed_k, part_qk, 16, 528, 256, 1, tp, BmmMode::RowByRow);
+        if (fuse) {
+            peer_read("r27_scores", 9, {part_qk, bias, scores});
+        } else {
+            peer_read("peer_qk", 1, {part_qk, scores});
+            rpu_launch_eltwise_binary_scalar_spm_kernel(
+                scores, c10::Half(0.0625f), scores, 16*picked_rows, ValuOpType::MUL, tp);
+            rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
+                bias, scores, scores, 16, picked_rows, c10::Half(1.f), ValuOpType::ADD, false, tp);
+        }
+        compact_softmax(scores, prob, tp, false);
+        if (!direct_v) peer_read("r24_qsa_exchange_v64", 17, {selected_v, columns});
+        rpu_launch_bmm_spm_kernel(prob, columns, part_pv, 16, 64, picked_rows, 1, tp);
+        if (fuse) {
+            peer_read("r27_gated", 1, {part_pv, gate, full});
+            return;
+        }
+        peer_read("peer_pv", 1, {part_pv, result});
+        rpu_launch_eltwise_unary_spm_kernel(gate, gate, 512, ValuOpType::SIGMOID, false, tp);
+        rpu_launch_eltwise_binary_spm_kernel(result, gate, result, 512, ValuOpType::MUL, c10::Half(1.f), tp);
+        gather(result, full, 512);
+    }
+
     template<class Alloc>
     void sparse_heads(uint64_t* write, int n, uint32_t q, uint32_t gate, uint32_t k, uint32_t v,
-                      uint32_t full, uint32_t plans, Alloc alloc, bool pack_heads = false) {
+                      uint32_t full, uint32_t plans, Alloc alloc, bool pack_heads = false, bool columns = false,
+                      bool direct_v = false) {
         SpmAllocator::ScopedTemporary scope;
-        write_compact(write, n, k, v, alloc);
+        if (direct_v) {
+            TORCH_CHECK(n == 1 && columns && four26_ && !pack_heads);
+            append_compact27(write, k, v);
+        } else {
+            write_compact(write, n, k, v, alloc);
+        }
+        if (columns) {
+            TORCH_CHECK(n == 1 && !pack_heads && !guarded_qsa_ && columns25_ && plans);
+            column_heads25(plans, q, gate, full, alloc, four26_, direct_v);
+            return;
+        }
         const int step = n <= 2 ? n : 4;
         const int active = pack_heads ? 4 : tp;
+        const bool guarded = use_guarded_qsa(n, active);
         const int local = step * 512 * tp / active;
         const auto selected_k = alloc(picked_rows * 256), selected_v = alloc(picked_rows * 256);
         const auto bias = alloc(picked_rows);
@@ -133,14 +248,24 @@ private:
             }
             const int group = row / step;
             const auto query_rows = prompt ? query + 2 * group * 4096 : query;
-            rpu_launch_bmm_spm_kernel(query_rows, selected_k, scores, 16, picked_rows, 256,
-                                      1, active, BmmMode::RowByRow);
-            rpu_launch_eltwise_binary_scalar_spm_kernel(
-                scores, c10::Half(0.0625f), scores, 16*picked_rows, ValuOpType::MUL, active);
+            if (guarded) {
+                // Centered QK already includes the 1/16 attention scale.
+                guarded_product(guarded_qk, query_rows, selected_k, scores);
+            } else {
+                rpu_launch_bmm_spm_kernel(query_rows, selected_k, scores, 16, picked_rows, 256,
+                                          1, active, BmmMode::RowByRow);
+                rpu_launch_eltwise_binary_scalar_spm_kernel(
+                    scores, c10::Half(0.0625f), scores, 16*picked_rows, ValuOpType::MUL, active);
+            }
             rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
                 bias, scores, scores, 16, picked_rows, c10::Half(1.f), ValuOpType::ADD, false, active);
-            compact_softmax(scores, prob, active);
-            rpu_launch_bmm_spm_kernel(prob, selected_v, result, 16, 256, picked_rows, 1, active);
+            compact_softmax(scores, prob, active, guarded);
+            if (guarded) {
+                guarded_product(guarded_pv, prob, selected_v, result);
+                ++guarded_qsa_count_;
+            } else {
+                rpu_launch_bmm_spm_kernel(prob, selected_v, result, 16, 256, picked_rows, 1, active);
+            }
             const auto scale = prompt ? gates + 2 * group * local : (step > 1 ? gates : gate);
             rpu_launch_eltwise_unary_spm_kernel(scale, scale, local, ValuOpType::SIGMOID, false, active);
             const auto gated = prompt ? prompt_output + 2 * group * local : result;
@@ -278,7 +403,10 @@ public:
         TORCH_CHECK(paged_kv_shape(k) && k.size(1) * 16 == page_rows &&
                     nk.dim() == 3 && nk.size(0) >= page_rows && nk.size(0) <= 262144 &&
                     nk.size(1) == kv_heads && nk.size(2) == head_width, "invalid Qwen4 page conversion");
-        const auto key = graph_key(20, "qwen4.compact_pages", {tp, page_rows});
+        const bool direct = import27_ && compare27_ && tp == 8 &&
+                            !RpuKernelGraph::active().kernel_register_census_active();
+        auto key = graph_key(20, "qwen4.compact_pages", {tp, page_rows});
+        if (direct) key.shapes.push_back(272827);
         auto& slot = buffers(key, expert_ids_, 1, 16, 16, false);
         auto* endpoints = slot.bindings.front().data();
         bind_page_fields(endpoints, fields);
@@ -288,6 +416,14 @@ public:
             const auto page = allocate(physical), pair = allocate(packed);
             for (int field = 0; field < 2; ++field) {
                 rpu_launch_ddr_scatter_spm_dma_mutable(endpoints + field, 0, physical, 2 * physical, page, tp);
+                if (direct) {
+                    // Each CTA keeps copies 0 and 4 of a 16-token page. K and V
+                    // differ only in the orientation of their 16x16 tiles.
+                    TORCH_CHECK(((page | pair) & 31u) == 0);
+                    qwen4::launch_local(field ? "r27_import_v" : "r27_import_k", rows / 16, {page, pair});
+                    rpu_launch_spm_scatter_ddr_dma_mutable(pair, endpoints + 2 + field, 0, packed, 2 * packed, tp);
+                    continue;
+                }
                 select_first_replica(page, pair, rows);
                 const auto source = field == 0 ? pair : page;
                 const auto scratch = field == 0 ? page : pair;

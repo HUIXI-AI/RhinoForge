@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from .sparse_kv_cache import can_verify, prompt_alignment
+from .sparse_kv_cache import PREFILL_WINDOW, can_verify, prompt_alignment
 
 
 @dataclass(frozen=True)
@@ -67,7 +67,7 @@ class Generator:
                         and not model.w.qsa_decode_only and hasattr(model, "prefill_window")):
                     final_logits = hasattr(model, "window_logits")
                     last = total if final_logits else total - 1
-                    blocks = min(32, (min(last, limit) - start) // 128)
+                    blocks = min(PREFILL_WINDOW // 128, (min(last, limit) - start) // 128)
                     if blocks >= 2 or (blocks == 1 and start == 0 and final_logits):
                         rows = blocks * 128
                         window = True
@@ -282,7 +282,9 @@ class Generator:
         result, accepted, proposed = [], 0, 0
         start = time.monotonic()
         session = self.decode_session
-        if session is not None and len(prefix.ids) > 1 and (k == 0 or experimental_batch):
+        # A single target token already has valid KV and PLE history.
+        # Only the shifted draft needs a second prompt token.
+        if session is not None and (k == 0 or (experimental_batch and len(prefix.ids) > 1)):
             result, accepted, proposed = session.generate(
                 prefix, count, k, stop, progress, experimental_batch, on_prefix,
                 cancelled, prompt_lookup=prompt_lookup,

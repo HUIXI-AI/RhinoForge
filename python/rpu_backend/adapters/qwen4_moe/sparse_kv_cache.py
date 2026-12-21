@@ -6,6 +6,9 @@ from weakref import WeakSet
 
 import torch
 
+DEVICE_INDEX_START = 32768
+PREFILL_WINDOW = 32 * 128
+
 
 def _ceil(count, unit):
     return (count + unit - 1) // unit * unit
@@ -269,6 +272,60 @@ class CompactKV(DeviceKV):
         capacity = len(view.arena.keys)
         pool_rows = max(4096, _power_capacity(_ceil(capacity, 4) // 4))
         return view._attach_index(past, position, capacity, pool_rows, device, "invalid long QSA block history")
+
+
+def private_suffix(banks, position, total, append, cleanup):
+    """Borrow only unused capacity under the generation lock, with a separate cursor.
+
+    The prompt is an immutable multiple of four. No raw index group is shared.
+    A partial last tile may write up to the next 64-row boundary. Reserve
+    its physical extent even when the decode budget ends before the padding.
+    """
+    end = max(_ceil(total, 64), total + append)
+    if (not banks or position < DEVICE_INDEX_START or position % 128 or total < position
+            or append < 0 or end <= position or end > 262144):
+        return None
+    for bank in banks:
+        if not isinstance(bank, CompactKV) or not bank.device_index:
+            return None
+        a = bank.arena
+        if (not getattr(a, "sealed", False)
+                or a.used != position or bank.length != position or len(a.views) != 1
+                or getattr(a, "borrowed", False)
+                or len(a.keys) < end or len(a.values) != len(a.keys)
+                or a.raw_start > position or a.raw_start % 4 or a.raw_start + len(a.raw) != len(a.keys)
+                or 4 * len(a.pool) < len(a.keys)):
+            return None
+    # All banks must qualify before any metadata or storage can change.
+    views = []
+    for bank in banks:
+        a = bank.arena
+        arena = SimpleNamespace(keys=a.keys, values=a.values, raw=a.raw, raw_start=a.raw_start,
+                                pool=a.pool, used=position)
+        child = CompactKV(arena, position)
+        child.device_index = True
+        views.append(child)
+    cleanup.callback(_clear_private_suffix, banks, position, end)
+    for bank in banks:
+        bank.arena.borrowed = True
+    return views
+
+
+def _clear_private_suffix(banks, position, end):
+    # Clear the entire reserved span, including any incomplete final group.
+    # Unused pooled rows must remain zero for the next narrow index scan.
+    tensors = []
+    for bank in banks:
+        a = bank.arena
+        tensors.extend((a.keys[position:end], a.values[position:end],
+                        a.raw[position-a.raw_start:end-a.raw_start], a.pool[position//4:(end+3)//4]))
+    if tensors[0].device.type == "rpu":
+        torch.ops.rpu.zero_contiguous_tensor_blocks_sized([x.view(1, 1, -1) for x in tensors], 0)
+    else:
+        for tensor in tensors:
+            tensor.zero_()
+    for bank in banks:
+        bank.arena.borrowed = False
 
 
 def index_scores(q, keys):

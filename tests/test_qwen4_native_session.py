@@ -268,14 +268,44 @@ def test_real_native_session_commits_only_consumed_rows(tmp_path, monkeypatch):
     entry = tmp_path / "session.cpp"
     entry.write_text(
         '#include "qwen4_native_session.cpp"\n'
+        'at::Tensor read_ple(py::dict d, const IDs &tokens, History history) {\n'
+        '    if (d.contains("ple_fd")) {\n'
+        '        auto reader = std::make_shared<qwen4_ple::RowReader>(4); reader->start();\n'
+        '        d["ple_reader"] = py::cast(reader); }\n'
+        '    return LexicalTable(d).read(tokens, history); }\n'
+        'at::Tensor qwen4_hc_sigmoid_cpu();\n'
+        'at::Tensor qwen4_hc_fold_half_cpu(const at::Tensor&, const at::Tensor&, const at::Tensor&);\n'
         'at::Tensor qwen4_hc_norm_m1_cpu(const at::Tensor&, const at::Tensor&);\n'
+        'at::Tensor qwen4_hc_fold_m1_cpu(const at::Tensor&, const at::Tensor&);\n'
         'PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { bind_qwen4_session(m);\n'
+        'py::class_<qwen4_ple::RowReader, std::shared_ptr<qwen4_ple::RowReader>>(m, "Rows", py::module_local());\n'
+        'm.def("fold_16", &qwen4_hc_fold_half_cpu); m.def("hc_table", &qwen4_hc_sigmoid_cpu);\n'
+        'm.def("embed_one", &embed_one);\n'
+        'm.def("read_ple", &read_ple); m.def("hc_fold", &qwen4_hc_fold_m1_cpu);\n'
         'm.def("step_", &qwen4_ple_m1_cpu_); m.def("hc_norm", &qwen4_hc_norm_m1_cpu); }\n'
     )
     src = Path(__file__).resolve().parents[1] / "src/ops"
     module = load(name="qwen4_host_session", sources=[str(entry), str(src / "qwen4_host_projections.cpp")],
-                  build_directory=str(tmp_path), extra_include_paths=[str(src)])
+                  build_directory=str(tmp_path), extra_include_paths=[str(src), str(src.parent)])
     monkeypatch.setattr(_cpp_ext, "Qwen4Session", module.Qwen4Session, raising=False)
+    # Network-backed single-row reads use pread on the prefill pool.
+    # Compare different orderings, EOS histories, out-of-order lookups
+    # and short reads, with nonzero offsets in every head after the first.
+    codes = np.random.default_rng(442).integers(0, 256, (16 * 7, 128), dtype=np.uint8)
+    lut = (np.arange(256) * 0.25 - 32).astype(np.float16)
+    meta = dict(table=codes, lookup=lut, multipliers=[11111, 22222, 33333], sizes=[7] * 16,
+                offsets=list(range(0, 16 * 7, 7)), eos=3, budget=8192)
+    with (tmp_path / "lexical").open("w+b") as stream:
+        stream.write(codes.tobytes())
+        stream.flush()
+        parallel = dict(meta, ple_fd=stream.fileno())
+        for tokens, past in (([17], [1, 2]), ([3, 7, 1, 2], [2, 3]), ([7], [0, 3])):
+            ref = module.read_ple(meta, tokens, past)
+            actual = module.read_ple(parallel, tokens, past)
+            assert torch.equal(ref, actual)
+        stream.truncate(0)
+        with pytest.raises(RuntimeError, match="parallel PLE read failed"):
+            module.read_ple(parallel, [7], [0, 3])
     # Compare two complete rotations and a partial third one against the
     # chronological implementation, with real nonzero convolution taps.
     rng = torch.Generator().manual_seed(471)
@@ -293,22 +323,113 @@ def test_real_native_session_commits_only_consumed_rows(tmp_path, monkeypatch):
         norm = x.square().mean(-1, True).add_(1.e-6).rsqrt_()
         expected = x.mul(norm).mul_(gain).view(1, 8192)
         actual = module.hc_norm(x, gain)
+        with torch.inference_mode():
+            inferred = module.hc_norm(x, gain)
+            assert torch.equal(inferred.view(torch.int32), expected.view(torch.int32))
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
         actual.fill_(37.)
         assert torch.equal(data, saved[0]) and torch.equal(gains, saved[1])
 
-    history = sample(9, 8192)
-    private = history.clone()
-    gains, taps = sample(3, 4, 2048), sample(4, 8192)
-    for step in range(20):
-        joined = sample(1, 18432)
-        args = (joined[:, :8192].view(1, 4, 2048), joined[:, 8192:16384], joined[:, 16384:], gains, taps)
-        expected, history = torch.ops.rpu.qwen4_ple_mix(*args, history)
-        actual = module.step_(*args, private, step % 9)
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.int16).reshape(32, 2048)
+    packed = bits.view(torch.bfloat16)
+    for index in range(32):
+        row = module.embed_one(packed, index)
+        expected = bits[index:index+1].to(torch.int32) << 16
+        assert torch.equal(row.view(torch.int32), expected)
+    for matrix in (packed[:, ::2], packed._neg_view(), packed[:, :1024].contiguous(),
+                   packed.float(), packed[:3].half(), packed.t()):
+        row = module.embed_one(matrix, 1)
+        ref = matrix[1:2].float()
+        assert torch.equal(row.view(torch.int32), ref.view(torch.int32))
+    for invalid in (-1, 32):
+        with pytest.raises(RuntimeError, match="invalid Qwen4 token"):
+            module.embed_one(packed, invalid)
+
+    # The one-row fold keeps ATen product rounding and four-stream order.
+    for magnitude in (0., 1.e-39, 1., 1.e15):
+        z = sample(1, 8195)[:, 3:] * magnitude
+        z[:, ::4] = -0.
+        blend = sample(1, 8192).half().float().sigmoid_()
+        original = z.clone(), blend.clone()
+        expected = (z * blend).view(1, 4, 2048).mean(1)
+        actual = module.hc_fold(z, blend)
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
-        assert torch.equal(private.roll(-(step + 1) % 9, 0).view(torch.int32), history.view(torch.int32))
+        assert torch.equal(z, original[0]) and torch.equal(blend, original[1])
+        assert actual.data_ptr() != z.data_ptr() and actual.data_ptr() != blend.data_ptr()
+
+    # Verify the native FP32 sigmoid against every FP16 bit pattern.
+    # NaNs keep their class and every other value must match bit for bit.
+    raw = torch.arange(65536, dtype=torch.int32).short().view(torch.float16)
+    table = module.hc_table()
+    expected = torch.cat([row.float().sigmoid_() for row in raw.split(8192)])
+    assert torch.equal(torch.isnan(table), torch.isnan(expected))
+    known = ~torch.isnan(expected)
+    assert torch.equal(table[known].view(torch.int32), expected[known].view(torch.int32))
+    table_copy = table.clone()
+    for codes in raw.split(8192):
+        # Adjacent codes exercise cancellation, denormals, and signed zero.
+        x = sample(1, 8195)[:, 3:]
+        gates = codes.nan_to_num(nan=0., posinf=float("inf"), neginf=-float("inf")).view(1, 8192)
+        ref = module.hc_fold(x, gates.float().sigmoid_())
+        got = module.fold_16(x, gates, table)
+        assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+        assert got.data_ptr() != x.data_ptr() and got.data_ptr() != gates.data_ptr()
+    assert torch.equal(table.view(torch.int32), table_copy.view(torch.int32))
+    with pytest.raises(RuntimeError, match="invalid HC lookup view"):
+        module.fold_16(x, gates, table._neg_view())
+    with pytest.raises(RuntimeError, match="invalid HC lookup view"):
+        module.fold_16(x._neg_view(), gates, table)
+    with pytest.raises(RuntimeError, match="FP16 HC row"):
+        module.fold_16(x, gates._neg_view(), table)
+    with pytest.raises(RuntimeError, match="FP16 HC row"):
+        module.fold_16(x, gates.float(), table)
+    with pytest.raises(RuntimeError, match="FP32 tensor"):
+        module.fold_16(x, gates, table[:8192])
+
+    # Exercise the whole ring at aligned and unaligned FP32 offsets. Every
+    # step must read tap -9 before overwriting its slot, including wraparound.
+    for offset in (0, 1, 3):
+        def sliced(rows, width):
+            storage = sample(rows * width + 2 * offset)
+            return storage[offset:offset + rows * width].view(rows, width)
+
+        history = sample(9, 8192)
+        private = sliced(9, 8192).copy_(history)
+        before = private.data_ptr()
+        native_ring = torch.empty(9 * 8192 + offset)[offset:].view(9, 8192).copy_(history)
+        ring_ptr = native_ring.data_ptr()
+        gains = sliced(3, 8192).view(3, 4, 2048)
+        taps = sliced(4, 8192)
+        saved_gain, saved_taps = gains.clone(), taps.clone()
+        for step in range(27):
+            joined = sliced(1, 18432)
+            if step in (0, 9, 17):
+                joined.zero_()
+                joined[:, 0::8] = -0.
+            elif step % 4 == 0:
+                joined.mul_(1.e-5)
+            elif step % 4 == 1:
+                joined.copy_(joined.half().float())
+            saved = joined.clone()
+            args = (joined[:, :8192].view(1, 4, 2048), joined[:, 8192:16384], joined[:, 16384:], gains, taps)
+            expected, history = torch.ops.rpu.qwen4_ple_mix(*args, history)
+            actual = module.step_(*args, private, step % 9)
+            with torch.inference_mode():
+                inferred = module.step_(*args, native_ring, step % 9)
+                assert native_ring.data_ptr() == ring_ptr and inferred.data_ptr() != ring_ptr
+                assert torch.equal(inferred.view(torch.int32), actual.view(torch.int32))
+                assert torch.equal(native_ring.view(torch.int32), private.view(torch.int32))
+            assert before == private.data_ptr()
+            assert actual.is_contiguous() and actual.data_ptr() != private.data_ptr()
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+            assert torch.equal(private.roll(-(step + 1) % 9, 0).view(torch.int32), history.view(torch.int32))
+            assert torch.equal(saved.view(torch.int32), joined.view(torch.int32))
+        assert torch.equal(saved_gain.view(torch.int32), gains.view(torch.int32))
+        assert torch.equal(saved_taps.view(torch.int32), taps.view(torch.int32))
     with pytest.raises(RuntimeError, match="cursor"):
         module.step_(*args, private, 9)
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="cursor"):
+        module.step_(*args, native_ring, 9)
     graph = torch.jit.script(_Target())
     stub = torch.zeros(1)
     weights = SimpleNamespace(
@@ -399,6 +520,19 @@ def test_real_native_session_commits_only_consumed_rows(tmp_path, monkeypatch):
             assert graph.updates.item() == 6
             assert all(source[name].item() == 2049 for name in native.LINEAR)
             assert all(published[-1].target[name].item() == 2053 for name in native.LINEAR)
+
+        graph.joined.zero_()
+        graph.lexical.zero_()
+        source = dict(target, position=1, ids=(0, 3))
+        source.update({name: torch.tensor(1) for name in native.LINEAR})
+        single = Prefix((3,), source, None, stub, torch.tensor([7]), gen.owner)
+        decoded, metrics = gen.generate(single, 3, on_prefix=published.append)
+        assert decoded == [7, 8, 9]
+        assert published[-1].ids == (3, 7, 8) and published[-1].target["ids"] == (7, 8)
+        assert metrics["accepted"] == metrics["proposed"] == 0
+        assert graph.joined.item() == graph.lexical.item() == (2 if options else 0)
+        assert all(source[name].item() == 1 for name in native.LINEAR)
+        assert all(published[-1].target[name].item() == 3 for name in native.LINEAR)
 
     # Tuned K=1 stays on the original speculative branch. The fixed proposal
     # is accepted after 7 and rejected after 9, then the target supplies 10.

@@ -1,5 +1,7 @@
 # 模型入口与运行范围
 
+> 本分支仅交付 Qwen4，下表其他模型条目描述的是 `main` 分支的支持范围。
+
 **简体中文** | [English](model_support.md)
 
 从[模型示例](../examples/README.zh.md)选择 TOML，按模型指南准备权重和输入，执行 `python -m examples.run --config PATH --check-config` 后运行。检查命令只验证配置。

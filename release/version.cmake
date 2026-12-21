@@ -34,14 +34,14 @@ function(rhinoforge_generate_runtime_identity output_dir)
     string(JSON op_abi_epoch GET "${RHINOFORGE_RUNTIME_DEPENDENCIES}" op_abi_epoch)
     string(JSON launch_commit GET "${RHINOFORGE_RUNTIME_DEPENDENCIES}" launch_kernel commit)
     string(JSON main_sha GET "${RHINOFORGE_RUNTIME_DEPENDENCIES}" artifacts rhino_ops_main sha256)
-    string(JSON expansion_sha GET "${RHINOFORGE_RUNTIME_DEPENDENCIES}" artifacts rhino_ops_expansion sha256)
+    string(JSON sidecar_sha GET "${RHINOFORGE_RUNTIME_DEPENDENCIES}" artifacts rhino_ops_main sidecar_sha256)
     file(MAKE_DIRECTORY "${output_dir}")
     file(CONFIGURE OUTPUT "${output_dir}/rhino_runtime_identity.h" CONTENT
 "#pragma once
 inline constexpr char kKvInsertCostRuntimeRelease[] = \"@RHINOFORGE_VERSION@\";
 inline constexpr char kKvInsertCostLaunchCommit[] = \"@launch_commit@\";
-inline constexpr char kKvInsertCostOperatorSha256[] = \"@main_sha@\";
-inline constexpr char kKvInsertCostExpansionSha256[] = \"@expansion_sha@\";
+inline constexpr char kKvInsertCostOplibSha256[] = \"@main_sha@\";
+inline constexpr char kKvInsertCostOplibSidecarSha256[] = \"@sidecar_sha@\";
 inline constexpr int kRhinoOpAbiEpoch = @op_abi_epoch@;
 " @ONLY)
 endfunction()

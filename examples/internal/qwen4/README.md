@@ -4,24 +4,23 @@
 
 ## 用公开源码编译后端
 
-只需此仓库和 `RhinoForge-runtime-qwen4-r45-sdk-20261221-linux-aarch64.tar.gz`，无需内网 backend 或 Launch 源码。SDK 包包含 Launch 1.3 头文件、动态库、CMake 配置，以及固定的 R45 算子和清单，**不含 `rpu_backend.so`**。按运行资产的既有交付渠道获取该包。
+只需此仓库和 `RhinoForge-runtime-qwen4-r45-branch-sdk-20261221-linux-aarch64.tar.gz`，无需内网 backend 或 Launch 源码。SDK 包包含 Launch 1.3 头文件、动态库、CMake 配置，以及固定的 R45 算子和清单，**不含 `rpu_backend.so`**。按运行资产的既有交付渠道获取该包。
 
 在 R1 的 Python 3.12 / PyTorch 2.10 环境，先核对压缩包的 `.sha256`，解压到新的可执行目录，再核对包内 `SHA256SUMS`。不要覆盖已有 v1.2.0 安装。下面的路径变量只是供命令引用，不改变其他进程的库路径：
 
 ```bash
-QWEN4_RUNTIME=/absolute/path/to/RhinoForge-runtime-qwen4-r45-sdk-20261221-linux-aarch64
+QWEN4_RUNTIME=/absolute/path/to/RhinoForge-runtime-qwen4-r45-branch-sdk-20261221-linux-aarch64
 (cd "$QWEN4_RUNTIME" && sha256sum -c SHA256SUMS)
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 cmake -S . -B build-qwen4 -DCMAKE_BUILD_TYPE=Release \
-  -DRHINOFORGE_BUILD_QWEN4=ON \
   -DPython3_EXECUTABLE="$(command -v python)" \
   -DCMAKE_PREFIX_PATH="$QWEN4_RUNTIME"
 cmake --build build-qwen4 --target rpu_backend --parallel 8
 python examples/run.py --config examples/internal/qwen4/r45.toml --check-config
 ```
 
-产物为 `build-qwen4/rpu_backend/rpu_backend.so`。配置阶段校验 SDK 的 Launch 版本、动态库、算子及清单与 `release/qwen4-runtime-dependencies.json` 一致；不接受旧 v1.2.0 包或混合组件。
+产物为 `build-qwen4/rpu_backend/rpu_backend.so`。配置阶段校验 SDK 的 Launch 版本、动态库、算子及清单与 `release/runtime-dependencies.json` 一致；不接受旧 v1.2.0 包或混合组件。
 
-`RHINOFORGE_BUILD_QWEN4` 默认关闭。其他模型继续用原有命令、原有构建目录、Launch 1.2 和 `release/runtime-dependencies.json` 指定的旧算子。不要在同一构建目录切换两种后端，不要将 Qwen4 的库路径写进系统全局配置。
+本分支仅交付 Qwen4，默认构建直接使用 Launch 1.3／R45，无需模型编译开关。其他模型继续使用 `main` 分支、原有构建目录、Launch 1.2 和旧算子。不要用本分支覆盖旧模型安装，也不要将本包的库路径写进系统全局配置。
 
 ## 准备权重
 
@@ -74,27 +73,20 @@ env -u RPU_KERNEL_LIB_PATH_EXPANSION \
 QWEN4_RUNTIME_ROOT="$QWEN4_RUNTIME" python -m pytest -q tests/test_qwen4*.py
 ```
 
-## 公开源码构建验证（2026-12-21）
+## 独立分支交付
 
-使用上述 SDK 压缩包解压出的依赖，在 R1 上从公开源码编译后端；编译记录不引用内网
-backend 或 Launch 源码。默认后端另行使用 Launch 1.2 编译。通用源码共享，
-Launch／算子接口差异由构建目标的编译宏隔离，两套依赖和编译输出分开。
+交付分支为 `feat/qwen4-public-build`，暂不合并 `main`。原生源码只保留已验证的
+Launch 1.3／R45 路径，直接位于 `src/core`、`src/graph`、`src/ops`；没有双版本
+条件编译、平行源码目录或构建时复制／打补丁步骤。CMake 明确列出 75 个编译单元。
 
-共享重构移除了 81 份同名源码副本和 6 份未使用的头文件，专用源码文件从 113 个减至
-26 个。Qwen4 直接编译 75 个源文件，默认后端编译 107 个；下表为共享重构后的实机回归。
+分支依赖包包含编译后端所需的 Launch 头文件、库和 CMake 配置，以及匹配的算子与清单。
+它不包含预编译后端、Python 环境、板卡驱动或模型权重。包内 `RELEASE.json` 记录
+分支提交与组件身份，`SHA256SUMS` 用于解压后校验。
 
-| 路径 | 实机检查 | 结果 |
-|---|---|---|
-| Qwen4 W4，`optimize_m1=true` | 49 词元提示、128 词元输出，连续 3 次 | 每次输出与原 R45 后端逐词元一致；图条目固定为 8 |
-| Qwen4 R45 组合优化 | 固定 8K 输入、32 词元输出，连续 3 次 | 每次输出与原 R45 后端逐词元一致；图条目固定为 19，私有 SPM 无残留 |
-| 默认后端 + Launch 1.2 + 旧算子 | Qwen3-4B FP16，连续 3 次生成 | 与重构前后端逐词元一致；图条目固定为 2 |
-
-三条路径均保持图缓存不变量、重放计数递增、零重新捕获。Qwen4 定向主机检查 41 项、旧路径主机检查 31 项、
-治理测试 54 项及公开 CI 静态检查通过。配置检查拒绝新旧 SDK 交叉使用，
-也拒绝 Launch 1.3 搭配旧算子。SDK 包内不含预编译后端。
-
-这是构建与代表性推理回归，未重新测试全部模型、长度和精度组合。下节性能数据来自此前
-R45 移植验证，不是本次三轮冒烟测试的性能结论。
+本次交付验证覆盖 W4（49 输入／128 输出）与 R45 组合优化（8K 输入／32 输出），
+各连续运行 3 次，要求输出与原 R45 基线逐词元一致、图缓存稳定且无重新捕获。
+旧模型使用 `main` 的既有安装，本分支不承诺其兼容性。下节为历史性能数据，
+本次交付不进行完整模型矩阵或性能重新认证。
 
 ## R45 跟进历史验证（2026-12-21）
 

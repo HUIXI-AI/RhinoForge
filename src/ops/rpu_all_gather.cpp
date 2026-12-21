@@ -50,12 +50,8 @@ constexpr uint32_t kBlockByteSize = kLineByteSize * 7;  // line_per_block = 7
 constexpr uint32_t kLittleChunkMaxBytes = 1024;
 
 static_assert(kLineByteSize == kWarpNum * kWarpSize * 32,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "line_byte_size must equal gdim.x*warp_size*32 — the kernel "
               "derives the same byte count from gridDim.x");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "line_byte_size must equal grid.x*warp_size*32");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 }  // namespace
 
@@ -305,11 +301,7 @@ at::Tensor rpu_all_gather_test(
                 "all_gather_test: shards must be fp16 or int32, got ", shards.scalar_type());
     TORCH_CHECK(shards.is_contiguous(), "all_gather_test: shards must be contiguous");
     TORCH_CHECK(shards.device().type() == at::kPrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 "all_gather_test: shards must be on RPU device");
-#else // RHINOFORGE_QWEN4_RUNTIME
-                "all_gather_test: shards must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(shards.size(0) == num_cores,
                 "all_gather_test: shards.size(0)=", shards.size(0),
                 " must equal num_cores=", num_cores);

@@ -1,5 +1,7 @@
 # Model entries and execution scope
 
+> This branch delivers Qwen4 only. The other model entries below describe the `main` branch.
+
 [简体中文](model_support.zh.md) | English
 
 Choose a TOML from [model examples](../examples/README.md), prepare its checkpoint and inputs, then run `python -m examples.run --config PATH --check-config` before execution. This command validates configuration only.

@@ -97,11 +97,7 @@ void graph_aware_spm_alloc_reset_temporary() {
             "spm_alloc_reset_temporary called during graph REPLAYING. "
             "This indicates a graph state machine bug — RECORDING should "
             "have marked the graph non_replayable on the first reset call, "
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             "preventing subsequent REPLAYING entry. Check graph_rules.md "
-#else // RHINOFORGE_QWEN4_RUNTIME
-            "preventing subsequent REPLAYING entry. Check docs/architecture.md "
-#endif // RHINOFORGE_QWEN4_RUNTIME
             "§12.4 支线 S.");
     }
 }

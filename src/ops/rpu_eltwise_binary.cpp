@@ -1526,14 +1526,9 @@ at::Tensor rpu_pow_scalar_tensor(const c10::Scalar &self, const at::Tensor &expo
 void rpu_launch_pi05_gated_residual_spm_kernel(
     uint32_t input_spm, uint32_t residual_spm, uint32_t gate_spm,
     uint32_t output_spm, int64_t rows, int cores) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   TORCH_CHECK(rows >= 1 && rows <= 64 &&
                   (cores == 1 || cores == 4 || cores == 6 || cores == 8),
               "Pi0.5 gated residual requires H1024, M1..64, cores1/4/6/8");
-#else // RHINOFORGE_QWEN4_RUNTIME
-  TORCH_CHECK(rows >= 1 && rows <= 64 && (cores == 1 || cores == 8),
-              "Pi0.5 gated residual requires H1024, M1..64, cores1/8");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(SPM_ALLOC.is_initialized(), "Pi0.5 gated residual requires live SPM");
   constexpr uint64_t row_bytes = 2048;
   const uint64_t bytes = rows * row_bytes, base = SPM_ALLOC.addr(0, 0);
@@ -1636,68 +1631,6 @@ void rpu_launch_g05_sub_gated_residual_spm_kernel(
   std::vector<uint8_t> core_ids;
   for (int core = 0; core < cores; ++core) core_ids.push_back(core);
   queue->enqueu_kernel(*kernel, {uint16_t(blocks), 1, 1}, core_ids);
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-}
-
-// Two RTC gate variants in one launch, with unchanged FP16 retirement.
-void rpu_launch_g05_rtc_sub_gated_residual_spm_kernel(
-    uint32_t input_spm, uint32_t residual_spm, uint32_t clean_gate_spm,
-    uint32_t noisy_gate_spm, uint32_t output_spm, int64_t clean_rows, int cores) {
-  TORCH_CHECK(clean_rows >= 0 && clean_rows <= 32 && cores == 8,
-              "G05 SUB-gated residual requires H1024, M32, clean_rows0..32, cores8");
-  TORCH_CHECK(SPM_ALLOC.is_initialized(), "G05 SUB-gated residual requires live SPM");
-  constexpr uint64_t row_bytes = 2048;
-  const uint64_t bytes = 32 * row_bytes, base = SPM_ALLOC.addr(0, 0);
-  auto checked = [base](uint32_t address, uint64_t size) {
-    return address % 256 == 0 && address >= base &&
-        uint64_t(address) - base + size <= SpmAllocator::SPM_USABLE;
-  };
-  TORCH_CHECK(checked(input_spm, bytes) && checked(residual_spm, bytes) &&
-                  checked(output_spm, bytes) && checked(clean_gate_spm, row_bytes) && checked(noisy_gate_spm, row_bytes),
-              "G05 SUB-gated residual requires complete aligned absolute SPM operands");
-  auto disjoint = [](uint32_t a, uint64_t as, uint32_t b, uint64_t bs) {
-    return uint64_t(a) + as <= b || uint64_t(b) + bs <= a;
-  };
-  TORCH_CHECK((output_spm == input_spm || disjoint(output_spm, bytes, input_spm, bytes)) &&
-                  (output_spm == residual_spm || disjoint(output_spm, bytes, residual_spm, bytes)) &&
-                  disjoint(output_spm, bytes, clean_gate_spm, row_bytes) &&
-                  disjoint(output_spm, bytes, noisy_gate_spm, row_bytes),
-              "G05 SUB-gated residual rejects partial output alias or gate overwrite");
-  // Preserve each segment's old balanced <=16-row tiles. Empty tiles exit.
-  auto tiles = [](int64_t rows) {
-    return rows <= 16 ? std::pair<int64_t,int64_t>{rows,0}
-                      : std::pair<int64_t,int64_t>{(rows+1)/2,rows/2};
-  };
-  const auto clean = tiles(clean_rows), noisy = tiles(32-clean_rows);
-  TORCH_CHECK(KernelCache::instance().has_loaded(KernelId::G05_RTC_SUB_GATED_RESIDUAL_M32H1024),
-              "G05 SUB-gated-residual optional payload is unavailable");
-  auto* kernel = GET_KERNEL(KernelId::G05_RTC_SUB_GATED_RESIDUAL_M32H1024);
-  TORCH_CHECK(kernel, "G05 SUB-gated-residual expansion kernel is unavailable");
-  kernel->reset_regs();
-  kernel->set_regs(0, uint16_t(clean.first));
-  kernel->set_regs(2, uint16_t(clean.second));
-  for (auto entry : {std::pair<uint32_t, uint32_t>{4, clean_gate_spm},
-                     {6, input_spm}, {8, output_spm}, {14, residual_spm}, {18, noisy_gate_spm}}) {
-    kernel->set_regs(entry.first, uint16_t(entry.second & 0xffff));
-    kernel->set_regs(entry.first + 1, uint16_t(entry.second >> 16));
-  }
-  kernel->set_regs(16, uint16_t(clean_rows));
-  kernel->set_regs(20, uint16_t(noisy.first));
-  kernel->set_regs(22, uint16_t(noisy.second));
-  kernel->set_regs(12, uint16_t(4));  // 1024 / 256 elements per VLM entry
-  kernel->set_regs(13, uint16_t(64)); // matrix VLM, disjoint from residual[0,64)
-  for (int reg : {56, 57, 58}) kernel->set_regs(reg, uint16_t(0x3c00));
-  kernel->set_regs(59, uint16_t(0));
-  kernel->set_regs(60, uint16_t(0));
-  kernel->set_regs(61, uint16_t(1));
-  kernel->set_regs(62, uint16_t(0x0492)); // FP16 MUL, alpha=1, no custom op
-  kernel->set_regs(63, uint16_t(0));
-  auto* queue = GET_QUEUE(cores);
-  queue->set_broadcast_mode(true);
-  std::vector<uint8_t> core_ids;
-  for (int core = 0; core < cores; ++core) core_ids.push_back(core);
-  queue->enqueu_kernel(*kernel, {4, 1, 1}, core_ids);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // ==================== Sameshape SPM Kernel ====================
@@ -1835,7 +1768,6 @@ void rpu_launch_eltwise_binary_scalar_spm_kernel(
                     core_list);
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // Exact, in-place 27B TP8 GDN broadcasts. The shared head program can select
 // only FP16 ADD or MUL, and both other programs have fixed FP16 arithmetic.
 void rpu_launch_q3527_gdn_arithmetic_spm_kernel(
@@ -1896,7 +1828,6 @@ void rpu_launch_q3527_gdn_arithmetic_spm_kernel(
   queue->enqueu_kernel(*kernel, {grid_x, 1, 1}, {0, 1, 2, 3, 4, 5, 6, 7});
 }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 // ==================== Nx1_NxC SPM Kernel ====================
 // input_a is (N, 1), input_b is (N, C), output is (N, C)
 // When is_bopa=false: computes A op B (small op large)
@@ -1925,12 +1856,10 @@ void rpu_launch_eltwise_binary_Nx1_NxC_spm_kernel(
     const bool tile_c = (c >= 256);
     std::string kname = std::string("binary_Nx1_NxC_") +
                         (tile_c ? "tileC" : "tileN") + (is_bopa ? "_bopa" : "");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (tile_c && !is_bopa) {
       TORCH_CHECK(supports_binary_tile_comparison_dispatch(op_type),
                   kname, ": unsupported binary operation ", static_cast<int>(op_type));
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     Kernel_t* kernel = RpuKernelGraph::active().get_kernel_reset(kname);
     TORCH_CHECK(kernel != nullptr, "Failed to get ", kname, " kernel");
 
@@ -2117,12 +2046,10 @@ void rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(
     const bool tile_c = (c >= 256);
     std::string kname = std::string("binary_1xC_NxC_") +
                         (tile_c ? "tileC" : "tileN") + (is_bopa ? "_bopa" : "");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (!tile_c && !is_bopa) {
       TORCH_CHECK(supports_binary_tile_comparison_dispatch(op_type),
                   kname, ": unsupported binary operation ", static_cast<int>(op_type));
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // Graph-aware fetch (NOT raw KernelCache::get_kernel) so the launch records
     // into the fused graph.
     Kernel_t* kernel = RpuKernelGraph::active().get_kernel_reset(kname);
@@ -2311,12 +2238,10 @@ void rpu_launch_eltwise_binary_Bx1xC_BxNxC_spm_kernel(
               "Bx1xC: need c<=1024 (tileN) or n<=1024 (tileC); got n=", n, " c=", c);
   std::string kname = std::string("binary_Bx1xC_BxNxC_") +
                       (use_tileN ? "tileN" : "tileC") + (is_bopa ? "_bopa" : "");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   if (use_tileN && is_bopa) {
     TORCH_CHECK(supports_binary_tile_comparison_dispatch(op_type),
                 kname, ": unsupported binary operation ", static_cast<int>(op_type));
   }
-#endif // RHINOFORGE_QWEN4_RUNTIME
   // Graph-aware fetch (NOT raw KernelCache::get_kernel) so the launch records into the
   // fused graph; the raw fetch breaks recording -> "kernel launched without KernelId
   // or kernel_name path" -> PASSTHROUGH fallback.
@@ -2384,21 +2309,15 @@ at::Tensor rpu_eltwise_bx1xc_test(const at::Tensor& a, const at::Tensor& b,
   TORCH_CHECK(a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0) &&
                   a.size(1) == 1 && a.size(2) == b.size(2),
               "bx1xc_test: need a=[B,1,C], b=[B,N,C]");
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
-
-#endif // RHINOFORGE_QWEN4_RUNTIME
   const int64_t B = b.size(0), N = b.size(1), C = b.size(2);
   auto it = str_to_enum.find(std::string(op));
   TORCH_CHECK(it != str_to_enum.end(), "bx1xc_test: unknown op ", std::string(op));
   const ValuOpType op_type = it->second;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   if (C <= 1024 && is_bopa) {
     TORCH_CHECK(supports_binary_tile_comparison_dispatch(op_type),
                 "bx1xc_test: unsupported binary operation ", std::string(op));
   }
   if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   auto a_c = a.contiguous();
   auto b_c = b.contiguous();
@@ -2436,20 +2355,12 @@ void rpu_launch_eltwise_mul_spm_kernel(
     uint32_t a_spm_addr,               // First operand SPM address
     uint32_t b_spm_addr,               // Second operand SPM address
     uint32_t output_spm_addr,          // Output SPM address
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     int64_t num_elements,              // Total elements per core
     int num_cores)                     // Participating core prefix
-#else // RHINOFORGE_QWEN4_RUNTIME
-    int64_t num_elements)              // Total elements per core
-#endif // RHINOFORGE_QWEN4_RUNTIME
 {
   rpu_launch_eltwise_binary_spm_kernel(
       a_spm_addr, b_spm_addr, output_spm_addr,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       num_elements, ValuOpType::MUL, c10::Half(1.0), num_cores);
-#else // RHINOFORGE_QWEN4_RUNTIME
-      num_elements, ValuOpType::MUL, c10::Half(1.0));
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Convenience wrapper for element-wise add (used in residual connections)
@@ -2458,20 +2369,12 @@ void rpu_launch_eltwise_add_spm_kernel(
     uint32_t b_spm_addr,               // Second operand SPM address
     uint32_t output_spm_addr,          // Output SPM address
     int64_t num_elements,              // Total elements per core
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     c10::Half alpha,                   // Scale for B: out = A + alpha * B
     int num_cores)                     // Participating core prefix
-#else // RHINOFORGE_QWEN4_RUNTIME
-    c10::Half alpha)                   // Scale for B: out = A + alpha * B
-#endif // RHINOFORGE_QWEN4_RUNTIME
 {
   rpu_launch_eltwise_binary_spm_kernel(
       a_spm_addr, b_spm_addr, output_spm_addr,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       num_elements, ValuOpType::ADD, alpha, num_cores);
-#else // RHINOFORGE_QWEN4_RUNTIME
-      num_elements, ValuOpType::ADD, alpha);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Convenience wrapper for element-wise sub
@@ -2480,20 +2383,12 @@ void rpu_launch_eltwise_sub_spm_kernel(
     uint32_t b_spm_addr,
     uint32_t output_spm_addr,
     int64_t num_elements,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     c10::Half alpha,
     int num_cores)
-#else // RHINOFORGE_QWEN4_RUNTIME
-    c10::Half alpha)
-#endif // RHINOFORGE_QWEN4_RUNTIME
 {
   rpu_launch_eltwise_binary_spm_kernel(
       a_spm_addr, b_spm_addr, output_spm_addr,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       num_elements, ValuOpType::SUB, alpha, num_cores);
-#else // RHINOFORGE_QWEN4_RUNTIME
-      num_elements, ValuOpType::SUB, alpha);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Convenience wrapper for element-wise div

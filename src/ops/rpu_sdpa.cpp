@@ -8,14 +8,10 @@
 // the swizzled format produced by rpu_launch_llama_insert_kcache/_vcache.
 // Other SDPA variants live in sibling rpu_sdpa_*.cpp files.
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <algorithm>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <limits>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <optional>
 #include <tuple>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <array>
 #include <utility>
 #include "rhino_launch_buffer.h"
@@ -23,9 +19,7 @@
 #include "rhino_launch_program.h"
 #include "rhino_launch_queue.h"
 #include "rpu_ops.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_sdpa_mask_address.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_qwen3vl_vision_sdpa.h"
 #include "rpu_hyvla_sdpa_tiling.h"
 #include "rpu_spm_allocator.h"
@@ -203,13 +197,9 @@ static void launch_sdpa_spm_unified_impl(
     bool qwen3vl_tm160,
     const SdpaTiling* admitted_tiling,
     std::optional<KernelId> admitted_kernel = std::nullopt,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     bool lingbot2_tail = false,
     bool allow_kv_subrange_rebind = false,
     bool qwen4_tp2 = false, bool qwen4_split = false)
-#else // RHINOFORGE_QWEN4_RUNTIME
-    bool lingbot2_tail = false)
-#endif // RHINOFORGE_QWEN4_RUNTIME
 {
   // Validate before divisions, cache operand staging, or narrowed queue/grid ABI.
   TORCH_CHECK(num_cores >= 1 && num_cores <= MAX_CORES &&
@@ -221,12 +211,10 @@ static void launch_sdpa_spm_unified_impl(
                   num_kv_heads > 0 && num_kv_heads <= UINT16_MAX &&
                   head_dim > 0 && head_dim <= UINT16_MAX && head_dim % 16 == 0,
               "SDPA SPM geometry exceeds its positive register domain");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   // The 16B DP kernel adds history (reg 16) and Q (reg 2) in u16.
   // Check the full logical length even if both operands individually fit.
   TORCH_CHECK(!use_16b || kv_seq_len <= UINT16_MAX,
               "16B SDPA requires kv_seq_len <= 65535, got ", kv_seq_len);
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(num_heads % num_cores == 0 &&
                   ((num_kv_heads % num_cores == 0) ||
                    (num_cores % num_kv_heads == 0)) &&
@@ -252,7 +240,6 @@ static void launch_sdpa_spm_unified_impl(
       ? KernelId::SDPA_FLASH_ATTN_SPM_16B
       : KernelId::SDPA_FLASH_ATTN_SPM);
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   // The optional two-reader schedule uses the same typed DDR fields as
   // SDPA_FLASH_ATTN_SPM. A register census retains the original enum route.
   if (qwen4_tp2) {
@@ -264,7 +251,6 @@ static void launch_sdpa_spm_unified_impl(
                     num_cores == 2 && virtual_num_cores == 8 && kv_seq_len >= 2052 && kv_seq_len <= 8192,
                 "Qwen4 M1 SDPA requires two independent eight-row QSA readers");
   }
-#endif // RHINOFORGE_QWEN4_RUNTIME
   if (lingbot2_tail) {
     TORCH_CHECK(seq_q == 51 && rpu_lingbot2_sdpa_tail_t51_key_rows_supported(kv_seq_len) &&
                     num_heads == 32 &&
@@ -308,13 +294,11 @@ static void launch_sdpa_spm_unified_impl(
   // Per-core head counts (same whether computed from real or virtual)
   int64_t num_heads_per_core = q_heads_per_core;  // = num_heads / core_num
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   // This launcher only publishes a 2D or broadcast 1D mask address.
   TORCH_CHECK(attn_mask_type == MASK_NONE || attn_mask_type == MASK_LTM ||
                   attn_mask_type == MASK_2D || attn_mask_type == MASK_1D,
               "SDPA DP requires mask type 0, 1, 4 or 5");
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
   // ===== K/V already in DDR in swizzle format =====
   TORCH_CHECK(
       cache_batch_offset_elems == 0 ||
@@ -335,24 +319,16 @@ static void launch_sdpa_spm_unified_impl(
                       GraphDdrRegisterAccess::Read,
                       GraphDdrRegisterEncoding::DevAddrShift8LoHi,
                       50, 51},
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                   key_operand,
                   allow_kv_subrange_rebind},
-#else // RHINOFORGE_QWEN4_RUNTIME
-                  key_operand},
-#endif // RHINOFORGE_QWEN4_RUNTIME
               GraphDdrRegisterOperandSpec{
                   GraphDdrRegisterAbi{
                       GraphDdrRegisterRole::ValueCache,
                       GraphDdrRegisterAccess::Read,
                       GraphDdrRegisterEncoding::DevAddrShift8LoHi,
                       52, 53},
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                   value_operand,
                   allow_kv_subrange_rebind}});
-#else // RHINOFORGE_QWEN4_RUNTIME
-                  value_operand}});
-#endif // RHINOFORGE_QWEN4_RUNTIME
   if (lingbot2_tail) {
     RpuKernelGraph::active().keep_alive(key_operand);
     RpuKernelGraph::active().keep_alive(value_operand);
@@ -422,11 +398,9 @@ static void launch_sdpa_spm_unified_impl(
                   tile_k > 0 && tile_k <= UINT16_MAX,
               "SDPA SPM tile dimensions exceed uint16 registers");
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   TORCH_CHECK(!qwen4_tp2 || (tile_m == 16 && tile_n == 256 && tile_k == 256),
               "Qwen4 M1 SDPA requires its original M16/N256/K256 schedule");
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
   // Mask type (passed directly, mask data already in SPM if needed)
   AttnMaskType mask_type = static_cast<AttnMaskType>(attn_mask_type);
   bool is_causal = (mask_type == MASK_LTM);
@@ -446,14 +420,12 @@ static void launch_sdpa_spm_unified_impl(
                             head_dim_q_v16, head_dim_k_v16, head_dim_v_v16,
                             attn_mask_type);
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   sdpa_validate_mask_address(attn_mask_type, seq_q, seq_k, tile_m, tile_k_v16,
       {sdpa_kernel_id, num_heads, num_kv_heads, head_dim, core_num, vtp, tile_n,
        q_off, output_off, sdpa_tmp_off, sdpa_mask_off,
        !use_16b && !qwen3vl_tm160 && !admitted_tiling && !admitted_kernel &&
        !lingbot2_tail && !qwen4_tp2 && !qwen4_split && cache_batch_offset_elems == 0});
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
   // KV cache addressing
   int64_t row_size = 512;
   int64_t page_size = row_size * nkv_head_chunk;
@@ -468,16 +440,11 @@ static void launch_sdpa_spm_unified_impl(
               "SDPA SPM cache section stride exceeds uint16 registers");
 
   // Use pre-allocated tmp addresses from spm_cache (managed by SimpleSpmBuffers)
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   // Four physical readers per logical KV group use private scratch.
   // Each saves up to 8 tiles of [16, 18, 16] FP16 in the existing 128 KiB.
   const int64_t scm_cores = qwen4_split ? 8 : core_num;
   std::vector<uint32_t> tmp_addr_v16_vec(scm_cores);
   for (int i = 0; i < scm_cores; ++i) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-  std::vector<uint32_t> tmp_addr_v16_vec(core_num);
-  for (int i = 0; i < core_num; ++i) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     tmp_addr_v16_vec[i] = SPM_ALLOC.addr(i, sdpa_tmp_off) >> 5;
   }
 
@@ -541,24 +508,15 @@ static void launch_sdpa_spm_unified_impl(
     kernel->set_regs(66, (uint16_t)grid_dim_z);
 
     // For SPM kernel: Q input and output addresses are in SPM (v16 units: addr >> 5)
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     for (int i = 0; i < scm_cores; ++i) {
       const uint32_t q_group = qwen4_split ? (i / 4) * 4096u : 0u;
       uint32_t q_spm_addr_v16 = SPM_ALLOC.addr(i, q_off + q_group) >> 5;
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (int i = 0; i < core_num; ++i) {
-      uint32_t q_spm_addr_v16 = SPM_ALLOC.addr(i, q_off) >> 5;
-#endif // RHINOFORGE_QWEN4_RUNTIME
       uint32_t out_spm_addr_v16 = SPM_ALLOC.addr(i, output_off) >> 5;
       uint32_t tmp_addr_v16 = tmp_addr_v16_vec[i];
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       // The 1D form broadcasts one full key mask to all query rows.
       // Both SPM mask layouts use the same per-core SCM address field.
       const uint32_t mask_addr_v16 = (mask_type == MASK_2D || mask_type == MASK_1D)
           ? (SPM_ALLOC.addr(i, sdpa_mask_off) >> 5) : 0;
-#else // RHINOFORGE_QWEN4_RUNTIME
-      uint32_t mask_addr_v16 = (mask_type == MASK_2D) ? (SPM_ALLOC.addr(i, sdpa_mask_off) >> 5) : 0;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
       int scm_base = SCM_REG_OFFSET + i * SCM_PARAMS_PER_CORE;
       rpu_set_scm_u32_checked(
@@ -579,7 +537,6 @@ static void launch_sdpa_spm_unified_impl(
 
   // Graph-aware unified path: GET_KERNEL / GET_QUEUE 透明处理 PASSTHROUGH
   // (立即发射) 和 RECORDING / REPLAYING (走 RpuKernelGraph batch 捕获)。
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   if (qwen4_split) {
     TORCH_CHECK(qwen4_tp2 && graph_dma::active(), "Qwen4 split SDPA requires a retained graph");
     auto& graph = RpuKernelGraph::active();
@@ -603,20 +560,13 @@ static void launch_sdpa_spm_unified_impl(
   Kernel_t* kernel = qwen4_tp2
       ? RpuKernelGraph::active().get_kernel_reset("qwen4_sdpa_m1_tp2")
       : GET_KERNEL(sdpa_kernel_id);
-#else // RHINOFORGE_QWEN4_RUNTIME
-  Kernel_t* kernel = GET_KERNEL(sdpa_kernel_id);
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(kernel != nullptr, "Failed to get SDPA SPM kernel");
   setup_regs(kernel);
   register_writer.write(*kernel);
 
   auto* wq = GET_QUEUE(core_num);
   wq->set_broadcast_mode(true);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   wq->set_flush_icache(true);
-#else // RHINOFORGE_QWEN4_RUNTIME
-  wq->set_flush_icache(false);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   wq->enqueu_kernel(*kernel, {grid_dim_x, grid_dim_y, grid_dim_z}, core_list);
 }
@@ -627,18 +577,13 @@ void rpu_launch_sdpa_spm_unified_kernel_v2(
     uint32_t q_off, uint32_t output_off, uint32_t sdpa_tmp_off, uint32_t sdpa_mask_off,
     int64_t seq_q, int64_t num_heads, int64_t num_kv_heads, int64_t head_dim,
     int64_t kv_seq_len, int num_cores, int virtual_num_cores,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     int64_t cache_batch_offset_elems, bool use_16b, bool qwen3vl_tm160,
     bool allow_kv_subrange_rebind) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    int64_t cache_batch_offset_elems, bool use_16b, bool qwen3vl_tm160) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
   launch_sdpa_spm_unified_impl(
       key, value, attn_mask_type, scale,
       q_off, output_off, sdpa_tmp_off, sdpa_mask_off,
       seq_q, num_heads, num_kv_heads, head_dim, kv_seq_len,
       num_cores, virtual_num_cores, cache_batch_offset_elems,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       use_16b, qwen3vl_tm160, nullptr, std::nullopt, false,
       allow_kv_subrange_rebind);
 }
@@ -666,9 +611,6 @@ void rpu_launch_qwen4_sdpa_m1_tp2(
       key, value, MASK_1D, 0.0625, q_off, output_off, tmp_off, mask_off,
       8, 2, 2, 256, length, 2, 8, 0, false, false, nullptr, std::nullopt,
       false, false, /*qwen4_tp2=*/true, split);
-#else // RHINOFORGE_QWEN4_RUNTIME
-      use_16b, qwen3vl_tm160, nullptr);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Bounded LingBot Action tail SDPA. Arguments are allocator offsets, converted
@@ -888,30 +830,12 @@ at::Tensor SdpaStableMaskCache::stable_slot(
     return it->second;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // CPU side of an explicit mask: reduce dims to [seq_q, seq_k], FP16, and pad
 // the key columns to a multiple of 16. Skips pad_nd when seq_k is aligned.
 static at::Tensor sdpa_mask_padded_cpu(
     const at::Tensor& attn_mask, int64_t seq_q, int64_t seq_k)
-#else // RHINOFORGE_QWEN4_RUNTIME
-// CPU side: reduce dims, convert type, pad if needed, move to device DDR.
-// Skips pad_nd entirely when seq_k is already v16-aligned.
-PreparedMask sdpa_prepare_mask(
-    const c10::optional<at::Tensor> &attn_mask,
-    bool is_causal,
-    int64_t seq_q, int64_t seq_k,
-    SdpaStableMaskCache& stable_cache,
-    int64_t ordinal)
-#endif // RHINOFORGE_QWEN4_RUNTIME
 {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     at::Tensor mask_2d = attn_mask;
-#else // RHINOFORGE_QWEN4_RUNTIME
-    if (is_causal) return {{}, 1};   // MASK_LTM
-    if (!attn_mask.has_value() || !attn_mask->defined()) return {{}, 0};  // MASK_NONE
-
-    at::Tensor mask_2d = attn_mask.value();
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (mask_2d.dim() == 4) {
         mask_2d = mask_2d.select(0, 0).select(0, 0);
     } else if (mask_2d.dim() == 3) {
@@ -929,15 +853,10 @@ PreparedMask sdpa_prepare_mask(
     // Pad the beyond-kv_seq columns with -inf (masked), NOT 0 (attended): those columns map to
     // key slots [seq_k, seq_k_aligned) that hold stale cache K/V. With 0 the kernel attends them,
     // inflating the softmax denominator (½-magnitude bug on the wall-oss denoise). -inf masks them.
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     return (seq_k_aligned != seq_k)
-#else // RHINOFORGE_QWEN4_RUNTIME
-    at::Tensor mask_padded = (seq_k_aligned != seq_k)
-#endif // RHINOFORGE_QWEN4_RUNTIME
         ? at::constant_pad_nd(mask_2d, {0, seq_k_aligned - seq_k},
                               -std::numeric_limits<float>::infinity())
         : mask_2d;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 // CPU side: reduce dims, convert type, pad if needed, move to RPU DDR.
@@ -952,18 +871,13 @@ PreparedMask sdpa_prepare_mask(
     if (!attn_mask.has_value() || !attn_mask->defined()) return {{}, 0};  // MASK_NONE
 
     const at::Tensor mask_padded = sdpa_mask_padded_cpu(*attn_mask, seq_q, seq_k);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Route B: copy into the shape-keyed stable slot so graph-mode DMA can
     // bake its address at BUILD and have it stay valid across REPLAYs. Publish
     // directly from CPU: a temporary device upload followed by host-backed device
     // copy_ adds an unnecessary allocation and two cache-maintenance passes.
     at::Tensor slot = stable_cache.stable_slot(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         seq_q, mask_padded.size(1), mask_padded.options().device(at::kPrivateUse1), ordinal);
-#else // RHINOFORGE_QWEN4_RUNTIME
-        seq_q, seq_k_aligned, mask_padded.options().device(at::kPrivateUse1), ordinal);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     slot.copy_(mask_padded);
     return {slot, 4};  // MASK_2D, stable slot
 }
@@ -1019,7 +933,6 @@ int sdpa_load_mask_to_spm(
     sdpa_dma_mask_to_spm(prepared, sdpa_mask_off, seq_q, seq_k, num_cores);
     return prepared.mask_type;
 }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 // ============================================================================
 // Pi0.5 Action split-KV attention (rhino-ops rasm/pi05_split_kv_attn)
@@ -1579,4 +1492,3 @@ bool rpu_launch_pi05_split_kv_attention(
   rpu_launch_pi05_split_kv_merge(m);
   return false;
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME

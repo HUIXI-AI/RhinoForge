@@ -22,9 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <tuple>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <vector>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include "rpu_ops.h"
 #include "rpu_spm_allocator.h"
@@ -47,15 +45,11 @@ void rpu_emit_gdn_recurrent_multihead_seq(
     uint32_t a_p, uint32_t a_scratch, uint32_t a_delta, uint32_t a_zero,
     uint32_t a_Al, uint32_t a_a, uint32_t a_b, uint32_t a_dt,
     uint32_t a_gexp, uint32_t a_beta, uint32_t a_gs,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     uint32_t a_out, int64_t H, int64_t Dk, int64_t Dv,
     int num_cores, int64_t forge_mode) {
     TORCH_CHECK(forge_mode == 0 || forge_mode == 1 || forge_mode == 2,
                 "Invalid GDN Forge recurrent mode (expected 0, 1, or 2): ", forge_mode);
 
-#else // RHINOFORGE_QWEN4_RUNTIME
-    uint32_t a_out, int64_t H, int64_t Dk, int64_t Dv, int num_cores) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // -- Gating --
     // Keep the proven stable softplus path here. The decode-only fused decay
     // kernel is intentionally not wired: for x=-8 its FP16 conformance returns
@@ -78,7 +72,6 @@ void rpu_emit_gdn_recurrent_multihead_seq(
     rpu_launch_l2norm_spm_kernel(a_q, a_q, H, Dk, 1e-6, num_cores);
     const float scale = 1.0f / std::sqrt(static_cast<float>(Dk));
     rpu_launch_eltwise_binary_scalar_spm_kernel(a_q, c10::Half(scale), a_q, H * Dk, ValuOpType::MUL, num_cores);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
     if (forge_mode > 0) {
         TORCH_CHECK(Dk == 128 && Dv == 128 && H >= 1 && H <= 64 &&
@@ -93,7 +86,6 @@ void rpu_emit_gdn_recurrent_multihead_seq(
             H, forge_mode, num_cores);
         return;
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // -- decay: state *= g_exp --
     const uint32_t a_gexpk = a_p;

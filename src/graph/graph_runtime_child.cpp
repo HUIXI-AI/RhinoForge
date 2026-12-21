@@ -549,13 +549,8 @@ std::shared_ptr<RpuKernelGraph> RpuKernelGraph::extract_child_window(
     (void)end_idx;
     TORCH_CHECK(
         false,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "extract_child_window is unavailable with the Release launch "
         "library because raw kernel cloning is a development API");
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "extract_child_window is unavailable with rhino-launch-kernel "
-        "v1.0.0 Release because raw kernel cloning is a development API");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return nullptr;
 #else
     RpuExecutionCoordinator::require_no_physical_claim(
@@ -584,11 +579,7 @@ std::shared_ptr<RpuKernelGraph> RpuKernelGraph::extract_child_window(
         "be detached from their FMB owner and replay arm");
     ever_extracted_child_window_ = true;
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     auto child = std::make_shared<RpuKernelGraph>(runtime_policy_, require_single_segment_);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    auto child = std::make_shared<RpuKernelGraph>(runtime_policy_);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     child->state_ = State::BUILT;
     child->replayable_ = true;
     child->scope_open_ = false;
@@ -733,7 +724,6 @@ void RpuKernelGraph::replace_window_with_child(
     first = nodes_.erase(first, last);
     nodes_.insert(first, std::move(node));
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const size_t removed_delta = (end_idx - start_idx) - 1;
     if (!safe_split_boundaries_.empty()) {
         std::vector<size_t> updated_boundaries;
@@ -761,7 +751,6 @@ void RpuKernelGraph::replace_window_with_child(
         preload_prologue_spans_.swap(updated_spans);
     }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     release_prepared_queues();
     build_segments_from_nodes();
     size_t kernels = 0;

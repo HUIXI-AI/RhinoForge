@@ -7,15 +7,14 @@ import shutil
 import subprocess
 
 import pytest
-from qwen4_native import runtime_source
 
 
 ROOT = Path(__file__).resolve().parents[1]
-KERNEL_CACHE_HEADER = runtime_source(
-    (ROOT / "src/core/rpu_kernel_cache.h").read_text(encoding="utf-8"), qwen4=False
+KERNEL_CACHE_HEADER = (ROOT / "src/core/rpu_kernel_cache.h").read_text(
+    encoding="utf-8"
 )
-KERNEL_CACHE_SOURCE = runtime_source(
-    (ROOT / "src/core/rpu_kernel_cache.inc").read_text(encoding="utf-8"), qwen4=False
+KERNEL_CACHE_SOURCE = (ROOT / "src/core/rpu_kernel_cache.inc").read_text(
+    encoding="utf-8"
 )
 QWEN25_SOURCE = (ROOT / "src/fused/rpu_qwen25vl_vision_model.cpp").read_text(
     encoding="utf-8"

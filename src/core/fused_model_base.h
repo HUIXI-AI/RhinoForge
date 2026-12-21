@@ -32,11 +32,7 @@
 #include <vector>
 #include "ops/rpu_kvinsert_segment_plan.h"
 #include "execution_topology.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_wall_compact_route_config.h"
-#else // RHINOFORGE_QWEN4_RUNTIME
-#include "rpu_wall_sorting_config.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_math_precision.h"
 
 class RpuKernelGraph;
@@ -44,11 +40,7 @@ class GraphDmaSemanticEndpoint;
 class GraphKernelRegisterCensusGuard;
 class SdpaStableMaskCache;
 class KvInsertSegmentPlan;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 struct DeferredDmaChannels;
-#else // RHINOFORGE_QWEN4_RUNTIME
-enum class KernelId : uint16_t;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 namespace v3 {
 
@@ -181,17 +173,9 @@ struct FmbPreparedSpmCost {
     int64_t temp_per_layer = 0;
     int64_t temporary = 0;
     int64_t available(int64_t after_reset_free, bool persistent_allocated,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                       int64_t planning_budget, int64_t minimum_eager_bytes = 0) const;
-#else // RHINOFORGE_QWEN4_RUNTIME
-                      int64_t planning_budget) const;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     bool fits(int64_t after_reset_free, bool persistent_allocated,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               int64_t planning_budget, int64_t minimum_eager_bytes = 0) const;
-#else // RHINOFORGE_QWEN4_RUNTIME
-              int64_t planning_budget) const;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 // Cache pure allocator planning, not an admission result or live resource
@@ -503,10 +487,8 @@ inline constexpr int64_t FMB_SHARED_LAYER_INPUT_DMA_SITE =
     8256462186627229745LL;
 inline constexpr int64_t FMB_SHARED_LAYER_INPUT_ROW_RUN_DMA_SITE =
     7164742071837285576LL;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 inline constexpr int64_t FMB_SHARED_LAYER_INPUT_SCATTER_DMA_SITE =
     0x464d4253494e444dLL;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 inline constexpr int64_t FMB_SHARED_PIPELINE_INGRESS_DMA_SITE =
     1763009975491617456LL;
 inline constexpr int64_t FMB_SHARED_MLP_AUTO_TILE_SITE =
@@ -535,17 +517,13 @@ enum FmbSharedRuntimeRouteMask : uint32_t {
     FMB_SHARED_MLP_RING_REDUCE = 1U << 7,
     FMB_SHARED_MLP_PREPARE_INPUT = 1U << 8,
     FMB_SHARED_MLP_GEMV = 1U << 9,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     FMB_SHARED_LAYER_INPUT_SCATTER_DMA = 1U << 10,
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 enum class FmbSharedMutableDmaRouteSelector : int64_t {
     DDR_BROADCAST_TO_SPM = 1,
     CANONICAL_DDR_BROADCAST_TO_SPM_MUTABLE_SRC = 2,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     DDR_SCATTER_TO_SPM = 3,
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 enum class FmbSharedAllReduceRouteSelector : int64_t {
@@ -691,7 +669,6 @@ private:
 // One native-feasible point in the bounded A6 stage domain. Chunk values are
 // capacities (so a one-chunk tail may be shorter); the complete physical
 // schedules remain owned by FmbThreeStageChunkPlan.
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 enum class FmbPrefillRankingPolicy : int64_t {
     LEGACY = 0,
     OUTER_THEN_MIXER_V1 = 1,
@@ -704,16 +681,13 @@ struct FmbPrefillRanking {
     int64_t mixer_calls = 0;
 };
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 struct FmbPrefillStageCandidate {
     int64_t input_chunk_size = 0;
     int64_t qkv_chunk_size = 0;
     int64_t compute_chunk_size = 0;
     FmbThreeStageChunkPlan stage_plan;
     FmbPhysicalExecutionManifest physical_manifest;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     FmbPrefillRanking ranking;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 namespace detail {
@@ -723,11 +697,9 @@ bool fmb_prefill_stage_candidate_less(
 bool fmb_prefill_stage_candidate_same_identity(
     const FmbPrefillStageCandidate& lhs,
     const FmbPrefillStageCandidate& rhs);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // Structural AUTO rank; hardware cost certificates remain Python-owned.
 std::vector<uint64_t> fmb_prefill_stage_candidate_score(
     const FmbPrefillStageCandidate& candidate);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }  // namespace detail
 
 // Versioned int-only descriptor used at the Python/C++ planning boundary.
@@ -1355,21 +1327,17 @@ protected:
     // as actual allocation. Runtime must validate its selected descriptor,
     // never use this query to select a replacement schedule.
     bool declared_spm_layout_fits(const std::vector<BufferDecl>& declarations) const;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Cold physical free-space floor for an eager consumer after this owner's
     // forward. No allocation is made here. Return aligned bytes and include a
     // nonzero value in the owner's layout/cost identity. Default preserves the
     // existing planning budget and 64 KiB physical out-of-band reserve.
     virtual int64_t minimum_eager_spm_bytes() const { return 0; }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     virtual FmbForwardOperandResidency physical_forward_operand_residency(
         const FmbPhysicalExecutionManifest& /*manifest*/) const {
         return FmbForwardOperandResidency::UNSPECIFIED;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     }
     virtual bool forward_operands_covered_by_segment_prologue() const {
         return false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     // One typed, owner-local snapshot of the latest oracle's temporary layout
@@ -1643,14 +1611,12 @@ protected:
         int64_t /*site_id*/, int64_t /*invocation*/,
         const KvInsertSegmentPlan& /*plan*/) const {}
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Explicit model-owned opt-in, after the immutable schedule is produced.
     // The default preserves all existing owners' structural ranking.
     virtual FmbPrefillRanking prefill_candidate_ranking(
         const FmbPrefillStageCandidate& /*candidate*/,
         const LayoutContext& /*layout*/) const { return {}; }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // Planning-only query for adapters that must shape input before dispatch.
     // Uses the same exact SPM and model validator path as run_all_layers().
     int64_t resolve_chunk_size_for_shape(
@@ -1891,7 +1857,6 @@ protected:
     int64_t chunk_rows_(const ChunkInfo& chunk) const;
     int64_t chunk_row_offset_(const ChunkInfo& chunk) const;
     void clear_replay_kernel_u32_patches();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     void stage_replay_kernel_u32_patch_raw(
         uint16_t id, uint32_t reg_lo, uint32_t value,
         size_t expected_count);
@@ -1899,30 +1864,19 @@ protected:
         uint16_t id, uint32_t reg_lo, uint32_t value,
         size_t expected_count);
     template <typename KernelIdT>
-#endif // RHINOFORGE_QWEN4_RUNTIME
     void stage_replay_kernel_u32_patch(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         KernelIdT id, uint32_t reg_lo, uint32_t value,
         size_t expected_count) {
         stage_replay_kernel_u32_patch_raw(
             static_cast<uint16_t>(id), reg_lo, value, expected_count);
     }
     template <typename KernelIdT>
-#else // RHINOFORGE_QWEN4_RUNTIME
-        KernelId id, uint32_t reg_lo, uint32_t value,
-        size_t expected_count);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     size_t patch_replay_kernel_u32(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         KernelIdT id, uint32_t reg_lo, uint32_t value,
         size_t expected_count) {
         return patch_replay_kernel_u32_raw(
             static_cast<uint16_t>(id), reg_lo, value, expected_count);
     }
-#else // RHINOFORGE_QWEN4_RUNTIME
-        KernelId id, uint32_t reg_lo, uint32_t value,
-        size_t expected_count);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     void emit_layer_input_dma (int layer_idx, const ChunkInfo& chunk,
                                const char* dst_buf = "residual1",
@@ -1962,20 +1916,15 @@ protected:
     void require_spm_pipeline_composite_consumer_physical_authority() const;
     void emit_layer_output_dma(int layer_idx, const ChunkInfo& chunk,
                                const char* src_buf = "residual1",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                uint32_t src_offset_bytes = 0,
                                DeferredDmaChannels* deferred = nullptr,
                                bool source_replicated = false);
-#else // RHINOFORGE_QWEN4_RUNTIME
-                               uint32_t src_offset_bytes = 0);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // DDR scratch at the current layer's ping-pong output side. Unlike
     // emit_layer_output_dma(), this never redirects the last layer to the final
     // output tensor. Multi-stage layer implementations use the pair to spill an
     // intermediate, consume it later in the same layer, and then emit the real
     // layer output with emit_layer_output_dma().
     void emit_layer_chain_scratch_store(int layer_idx, const ChunkInfo& chunk,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                         const char* src_buf,
                                         DeferredDmaChannels* deferred = nullptr,
                                         bool source_replicated = false);
@@ -1990,17 +1939,12 @@ protected:
     void emit_layer_residual_shard_load(int layer_idx, const ChunkInfo& chunk,
                                        const char* dst_buf,
                                        bool scratch_output_side = false);
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                        const char* src_buf);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // Registry-stable DDR addresses backing DDR_PINGPONG. These are for
     // kernels that consume DDR directly; layer 0's caller-owned input is not
     // stable and is intentionally rejected by stable_layer_input_ddr_ptr().
     const c10::Half* stable_layer_input_ddr_ptr(
         int layer_idx, const ChunkInfo& chunk) const;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const at::Tensor& layer_chain_scratch_output_owner(int layer_idx) const;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     const c10::Half* layer_chain_scratch_ddr_ptr(
         int layer_idx, const ChunkInfo& chunk) const;
 
@@ -2037,11 +1981,7 @@ protected:
                            bool pi05_nvfp4_v2 = false,
                            uint32_t gate_weight_spm_addr = 0,
                            uint32_t up_weight_spm_addr = 0,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                            const RpuWallCompactRouteConfig& sorting = {},
-#else // RHINOFORGE_QWEN4_RUNTIME
-                           const WallSortingConfig& sorting = {},
-#endif // RHINOFORGE_QWEN4_RUNTIME
                            bool prefer_gemv = false,
                            RpuUnaryPrecision unary_precision = RpuUnaryPrecision::BASE,
                            bool high_precision_silu_mul = false);
@@ -2071,9 +2011,7 @@ protected:
     virtual DecoderExecutionTopology resolve_model_execution_topology(
         int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
         int64_t hidden_size, int64_t intermediate_size) const;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     virtual int64_t resolve_model_mlp_intermediate_size(int64_t logical_size) const;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     void set_model_params(int64_t num_q_heads, int64_t num_kv_heads,
                           int64_t head_dim, int64_t hidden_size,
                           int64_t intermediate_size);

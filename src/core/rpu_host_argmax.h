@@ -6,17 +6,13 @@
 #include <ATen/Parallel.h>
 #include <c10/util/Half.h>
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <algorithm>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <thread>
 #include <tuple>
 #include <vector>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -120,7 +116,6 @@ inline at::Tensor reduce_cpu_rows(const at::Tensor& logits) {
   return out.reshape(sizes);
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // Row blocks over host threads for a large multi-row scan. at::parallel_for is
 // serial in this extension build (no OpenMP), so it cannot split the rows. Each
 // row is still scanned whole by argmax_row, so no result depends on the split.
@@ -171,9 +166,6 @@ inline std::tuple<at::Tensor, at::Tensor> reduce_cpu_rows_with_values(
 }
 
 // Only this CPU compatibility entry admits FP32. The RPU top1 path stays FP16.
-#else // RHINOFORGE_QWEN4_RUNTIME
-// Only this CPU compatibility entry admits FP32. The device top1 path stays FP16.
-#endif // RHINOFORGE_QWEN4_RUNTIME
 inline at::Tensor argmax_lastdim_cpu(const at::Tensor& logits) {
   TORCH_CHECK(logits.device().is_cpu(), "host argmax: logits must be on CPU");
   TORCH_CHECK(logits.dim() == 2,
@@ -186,7 +178,6 @@ inline at::Tensor argmax_lastdim_cpu(const at::Tensor& logits) {
   return reduce_cpu_rows(logits);
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // Single-pass finite check + first-tie argmax per row. Returns -1 for any row
 // containing NaN, +Inf, or -Inf so greedy speech decoders can validate finiteness
 // and select the argmax without materializing a CPU logits/bool copy.
@@ -280,5 +271,4 @@ inline at::Tensor reduce_cpu_rows_finite(const at::Tensor& logits) {
   return indices;
 }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }  // namespace rpu::host_argmax

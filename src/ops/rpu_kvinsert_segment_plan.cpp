@@ -1,11 +1,7 @@
 #include "rpu_kvinsert_segment_plan.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #if defined(RPU_PUBLIC_RELEASE_BUILD)
 #include "rhino_runtime_identity.h"
 #endif
-#else // RHINOFORGE_QWEN4_RUNTIME
-#include "rhino_runtime_identity.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include <c10/util/Exception.h>
 
@@ -40,7 +36,6 @@ uint64_t dependency_hash_append(uint64_t hash, const char* value) {
 
 int64_t current_dependency_identity() {
     uint64_t hash = 1469598103934665603ULL;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #if defined(RPU_PUBLIC_RELEASE_BUILD)
     hash = dependency_hash_append(hash, kKvInsertCostRuntimeRelease);
     hash = dependency_hash_append(hash, kKvInsertCostLaunchCommit);
@@ -50,12 +45,6 @@ int64_t current_dependency_identity() {
     hash = dependency_hash_append(hash, kKvInsertCostLaunchKernelSha);
     hash = dependency_hash_append(hash, kKvInsertCostRhinoforgeOpsSha);
 #endif
-#else // RHINOFORGE_QWEN4_RUNTIME
-    hash = dependency_hash_append(hash, kKvInsertCostRuntimeRelease);
-    hash = dependency_hash_append(hash, kKvInsertCostLaunchCommit);
-    hash = dependency_hash_append(hash, kKvInsertCostOperatorSha256);
-    hash = dependency_hash_append(hash, kKvInsertCostExpansionSha256);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return static_cast<int64_t>(hash &
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
 }

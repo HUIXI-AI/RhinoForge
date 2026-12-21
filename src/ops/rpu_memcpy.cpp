@@ -9,9 +9,7 @@
 #include "rhino_launch_queue.h"
 
 #include "rpu_ops.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_runtime_state.h"  // rpu_lkn_batch_config_at_load (SDK batch limits)
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_spm_allocator.h"  // for SPM_ALLOC (LOCAL-mode offset extraction)
 #include <c10/util/Half.h>
 #include <algorithm>
@@ -154,7 +152,6 @@ void rpu_launch_memset_spm_multicore(
 
 // =============================================================================
 // Fill SPM (multi-core broadcast): write `value` into num_elements halfs at the
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // per-core SPM addr. Uses the graph-aware oplib `fill` (1D) kernel — the one
 // rhino's CreateFill drives. Reg layout from
 // rhino-ops FillGenerator.get_config (1d branch): reg0/1 SPM byte offset, reg2/3
@@ -162,23 +159,8 @@ void rpu_launch_memset_spm_multicore(
 // aware fetch so it records into the fused graph (get_program needs it preloaded).
 KernelRegisterImage fill_spm_registers(uint32_t spm_addr, int64_t num_elements,
                                        c10::Half value) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-// per-core SPM addr. The graph-aware `fill` kernel uses reg0/1 for the SPM byte
-// address, reg2/3 for element count, reg4 for the fp16 value, and reg5=0 for SPM.
-// grid.x=ceil(n/2048).
-void rpu_launch_fill_spm_kernel(uint32_t spm_addr, int64_t num_elements,
-                                c10::Half value, int num_cores,
-                                int core_begin) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(num_elements > 0,
                 "fill_spm: num_elements must be > 0");
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    TORCH_CHECK(core_begin >= 0 && num_cores >= 1 &&
-                    core_begin + num_cores <= SpmAllocator::NUM_CORES,
-                "fill_spm: selected core range must be inside [0, ",
-                SpmAllocator::NUM_CORES, "), got [", core_begin, ", ",
-                core_begin + num_cores, ")");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(SPM_ALLOC.is_initialized(),
                 "fill_spm: SPM allocator is not initialized");
     const uint64_t element_count = static_cast<uint64_t>(num_elements);
@@ -197,7 +179,6 @@ void rpu_launch_fill_spm_kernel(uint32_t spm_addr, int64_t num_elements,
 
     constexpr uint16_t mem_flag = 0;  // SPM; never admit the DDR fill mode.
     static_assert(mem_flag == 0);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const int64_t VAL_NUM_PER_WRP = 2048;
     const uint16_t gx = (uint16_t)(
         (num_elements + VAL_NUM_PER_WRP - 1) / VAL_NUM_PER_WRP);
@@ -224,39 +205,19 @@ void rpu_launch_fill_spm_kernel(uint32_t spm_addr, int64_t num_elements,
                 SpmAllocator::NUM_CORES, "), got [", core_begin, ", ",
                 core_begin + num_cores, ")");
     const KernelRegisterImage image = fill_spm_registers(spm_addr, num_elements, value);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto& graph = RpuKernelGraph::active();
     graph.stage_kernel_no_ddr("fill", GraphKernelNoDdrProof::FillSpm);
     Kernel_t* kernel = graph.get_kernel_reset("fill");
     TORCH_CHECK(kernel != nullptr, "fill_spm: failed to get fill kernel");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     for (size_t i = 0; i < image.count; ++i)
         kernel->set_regs(image.regs[i].first, image.regs[i].second);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    const int64_t VAL_NUM_PER_WRP = 2048;
-    const uint16_t gx = (uint16_t)(
-        (num_elements + VAL_NUM_PER_WRP - 1) / VAL_NUM_PER_WRP);
-    kernel->set_regs(0, (uint16_t)(spm_addr & 0xFFFF));
-    kernel->set_regs(1, (uint16_t)(spm_addr >> 16));
-    kernel->set_regs(2, (uint16_t)(num_elements & 0xFFFF));
-    kernel->set_regs(3, (uint16_t)(num_elements >> 16));
-    kernel->set_regs(4, value.x);  // fp16 fill value (0 for zeroing)
-    kernel->set_regs(5, mem_flag);
-    kernel->set_regs(64, gx);
-    kernel->set_regs(65, (uint16_t)1);
-    kernel->set_regs(66, (uint16_t)1);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto* wq = GET_QUEUE(num_cores);
     wq->set_broadcast_mode(true);
     std::vector<uint8_t> cores;
     for (int i = 0; i < num_cores; ++i) {
         cores.push_back(static_cast<uint8_t>(core_begin + i));
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     wq->enqueu_kernel(*kernel, {image.grid[0], image.grid[1], image.grid[2]}, cores);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    wq->enqueu_kernel(*kernel, {gx, 1, 1}, cores);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // =============================================================================
@@ -391,7 +352,6 @@ void rpu_launch_ddr_broadcast_spm_dma(
         num_elements, spm_addr_unified, num_cores);
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 namespace {
 
 // Stream 0 belongs to compute. The remaining DMA engines must stay inside
@@ -464,18 +424,13 @@ std::vector<DeferredBroadcastPiece> deferred_broadcast_pieces(
 
 }  // namespace
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_ddr_broadcast_spm_dma_mutable(const uint64_t* live_src_base,
                                                 int64_t src_offset_bytes,
                                                 int64_t num_elements,
                                                 uint32_t spm_addr_unified,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                                 int num_cores,
                                                 DeferredDmaChannels* deferred,
                                                 int64_t sync_elements) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                                int num_cores) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(live_src_base != nullptr,
                 "ddr_broadcast_spm_dma_mutable: null live_src_base");
     TORCH_CHECK(num_cores >= 1 && num_cores <= 8,
@@ -489,14 +444,12 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(const uint64_t* live_src_base,
     TORCH_CHECK(bytes <= (8ULL << 20),
                 "ddr_broadcast_spm_dma_mutable: single-DMA cap is 8 MB, got ", bytes,
                 " bytes (auto-split is future work)");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(sync_elements >= 0 && sync_elements < num_elements &&
                     (deferred != nullptr || sync_elements == 0) &&
                     (sync_elements * sizeof(c10::Half)) % 16 == 0,
                 "ddr_broadcast_spm_dma_mutable: synchronous prefix ", sync_elements,
                 " must be a 16-byte multiple below ", num_elements,
                 " and needs a deferred token");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // PASSTHROUGH fallback — deref live_src_base 一次,直接发 immediate batch。
     // graph_dma::emit_mutable_* 的"跨 replay re-deref"语义在 PASSTHROUGH 无意义,
@@ -521,7 +474,6 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(const uint64_t* live_src_base,
 
     // No rpu_ddr_flush here — caller flushes the live buffer per forward.
     // Same barrier structure as the immutable broadcast wrapper.
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // With one allocated core there is no independent DMA stream. Complete
     // the entire copy on stream 0 and leave the token empty.
     const bool can_defer = deferred != nullptr && deferred_lane_count() > 0;
@@ -530,12 +482,7 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(const uint64_t* live_src_base,
     if (sync_bytes > 0) {
         for (int ch = 1; ch < num_cores; ++ch)
             graph_dma::emit_barrier(static_cast<uint8_t>(ch * 2), 0);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (int ch = 1; ch < num_cores; ++ch)
-        graph_dma::emit_barrier(static_cast<uint8_t>(ch * 2), 0);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         for (int c = 0; c < num_cores; ++c)
             graph_dma::emit_mutable_src(live_src_base, src_offset_bytes,
                                        spm_unified_to_per_core_abs(c, spm_addr_unified),
@@ -556,22 +503,12 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(const uint64_t* live_src_base,
             fenced |= static_cast<uint8_t>(1u << channels[c]);
         }
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     for (int c = 0; c < num_cores; ++c)
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         graph_dma::emit_mutable_src(
             live_src_base, src_offset_bytes + static_cast<int64_t>(sync_bytes),
             spm_unified_to_per_core_abs(c, spm_addr_unified) + sync_bytes,
             bytes - sync_bytes, channels[c]);
     deferred->used |= fenced;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        graph_dma::emit_mutable_src(live_src_base, src_offset_bytes,
-                                   spm_unified_to_per_core_abs(c, spm_addr_unified),
-                                   bytes, c);
-
-    for (int ch = 1; ch < num_cores; ++ch)
-        graph_dma::emit_barrier(0, static_cast<uint8_t>(ch * 2));
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_launch_ddr_broadcast_spm_dma_mutable(
@@ -580,12 +517,8 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(
         int64_t src_offset_bytes,
         int64_t num_elements,
         uint32_t spm_addr_unified,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         int num_cores,
         DeferredDmaChannels* deferred) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        int num_cores) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(src_offset_bytes >= 0 && num_elements > 0,
                 "ddr_broadcast_spm_dma_mutable owned: invalid byte range");
     const size_t byte_begin = static_cast<size_t>(src_offset_bytes);
@@ -595,7 +528,6 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(
         owner_tensor, byte_begin, byte_count,
         "ddr_broadcast_spm_dma_mutable owned");
     if (graph_dma::active()) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (deferred != nullptr && deferred_lane_count() > 0) {
             // One census occurrence per piece; stream 0 is left free.
             const auto pieces = deferred_broadcast_pieces(byte_count, num_cores);
@@ -616,7 +548,6 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(
             }
             return;
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         graph_dma::stage_census_mutable_burst(
             live_src_base, owner_tensor, GraphOuterFastDmaSide::Source,
             byte_begin, byte_count, static_cast<size_t>(num_cores));
@@ -624,7 +555,6 @@ void rpu_launch_ddr_broadcast_spm_dma_mutable(
     rpu_launch_ddr_broadcast_spm_dma_mutable(
         &live_src_base, src_offset_bytes, num_elements,
         spm_addr_unified, num_cores);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 void rpu_join_deferred_dma(DeferredDmaChannels& deferred) {
@@ -633,7 +563,6 @@ void rpu_join_deferred_dma(DeferredDmaChannels& deferred) {
             graph_dma::emit_barrier(0, static_cast<uint8_t>(ch * 2));
     }
     deferred = DeferredDmaChannels{};
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 namespace {
@@ -854,7 +783,6 @@ void rpu_launch_spm_scatter_spm_dma(uint32_t  spm_src_unified,
         const uint64_t dst =
             spm_unified_to_per_core_abs(c, spm_dst_unified);
         graph_dma::emit_fixed(src, dst, bytes, c);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     }
     emit_scatter_post_barriers(num_cores);
 }
@@ -927,7 +855,6 @@ void rpu_launch_spm_group_broadcast_dma(uint32_t spm_src_unified,
     for (int c = 0; c < num_cores; ++c) {
         graph_dma::emit_fixed(
             source(c), spm_unified_to_per_core_abs(c, spm_dst_unified), bytes, c);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     emit_scatter_post_barriers(num_cores);
 }
@@ -1323,19 +1250,13 @@ void rpu_launch_spm_copy_ddr_dma(
         uint32_t spm_addr_unified,
         const at::Tensor& ddr_tensor,
         int64_t dst_offset_elements,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         int64_t num_elements,
         DeferredDmaChannels* deferred,
         bool source_replicated) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        int64_t num_elements) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(dst_offset_elements >= 0 && num_elements > 0,
                 "spm_copy_ddr_dma owned: invalid element range");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(!source_replicated || deferred != nullptr,
                 "spm_copy_ddr_dma owned: a replicated source spreads deferred runs only");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     const size_t byte_begin =
         static_cast<size_t>(dst_offset_elements) * sizeof(c10::Half);
     const size_t byte_count =
@@ -1343,7 +1264,6 @@ void rpu_launch_spm_copy_ddr_dma(
     validate_fp16_dma_owner_slice(
         ddr_tensor, byte_begin, byte_count, "spm_copy_ddr_dma owned");
     if (graph_dma::active()) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (deferred != nullptr && deferred_lane_count() > 0) {
             // One run per allocated nonzero channel; stream 0 is left free.
             const int lanes = deferred_lane_count();
@@ -1370,7 +1290,6 @@ void rpu_launch_spm_copy_ddr_dma(
             }
             return;
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         graph_dma::stage_census_fixed_burst(
             ddr_tensor, GraphOuterFastDmaSide::Destination,
             byte_begin, byte_count, /*expected_occurrence_count=*/1);
@@ -1821,7 +1740,6 @@ void rpu_launch_spm_scatter_ddr_dma_immediate(uint32_t  spm_addr_unified,
     // Post-flush so subsequent host reads see scatter-written data.
     rpu_ddr_flush(ddr_base);
 }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 // Rows of a per-row scatter that fit one immediate submission: rows*num_cores
 // DMAs plus 2*(num_cores-1) barriers within the entry limit, and their
@@ -1963,4 +1881,3 @@ void rpu_launch_spm_scatter_rows_ddr_dma(uint32_t   spm_addr_unified,
     }
     emit_scatter_post_barriers(num_cores);
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME

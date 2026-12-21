@@ -15,9 +15,7 @@ For build-version mismatches, compare the installed Launch package with
 `release/runtime-dependencies.json`. RhinoForge's development version does not
 determine the Launch version. Preserve exact dependency and capability checks;
 see the [release policy](../docs/release_policy.md).
-For [Qwen4 text inference](../examples/internal/qwen4/README.md), build public source with `RHINOFORGE_BUILD_QWEN4=ON` and the R45 SDK package in a separate build directory. The package supplies Launch 1.3 development files and its matching operator library, without a prebuilt backend. Keep the default Launch 1.2 runtime and operator lock for other models; select the Qwen4 backend only in its own process.
-
-Both builds compile the shared core, Graph and operator sources directly. Only the Qwen4 target defines `RHINOFORGE_QWEN4_RUNTIME` to select version-specific interfaces. Changes to shared code require affected host checks and both builds; retain the default branches when updating the R45 path.
+This delivery branch builds [Qwen4 text inference](../examples/internal/qwen4/README.md) directly with Launch 1.3 and R45 operators. Use its branch SDK package and `release/runtime-dependencies.json`; no model build option or source overlay is needed. Build and test this branch in an independent checkout and process. Other models stay on `main` with Launch 1.2 and their existing operator assets. Do not merge this delivery branch into `main` as a general runtime upgrade.
 
 For a clean installation, use the [unified installation and development guide](../docs/getting_started.md):
 install Miniconda3, create one `RHINOFORGE_ENV`, and keep it for source, editable

@@ -26,9 +26,7 @@
 
 #include "graph/graph_pybind.h"
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "graph/graph_async_end.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "graph/graph_infra.h"
 #include "graph/graph_runtime.h"
 #include "core/rpu_kernel_decls.h"
@@ -41,12 +39,9 @@ namespace py = pybind11;
 namespace graph_pybind {
 
 void add_bindings(py::module_& m) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     m.attr("graph_single_segment_abi") = py::int_(1);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     m.def("get_hwperf_evidence_failure_total",
           &rpu_get_hwperf_evidence_failure_total);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // GraphRuntimePolicy.async_replay_end (graph/graph_async_end.h).
     m.def("graph_async_end_pending", &rpu_graph_async_end_pending);
     m.def("graph_async_end_wait", [] {
@@ -55,7 +50,6 @@ void add_bindings(py::module_& m) {
     });
     m.def("graph_async_end_stats", &rpu_graph_async_end_stats);
     m.def("graph_async_end_reset_stats", &rpu_graph_async_end_reset_stats);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // GraphSignature: A2 admission key 的 7 字段
     py::class_<GraphSignature>(m, "GraphSignature")
         .def(py::init<>())
@@ -130,9 +124,6 @@ void add_bindings(py::module_& m) {
                  bool force_oneshot_on_replay,
                  GraphHostOpDeferMode host_op_defer_mode,
                  bool siglip_isolate_patch_embed,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-                 bool lingbot2_multiview_spm_z2,
-#endif // RHINOFORGE_QWEN4_RUNTIME
                  bool fmb_fast_replay,
                  bool fmb_deep_fast_replay,
                  size_t lkn_max_batch_entries,
@@ -142,23 +133,15 @@ void add_bindings(py::module_& m) {
                  int execution_core_count,
                  size_t graph_arena_count,
                  GraphBatchSnapshotMode batch_snapshot_mode,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                  bool qwen35_dense_27b_sdk_budget,
                  bool g05_compact_ar_action_sdk_budget,
                  bool async_replay_end) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-                 bool qwen35_dense_27b_sdk_budget) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
                  GraphRuntimePolicy result;
                  result.fast_replay_skip_sync = fast_replay_skip_sync;
                  result.force_oneshot_on_replay = force_oneshot_on_replay;
                  result.host_op_defer_mode = host_op_defer_mode;
                  result.siglip_isolate_patch_embed =
                      siglip_isolate_patch_embed;
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-                 result.lingbot2_multiview_spm_z2 =
-                     lingbot2_multiview_spm_z2;
-#endif // RHINOFORGE_QWEN4_RUNTIME
                  result.fmb_fast_replay = fmb_fast_replay;
                  result.fmb_deep_fast_replay = fmb_deep_fast_replay;
                  result.lkn_max_batch_entries = lkn_max_batch_entries;
@@ -170,11 +153,9 @@ void add_bindings(py::module_& m) {
                  result.graph_arena_count = graph_arena_count;
                  result.batch_snapshot_mode = batch_snapshot_mode;
                  result.qwen35_dense_27b_sdk_budget = qwen35_dense_27b_sdk_budget;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                  result.g05_compact_ar_action_sdk_budget =
                      g05_compact_ar_action_sdk_budget;
                  result.async_replay_end = async_replay_end;
-#endif // RHINOFORGE_QWEN4_RUNTIME
                  validate_graph_runtime_policy(result);
                  return result;
              }),
@@ -182,9 +163,6 @@ void add_bindings(py::module_& m) {
              py::arg("force_oneshot_on_replay"),
              py::arg("host_op_defer_mode"),
              py::arg("siglip_isolate_patch_embed"),
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-             py::arg("lingbot2_multiview_spm_z2"),
-#endif // RHINOFORGE_QWEN4_RUNTIME
              py::arg("fmb_fast_replay"),
              py::arg("fmb_deep_fast_replay"),
              py::arg("lkn_max_batch_entries"),
@@ -194,13 +172,9 @@ void add_bindings(py::module_& m) {
              py::arg("execution_core_count") = 8,
              py::arg("graph_arena_count") = 0,
              py::arg("batch_snapshot_mode") = GraphBatchSnapshotMode::Auto,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
              py::arg("qwen35_dense_27b_sdk_budget") = false,
              py::arg("g05_compact_ar_action_sdk_budget") = false,
              py::arg("async_replay_end") = false)
-#else // RHINOFORGE_QWEN4_RUNTIME
-             py::arg("qwen35_dense_27b_sdk_budget") = false)
-#endif // RHINOFORGE_QWEN4_RUNTIME
         .def("prepare_arenas", &prepare_graph_runtime_arenas);
 
     py::class_<GraphSegmentCensus>(m, "GraphSegmentCensus")
@@ -255,18 +229,6 @@ void add_bindings(py::module_& m) {
         .def_readonly("segment_census", &GraphStats::segment_census)
         .def_readonly("last_segment_executions", &GraphStats::last_segment_executions);
 
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    m.def("lingbot2_multiview_spm_z2_graph_stats",
-          [](int64_t vision_handle, int64_t text_handle, int64_t expert_handle,
-             int64_t plan_hash, const std::vector<int64_t>& descriptor,
-             const std::vector<int64_t>& digest) {
-              return rpu_lingbot2_multiview_spm_z2_graph_stats(
-                  vision_handle, text_handle, expert_handle, plan_hash,
-                  descriptor, digest);
-          }, py::arg("vision_handle"), py::arg("text_handle"), py::arg("expert_handle"),
-          py::arg("plan_hash"), py::arg("planner_descriptor"), py::arg("planner_digest"));
-
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // Graph (= RpuKernelGraph) — 用 shared_ptr 给 Python 拿 cache 内 entry 的引用
     py::class_<RpuKernelGraph, std::shared_ptr<RpuKernelGraph>>(m, "Graph")
         .def(py::init([]() { return make_registered_rpu_kernel_graph(); }))
@@ -283,9 +245,7 @@ void add_bindings(py::module_& m) {
              "Open scope with signature: BUILT+sig match → REPLAYING,"
              " else RECORDING with sig pending until end()")
         .def("end",        &RpuKernelGraph::end,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
              py::call_guard<py::gil_scoped_release>(),
-#endif // RHINOFORGE_QWEN4_RUNTIME
              "Close scope: RECORDING → BUILT (replayable) or PASSTHROUGH"
              " (non-replayable); REPLAYING → BUILT")
         .def("abort",      &RpuKernelGraph::abort,
@@ -302,43 +262,11 @@ void add_bindings(py::module_& m) {
              py::return_value_policy::copy)
         .def("build_topology_hash", &RpuKernelGraph::build_topology_hash)
         .def("built_signature_identity", &RpuKernelGraph::built_signature_identity)
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-        .def("dump_kernel_args_jsonl", &RpuKernelGraph::dump_kernel_args_jsonl,
-             "Return Release kernel capacity metadata as JSON lines")
-        .def("dump_resources", &RpuKernelGraph::dump_resources,
-             "Return Graph resource ownership and lifetimes without addresses")
-#endif // RHINOFORGE_QWEN4_RUNTIME
         .def("dump_nodes_jsonl", &RpuKernelGraph::dump_nodes_jsonl,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
              "Return one read-only JSON object per captured Graph node")
         .def("dump_kernel_args_jsonl",
              &RpuKernelGraph::dump_kernel_args_jsonl,
              "Return one read-only JSON object per captured Kernel args block")
-#else // RHINOFORGE_QWEN4_RUNTIME
-             "Return Graph node topology as JSON lines")
-        .def("dump_segments_jsonl", &RpuKernelGraph::dump_segments_jsonl)
-        .def("debug_segments_jsonl", &RpuKernelGraph::dump_segments_jsonl)
-        .def("debug_nodes", [](const RpuKernelGraph& graph) {
-            py::list result;
-            auto loads = py::module_::import("json").attr("loads");
-            for (const auto& line : py::str(graph.dump_nodes_jsonl()).attr("splitlines")()) {
-                result.append(loads(line));
-            }
-            return result;
-        })
-        .def("debug_segments", [](const RpuKernelGraph& graph) {
-            py::list result;
-            auto loads = py::module_::import("json").attr("loads");
-            for (const auto& line : py::str(graph.dump_segments_jsonl()).attr("splitlines")()) {
-                result.append(loads(line));
-            }
-            return result;
-        })
-        .def("dump_replay_plan", &RpuKernelGraph::dump_replay_plan,
-             "Return the pointer-free recorded Graph structure")
-        .def("dump_tree", &RpuKernelGraph::dump_tree,
-             "Return the pointer-free segment and node tree")
-#endif // RHINOFORGE_QWEN4_RUNTIME
         .def("replayable",          &RpuKernelGraph::replayable)
         .def("has_built_signature", &RpuKernelGraph::has_built_signature)
         .def("built_signature",     &RpuKernelGraph::built_signature,
@@ -349,14 +277,9 @@ void add_bindings(py::module_& m) {
     py::class_<RpuGraphCache>(m, "GraphCache")
         .def(py::init<>())
         .def(py::init<size_t>(), py::arg("max_entries"))
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         .def(py::init<size_t, GraphRuntimePolicy, bool>(),
              py::arg("max_entries"), py::arg("runtime_policy"),
              py::arg("require_single_segment") = false)
-#else // RHINOFORGE_QWEN4_RUNTIME
-        .def(py::init<size_t, GraphRuntimePolicy>(),
-             py::arg("max_entries"), py::arg("runtime_policy"))
-#endif // RHINOFORGE_QWEN4_RUNTIME
         .def("get_or_create",
              [](RpuGraphCache& self, const GraphSignature& sig) {
                  return self.lookup_shared(sig)

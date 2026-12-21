@@ -625,7 +625,6 @@ values from the current invocation and stay in the caller's output directory.
 | Variable | Unset/default | Accepted values | Effect |
 |---|---|---|---|
 | `HALO_CHUNK_DIAG` | unset | unset off; any set value enables | Log candidate SPM fit and the selected chunk in the shared planner; checked on each plan. |
-| `HALO_NODE_HIST` | unset | unset off; any set value enables | Log captured node and kernel counts before enqueue; checked for each prepared batch. |
 | `HALO_PROFILE` | 0 | only literal `1` enables | Profile HALO forwards with torch.profiler; read for each profiling context. |
 | `HALO_PROFILE_DIR` | output/halo_profile | directory path | Write profiler tables and Chrome traces here when HALO_PROFILE is enabled. |
 | `QWEN3_5_VISION_DBG_Q` | 0 | `1` or `true` enables | Capture each layer's rotated Q tensor when debug export is enabled; read on first use. |

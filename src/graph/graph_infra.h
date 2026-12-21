@@ -57,9 +57,6 @@ struct GraphRuntimePolicy {
     bool force_oneshot_on_replay = false;
     GraphHostOpDeferMode host_op_defer_mode = GraphHostOpDeferMode::Auto;
     bool siglip_isolate_patch_embed = false;
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    bool lingbot2_multiview_spm_z2 = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     bool fmb_fast_replay = false;
     bool fmb_deep_fast_replay = false;
     size_t lkn_max_batch_entries = 65'536;
@@ -79,7 +76,6 @@ struct GraphRuntimePolicy {
     // Official uniform-quantized 27B owner; its Text/Vision lifecycle reserves
     // four arenas. This does not inherit the legacy text-only loading policy.
     bool qwen35_dense_27b_sdk_budget = false;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact G0.5 0.8B LIBERO flow-matching action owner: its ten-step Euler
     // loop Graph (~20k entries) keeps one SDK batch instead of three 8192-entry
     // segments, which REPLAY re-prepares on every call. TP8 only.
@@ -88,7 +84,6 @@ struct GraphRuntimePolicy {
     // waiting; the next device entry completes it (graph/graph_async_end.h).
     // Set only by owners that audited their host work between Graphs.
     bool async_replay_end = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 // =============================================================================
@@ -669,12 +664,8 @@ class RpuGraphCache {
 public:
     RpuGraphCache();
     explicit RpuGraphCache(size_t max_entries);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     RpuGraphCache(size_t max_entries, GraphRuntimePolicy runtime_policy,
                   bool require_single_segment = false);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    RpuGraphCache(size_t max_entries, GraphRuntimePolicy runtime_policy);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     RpuKernelGraph& get_or_create(const GraphSignature& sig);
     RpuKernelGraph* lookup(const GraphSignature& sig);
@@ -763,9 +754,7 @@ private:
         by_gm_branch_;
     size_t max_entries_ = std::numeric_limits<size_t>::max();
     const GraphRuntimePolicy runtime_policy_{};
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const bool require_single_segment_ = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 RpuGraphCache& default_graph_cache();

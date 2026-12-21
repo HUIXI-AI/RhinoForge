@@ -3,13 +3,9 @@
 
 #include <ATen/ATen.h>
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <cstdint>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <optional>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <string>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <vector>
 
 // Called exactly once by the pybind composition root before KernelCache init.
@@ -117,7 +113,6 @@ at::Tensor rpu_dropout(
     const at::Tensor& input, double p, bool training);
 std::vector<at::Tensor> rpu_broadcast(
     c10::ArrayRef<at::Tensor> tensors);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 struct RpubinStorageSpec {
   uint64_t file_offset{0};
@@ -147,4 +142,3 @@ RpubinLoadResult rpu_load_rpubin_tensors(
     int64_t max_segment_bytes = 0,
     int64_t requested_threads = 0,
     const std::string& loader_mode_override = "");
-#endif // RHINOFORGE_QWEN4_RUNTIME

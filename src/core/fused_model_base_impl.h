@@ -495,7 +495,6 @@ public:
     int64_t planner_cache_epoch_         = 0;
     FmbPreparedStageCandidateCache prepared_stage_candidates_;
     detail::FmbPreparedSpmCostCache prepared_spm_costs_;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     struct ExactPreparedCostMemoEntry {
         bool valid = false;
         uint64_t model_state_gen = 0;
@@ -520,7 +519,6 @@ public:
     };
     std::array<ExactPreparedCostMemoEntry, 8> exact_prepared_cost_memo_{};
     size_t exact_prepared_cost_memo_cursor_ = 0;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     std::shared_ptr<uint64_t> outer_fast_model_generation_ =
         std::make_shared<uint64_t>(0);
     uint64_t persistent_layout_version_  = 0;  // 仅 Path 1 递增

@@ -5,22 +5,14 @@
 // execution, and execute_graph_* loops.
 #include "graph/graph_runtime.h"
 #include "graph/graph_runtime_internal.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "graph/graph_async_end.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_copy_safety.h"
 #include "rpu_profile.h"        // P2 (debug-level): log_at(N) gate
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_worker_pool.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <fcntl.h>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <sys/stat.h>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <ATen/Parallel.h>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <ATen/record_function.h>
 #include <c10/util/ScopeExit.h>
 #include <algorithm>
@@ -33,9 +25,7 @@
 #include <dlfcn.h>
 #include <exception>
 #include <filesystem>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <functional>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -94,21 +84,13 @@ void coalesce_fixed_dma_allocation_witnesses(
 
 uint8_t validated_kernel_core_extent(
         const GraphRuntimePolicy& policy,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         const std::vector<uint8_t>& core_ids,
         const char* kernel_name = nullptr) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        const std::vector<uint8_t>& core_ids) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(!core_ids.empty(), "Graph kernel core IDs must not be empty");
     TORCH_CHECK(core_ids.size() <= static_cast<size_t>(policy.execution_core_count),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 "Graph kernel core count exceeds execution_core_count: kernel '",
                 kernel_name ? kernel_name : "", "' requests ", core_ids.size(),
                 " cores, execution_core_count=", policy.execution_core_count);
-#else // RHINOFORGE_QWEN4_RUNTIME
-                "Graph kernel core count exceeds execution_core_count");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     for (size_t i = 0; i < core_ids.size(); ++i) {
         TORCH_CHECK(core_ids[i] < policy.execution_core_count,
                     "Graph kernel core ID ", static_cast<int>(core_ids[i]),
@@ -590,16 +572,12 @@ void RpuKernelGraph::enqueue(::rhino_lkn::Kernel_t& kernel,
                 "kernel enqueue is forbidden in a poisoned semantic SPM "
                 "producer-yield scope");
     const uint8_t core_extent =
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         validated_kernel_core_extent(runtime_policy_, core_ids, kernel.get_name());
     // REPLAYING only patches this Graph's own prepared queue; every other
     // state may submit or prepare device work now.
     if (state_ != State::REPLAYING) {
         rpu_graph_async_end_wait("eager_kernel");
     }
-#else // RHINOFORGE_QWEN4_RUNTIME
-        validated_kernel_core_extent(runtime_policy_, core_ids);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     switch (state_) {
     case State::PASSTHROUGH: {
         // Keep the direct path on a queue
@@ -646,10 +624,8 @@ void RpuKernelGraph::enqueue(::rhino_lkn::Kernel_t& kernel,
         // 两者都空时才是 §12.4 raw-kernel 降级(调用者既没走 GET_KERNEL(id) 也
         // 没走 active().get_kernel_reset(name))。
         if (!pending_kernel_id_.has_value() && !pending_kernel_name_.has_value()) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             TORCH_CHECK(!require_single_segment_,
                         "Single-segment Graph forbids raw-kernel downgrade");
-#endif // RHINOFORGE_QWEN4_RUNTIME
             TORCH_CHECK(
                 composite_fmb_invocation_.phase ==
                     CompositeFmbInvocationState::Phase::None,
@@ -697,10 +673,8 @@ void RpuKernelGraph::enqueue(::rhino_lkn::Kernel_t& kernel,
 
             kernels_.clear();
             nodes_.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             safe_split_boundaries_.clear();
             preload_prologue_spans_.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
             pending_kernel_id_.reset();
             pending_kernel_name_.reset();
             replayable_ = false;
@@ -803,12 +777,10 @@ void RpuKernelGraph::enqueue(::rhino_lkn::Kernel_t& kernel,
 // =============================================================================
 
 void RpuKernelGraph::sync_point() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("sync_point");
     TORCH_CHECK(!require_single_segment_ ||
                     (state_ != State::RECORDING && state_ != State::REPLAYING),
                 "Single-segment Graph forbids partial execution at sync_point");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     check_foreign_graph_execution_allowed(
         "RpuKernelGraph: foreign Graph sync_point");
     TORCH_CHECK(
@@ -858,10 +830,8 @@ void RpuKernelGraph::sync_point() {
 
     kernels_.clear();
     nodes_.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     safe_split_boundaries_.clear();
     preload_prologue_spans_.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // 清理 pending kernel id/name：防御性修复，避免 sync_point 在
     // get_kernel 和 enqueue 之间被调用时留下悬空的 pending 状态。
     pending_kernel_id_.reset();
@@ -1211,7 +1181,6 @@ static size_t segment_new_completion_bytes(const SegmentResourceUse& current,
     return bytes;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 static bool causal_14b_c4_initial_prefill_needs_small_segments(
         const GraphSignature* signature,
         const GraphRuntimePolicy& runtime_policy) {
@@ -1227,19 +1196,8 @@ static bool causal_14b_c4_initial_prefill_needs_small_segments(
         signature->dtypes != std::vector<uint8_t>{
             static_cast<uint8_t>(at::kHalf)} ||
         signature->dyn_dims.size() != 20) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-static bool lingbot2_exact_graph_owns_sdk_budget(
-        const std::string& graph_label,
-        const SegmentResourceBudget& sdk_budget,
-        bool multiview_spm_z2) {
-    if (!multiview_spm_z2 ||
-        sdk_budget.entries != 262144 ||
-        sdk_budget.kd_bytes != (size_t{64} << 20) ||
-        sdk_budget.instr_bytes != (size_t{512} << 20)) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         return false;
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // runtime/decoder.py owns this order: layers, DeepStack hash, topology
     // (schema, root, attention, MLP, head, physical KV), generation, chunk
     // policy, actual chunk rows, initial position, then eight plan-key words.
@@ -1247,28 +1205,18 @@ static bool lingbot2_exact_graph_owns_sdk_budget(
     const std::array<int64_t, 12> prefix{
         40, 0, 2, 4, 4, 4, 4, 8, 0, 0, 32, 0};
     return std::equal(prefix.begin(), prefix.end(), signature->dyn_dims.begin());
-#else // RHINOFORGE_QWEN4_RUNTIME
-    return graph_label == "lingbot2_multiview_spm_z2_bootstrap" ||
-           graph_label == "lingbot2_multiview_spm_z2_retained" ||
-           graph_label == "lingbot2_denoise_unroll";
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 static SegmentResourceBudget segment_resource_budget(
         const std::string& graph_label,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         const GraphRuntimePolicy& runtime_policy,
         bool require_single_segment = false) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        const GraphRuntimePolicy& runtime_policy) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     constexpr size_t kMiB = 1u << 20;
     const size_t sdk_entries = runtime_policy.lkn_max_batch_entries;
     const size_t sdk_kd = runtime_policy.lkn_kd_buf_mb * kMiB;
     const size_t sdk_instr = runtime_policy.lkn_instr_buf_mb * kMiB;
     const SegmentResourceBudget sdk_budget{
         sdk_entries, sdk_kd, sdk_instr};
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (require_single_segment) {
         TORCH_CHECK(runtime_policy.execution_core_count == 8,
                     "Single-segment opt-in requires the eight-core queue profile");
@@ -1279,42 +1227,16 @@ static SegmentResourceBudget segment_resource_budget(
     // up to 256 MiB instructions, or any smaller configured LKN limit) without
     // legacy 4096/8192 or half-SDK caps.
     if (((runtime_policy.qwen35_legacy_27b_sdk_budget ||
-#else // RHINOFORGE_QWEN4_RUNTIME
-    // The exact LingBot profile that shipped as one SDK batch retains only its
-    // sealed envelope. The legacy 27B text owner's retained decode also uses
-    // its SDK envelope: splitting rebuilds all but the final batch on REPLAY.
-    // The owner binds this cold policy before construction; graph labels alone
-    // never enlarge a budget, and all three SDK resource ceilings still apply.
-    if (lingbot2_exact_graph_owns_sdk_budget(
-            graph_label, sdk_budget,
-            runtime_policy.lingbot2_multiview_spm_z2) ||
-        ((runtime_policy.qwen35_legacy_27b_sdk_budget ||
-#endif // RHINOFORGE_QWEN4_RUNTIME
           runtime_policy.qwen35_dense_27b_sdk_budget) &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
          graph_label == "rpu_qwen3_5") ||
         (runtime_policy.g05_compact_ar_action_sdk_budget &&
          graph_label == "rpu_g05_action_euler_loop")) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-         graph_label == "rpu_qwen3_5")) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         return sdk_budget;
     }
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    // Reduced-core execution uses a conservative per-segment entry budget.
-    const size_t entry_ceiling =
-        runtime_policy.execution_core_count < 8 ? 4096 : 8192;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         std::max<size_t>(1, std::min<size_t>(65536, sdk_entries)),
         std::max<size_t>(16, std::min<size_t>(32 * kMiB, sdk_kd)),
         std::max<size_t>(4096, std::min<size_t>(256 * kMiB, sdk_instr)),
-#else // RHINOFORGE_QWEN4_RUNTIME
-        std::max<size_t>(1, std::min(entry_ceiling, sdk_entries / 2)),
-        std::max<size_t>(16, std::min<size_t>(4 * kMiB, sdk_kd / 2)),
-        std::max<size_t>(4096, std::min<size_t>(32 * kMiB, sdk_instr / 2)),
-#endif // RHINOFORGE_QWEN4_RUNTIME
     };
 }
 
@@ -1394,13 +1316,11 @@ void RpuKernelGraph::build_segments_from_nodes() {
     // Validate the complete graph before forming any executable segment. Child
     // graphs retain private queues, so their resource policy must also fit.
     for (const auto& node : nodes_) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         TORCH_CHECK(!require_single_segment_ || node.kind == GraphNodeKind::Kernel
                     || node.kind == GraphNodeKind::Dma || node.kind == GraphNodeKind::Barrier
                     || (node.kind == GraphNodeKind::Branch
                         && node.as_branch().is_physical_manifest_metadata()),
                     "Single-segment Graph forbids host/data/child-graph boundaries");
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (node.kind == GraphNodeKind::Kernel) {
             validated_kernel_core_extent(runtime_policy_, node.as_kernel().core_ids);
         } else if (node.kind == GraphNodeKind::Dma) {
@@ -1442,7 +1362,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
     //   4. SDK footprint 达到共享安全预算 — 在跨 stream DMA fence 完整闭合的
     //      边界贪心切段，避免大图虽 build_batch rc=0 却在硬件静默错算。
     constexpr size_t kNoOpenSeg = std::numeric_limits<size_t>::max();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const SegmentResourceBudget hard_sdk_budget =
         segment_resource_budget(graph_label, runtime_policy_, require_single_segment_);
     SegmentResourceBudget resource_budget = hard_sdk_budget;
@@ -1541,10 +1460,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
     const bool preserve_safe_boundaries_over_soft_cap =
         !safe_split_boundaries_.empty() &&
         resource_budget.entries < hard_sdk_budget.entries;
-#else // RHINOFORGE_QWEN4_RUNTIME
-    const SegmentResourceBudget resource_budget =
-        segment_resource_budget(graph_label, runtime_policy_);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     size_t seg_start = kNoOpenSeg;
     uint8_t seg_max_num_cores = 0;
     QueueLaunchState seg_queue_state;
@@ -1559,7 +1474,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
     // across that entire burst prevents an automatic cut inside its fence.
     std::vector<uint8_t> pending_streams;
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     struct SafeSplitCheckpoint {
         size_t node_idx = kNoOpenSeg;
         uint8_t max_num_cores = 0;
@@ -1650,20 +1564,13 @@ void RpuKernelGraph::build_segments_from_nodes() {
         }
     }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto resource_reset = [&]() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         seg_resources = (!segments_.empty() && has_valid_prologue)
             ? prologue_resources
             : SegmentResourceUse{};
-#else // RHINOFORGE_QWEN4_RUNTIME
-        seg_resources = SegmentResourceUse{};
-#endif // RHINOFORGE_QWEN4_RUNTIME
         pending_streams.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         last_safe_split.node_idx = kNoOpenSeg;
         last_fence_closed_fit.node_idx = kNoOpenSeg;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     };
 
     auto mark_pending_stream = [&](uint8_t stream) {
@@ -1699,7 +1606,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
         }
     };
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // A forced cut (isolated kernel, queue-state change, data node) must not
     // separate stream 0 from a channel it has not joined yet. Ordinary DMA
     // wrappers close their fence before the next kernel; a deferred burst
@@ -1711,21 +1617,18 @@ void RpuKernelGraph::build_segments_from_nodes() {
                     " would split an unjoined cross-stream DMA fence");
     };
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto close_segment = [&](size_t end_exclusive) {
         if (seg_start == kNoOpenSeg) return;
         Segment seg;
         seg.segment_id = segments_.size();
         seg.start_idx = seg_start;
         seg.end_idx = end_exclusive;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (seg.segment_id > 0 && has_valid_prologue &&
             seg.start_idx >= prologue_max_end &&
             !(seg_queue_state != QueueLaunchState{})) {
             seg.prologue_spans = preload_prologue_spans_;
             seg_max_num_cores = std::max(seg_max_num_cores, prologue_max_cores);
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         const uint8_t n = seg_max_num_cores == 0
             ? static_cast<uint8_t>(runtime_policy_.execution_core_count)
             : seg_max_num_cores;
@@ -1760,7 +1663,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
         resource_reset();
     };
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     size_t current_idx_rewind_target = kNoOpenSeg;
     auto rewind_to_checkpoint = [&](const SafeSplitCheckpoint& ckpt) -> bool {
         const size_t cut_idx = ckpt.node_idx;
@@ -1825,9 +1727,7 @@ void RpuKernelGraph::build_segments_from_nodes() {
         return false;
     };
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     for (size_t i = 0; i < nodes_.size(); ++i) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         const bool fence_closed_and_within_budget =
             seg_start != kNoOpenSeg && i > seg_start &&
             pending_streams.empty() &&
@@ -1854,7 +1754,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
                 ++resource_split_count;
             }
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         switch (nodes_[i].kind) {
         case GraphNodeKind::Kernel: {
             auto& kn = nodes_[i].as_kernel();
@@ -1864,13 +1763,11 @@ void RpuKernelGraph::build_segments_from_nodes() {
                 siglip_should_isolate_patch_embed_kernel(
                     graph_label, kn,
                     runtime_policy_.siglip_isolate_patch_embed)) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 check_fence_closed("isolated kernel", i);
                 if (split_overflowed_segment_if_needed(i)) {
                     i = current_idx_rewind_target - 1;
                     continue;
                 }
-#endif // RHINOFORGE_QWEN4_RUNTIME
                 close_segment(i);
                 seg_start = i;
                 seg_max_num_cores = kn_num;
@@ -1885,15 +1782,10 @@ void RpuKernelGraph::build_segments_from_nodes() {
             if (seg_start != kNoOpenSeg && pending_streams.empty() &&
                 segment_would_exceed(seg_resources, node_resources,
                                      resource_budget)) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 if (perform_resource_split(i, node_resources)) {
                     i = current_idx_rewind_target - 1;
                     continue;
                 }
-#else // RHINOFORGE_QWEN4_RUNTIME
-                close_segment(i);
-                ++resource_split_count;
-#endif // RHINOFORGE_QWEN4_RUNTIME
             }
 
             if (seg_start == kNoOpenSeg) {
@@ -1901,13 +1793,11 @@ void RpuKernelGraph::build_segments_from_nodes() {
                 seg_max_num_cores = kn_num;
                 seg_queue_state = kn.queue_state;
             } else if (seg_queue_state != kn.queue_state) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 check_fence_closed("queue-state change", i);
                 if (split_overflowed_segment_if_needed(i)) {
                     i = current_idx_rewind_target - 1;
                     continue;
                 }
-#endif // RHINOFORGE_QWEN4_RUNTIME
                 close_segment(i);
                 seg_start = i;
                 seg_max_num_cores = kn_num;
@@ -1916,12 +1806,10 @@ void RpuKernelGraph::build_segments_from_nodes() {
                 seg_max_num_cores = kn_num;
             }
             account_node(nodes_[i], node_resources);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             if (split_overflowed_segment_if_needed(i + 1)) {
                 i = current_idx_rewind_target - 1;
                 continue;
             }
-#endif // RHINOFORGE_QWEN4_RUNTIME
             // else: extend current segment
             break;
         }
@@ -1932,15 +1820,10 @@ void RpuKernelGraph::build_segments_from_nodes() {
             if (seg_start != kNoOpenSeg && pending_streams.empty() &&
                 segment_would_exceed(seg_resources, node_resources,
                                      resource_budget)) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 if (perform_resource_split(i, node_resources)) {
                     i = current_idx_rewind_target - 1;
                     continue;
                 }
-#else // RHINOFORGE_QWEN4_RUNTIME
-                close_segment(i);
-                ++resource_split_count;
-#endif // RHINOFORGE_QWEN4_RUNTIME
             }
             // DMA engines share the driver's allocated core prefix. Endpoints
             // retain the physical eight-controller memory layout, but a DMA
@@ -1957,12 +1840,10 @@ void RpuKernelGraph::build_segments_from_nodes() {
                     static_cast<uint8_t>(nodes_[i].as_dma().channel + 1));
             }
             account_node(nodes_[i], node_resources);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             if (split_overflowed_segment_if_needed(i + 1)) {
                 i = current_idx_rewind_target - 1;
                 continue;
             }
-#endif // RHINOFORGE_QWEN4_RUNTIME
             // else: extend current segment
             break;
         }
@@ -1976,13 +1857,11 @@ void RpuKernelGraph::build_segments_from_nodes() {
         default:
             // 其它 data node (Memcpy / Memset / ChildGraph / Branch /
             // HostCallback / Tier3Oneshot) 按段边界处理,跟原 v3.0 语义一致。
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             check_fence_closed("data node", i);
             if (split_overflowed_segment_if_needed(i)) {
                 i = current_idx_rewind_target - 1;
                 continue;
             }
-#endif // RHINOFORGE_QWEN4_RUNTIME
             if (nodes_[i].kind == GraphNodeKind::ChildGraph) {
                 const auto& child = nodes_[i].as_child_graph().child;
                 TORCH_CHECK(child, "Graph BUILD contains a null child graph");
@@ -1994,7 +1873,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
         }
     }
     close_segment(nodes_.size());
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (require_single_segment_) {
         TORCH_CHECK(segments_.size() == 1,
                     "Graph requires one physical segment: ", graph_label,
@@ -2004,7 +1882,6 @@ void RpuKernelGraph::build_segments_from_nodes() {
                     && peak_instr_bytes <= resource_budget.instr_bytes,
                     "Single-segment Graph exceeds its SDK resource budget: ", graph_label);
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     if (resource_split_count > 0 && log_at(3)) {
         std::cerr << "[INFO] [GRAPH-INSTR] AUTO-SPLIT "
@@ -2019,15 +1896,9 @@ void RpuKernelGraph::build_segments_from_nodes() {
                   << " instr=" << resource_budget.instr_bytes << "]\n";
     }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // RPU_GRAPH_NODE_HIST: env 门控节点直方图诊断 (graph 节点构成实测; 在 enqueu_batch
     // 之前打印, 即使段超 32768 也能看到构成)。按 kind + kernel 标签计数。
     if (std::getenv("RPU_GRAPH_NODE_HIST")) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    // HALO_NODE_HIST emits a node histogram by kind and kernel label before
-    // batch submission, so diagnostics remain available if preparation fails.
-    if (std::getenv("HALO_NODE_HIST")) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         std::map<std::string, int> hist;
         int n_kernel = 0, n_dma = 0, n_barrier = 0, n_other = 0;
         for (auto& nd : nodes_) {
@@ -2225,27 +2096,16 @@ void RpuKernelGraph::capture_segment_batch_snapshot(
         candidate->core_ids = seg.core_ids;
         candidate->graph_lifetime_id = graph_lifetime_id_;
         candidate->build_generation = build_generation_;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         candidate->prologue_spans = seg.prologue_spans;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         candidate->start_idx = seg.start_idx;
         candidate->end_idx = seg.end_idx;
         candidate->broadcast_mode = seg.queue_state.broadcast_mode;
         candidate->flush_icache = seg.queue_state.flush_icache;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         seg.for_each_node_index([&](size_t i) {
             if (nodes_[i].kind != GraphNodeKind::Dma) return;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        for (size_t i = seg.start_idx; i < seg.end_idx; ++i) {
-            if (nodes_[i].kind != GraphNodeKind::Dma) continue;
-#endif // RHINOFORGE_QWEN4_RUNTIME
             const auto& dma = nodes_[i].as_dma();
             candidate->dmas.push_back({i, dma.variant, dma.bytes, dma.channel});
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         });
-#else // RHINOFORGE_QWEN4_RUNTIME
-        }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (batch_snapshot_bridge().capture(slot.queue.get(),
                                             &candidate->image) == 0 &&
             candidate->image) {
@@ -2260,10 +2120,8 @@ void RpuKernelGraph::capture_segment_batch_snapshot(
 }
 
 void RpuKernelGraph::release_prepared_queues() noexcept {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // A queue may be the pending asynchronous submission.
     rpu_graph_async_end_wait_for_graph(this, "release_prepared_queues");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     invalidate_batch_snapshots();
     batch_snapshot_admission_bound_ = false;
     batch_snapshot_available_ = false;
@@ -2364,21 +2222,13 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
     if (preflight.isActive()) preflight.before("rpu_graph::prepare_dma_requests");
     // Validate the whole segment before appending SDK work. This also covers
     // fallback rebuilds and a compute-first segment with later DMA engines.
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     seg.for_each_node_index([&](size_t i) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (size_t i = seg.start_idx; i < seg.end_idx; ++i) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (nodes_[i].kind == GraphNodeKind::Dma) {
             validate_graph_dma_channel(nodes_[i].as_dma().channel,
                                        seg.core_ids.size(),
                                        "prepare_segment_queue");
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     });
-#else // RHINOFORGE_QWEN4_RUNTIME
-    }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // P2 改造:
     // - Kernel 走 add_kernel_mutable (regs 后续可通过 sync_mutable_params 重刷)。
     // - Mutable DMA 走 add_dma_kernel_mutable (返回的 slot 索引按 SDK 内部
@@ -2400,27 +2250,18 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
     };
     std::vector<PreparedDmaResolution> dma_resolutions;
     std::vector<RpuDeviceDmaEndpointRequest> endpoint_requests;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     size_t total_segment_dma_count = 0;
     seg.for_each_node_index([&](size_t i) {
         if (nodes_[i].kind == GraphNodeKind::Dma) ++total_segment_dma_count;
     });
     dma_resolutions.reserve(total_segment_dma_count);
     endpoint_requests.reserve(total_segment_dma_count * 2);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    dma_resolutions.reserve(seg.census.dma_count);
-    endpoint_requests.reserve(seg.census.dma_count * 2);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Resolve the complete DMA envelope before touching Queue_t.  Besides
     // reducing thousands of registry lock acquisitions to one per segment,
     // this makes a stale final endpoint fail before an earlier kernel or DMA
     // has been appended to the SDK batch.
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     seg.for_each_node_index([&](size_t i) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (size_t i = seg.start_idx; i < seg.end_idx; ++i) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         auto& node = nodes_[i];
         switch (node.kind) {
         case GraphNodeKind::Kernel:
@@ -2473,11 +2314,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
                         static_cast<int>(node.kind), " in segment at node ",
                         i, " (only Kernel / Dma / Barrier allowed)");
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     });
-#else // RHINOFORGE_QWEN4_RUNTIME
-    }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     preflight.end();
     at::RecordFunction resolve(at::RecordScope::FUNCTION);
@@ -2501,13 +2338,8 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
     if (retain_replay_state) {
         prepared_fixed_table =
             std::make_shared<Segment::PreparedFixedDmaTable>();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         prepared_mutable_dmas.reserve(total_segment_dma_count);
         prepared_fixed_table->bindings.reserve(total_segment_dma_count);
-#else // RHINOFORGE_QWEN4_RUNTIME
-        prepared_mutable_dmas.reserve(seg.census.dma_count);
-        prepared_fixed_table->bindings.reserve(seg.census.dma_count);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     uint32_t next_mutable_dma_id = 0;
     size_t next_dma_resolution = 0;
@@ -2516,11 +2348,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
     wq.set_enable_hw_perf(hw_perf_enabled);
     wq.set_broadcast_mode(seg.queue_state.broadcast_mode);
     wq.set_flush_icache(seg.queue_state.flush_icache);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     seg.for_each_node_index([&](size_t i) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (size_t i = seg.start_idx; i < seg.end_idx; ++i) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         auto& node = nodes_[i];
         switch (node.kind) {
         case GraphNodeKind::Kernel: {
@@ -2622,11 +2450,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
                         "prepare_segment_queue: validated segment topology "
                         "changed before emission at node ", i);
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     });
-#else // RHINOFORGE_QWEN4_RUNTIME
-    }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(next_dma_resolution == dma_resolutions.size(),
                 "prepare_segment_queue: DMA resolution count drift");
     append.end();
@@ -2660,22 +2484,16 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
 
 ::rhino_lkn::Queue_t* RpuKernelGraph::launch_segment_for_replay(
         Segment& seg,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         bool hw_perf_enabled,
         bool async_end,
         bool* async_end_submitted,
         KernelTokenPrescan* token_prescan) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        bool hw_perf_enabled) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     RECORD_FUNCTION("rpu_graph::segment_launch", {});
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // The first launch of a replay consumes or drops the pre-wait scan.
     KernelTokenPrescan* prescan =
         token_prescan != nullptr && token_prescan->armed ? token_prescan
                                                          : nullptr;
     if (token_prescan != nullptr) token_prescan->armed = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // segment fingerprint = (segments_ 中的指针位置,core_num)。后续判定 sync-only
     // 资格,以及为 fallback 路径写新值时用。指针算术安全:segments_ 在 BUILT 期
@@ -2687,9 +2505,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
         RpuDmaSubmissionLease submission_lease;
     };
     const auto fixed_dmas_match = [&] {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         RECORD_FUNCTION("rpu_graph::fixed_dma_preflight", {});
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (!seg.fixed_dma_table) return FixedDmaPreflight{};
         const auto& bindings = seg.fixed_dma_table->bindings;
         bool addresses_match = true;
@@ -2820,9 +2636,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
         segment_idx, segment_fixed_dmas_match || already_retained);
     PreparedQueueSlot* slot = &private_queue_slots_[slot_idx];
     const auto discard_slot_batch = [&](PreparedQueueSlot& target) noexcept {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         rpu_graph_async_end_wait_for_graph(this, "queue_discard");
-#endif // RHINOFORGE_QWEN4_RUNTIME
         invalidate_batch_snapshots();
         target.queue.reset();
         target.core_num = 0;
@@ -2858,7 +2672,6 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
             // set can never be reused by the fallback prepare path.
             discard_slot_batch(*slot);
         };
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         // Nothing between the pre-wait scan and here writes a Kernel_t
         // register or this slot; still require the exact basis it compared.
         const KernelTokenScan* prescanned = nullptr;
@@ -2871,19 +2684,12 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
             slot->pending_kernel_register_tokens.swap(prescan->tokens);
             prescanned = &prescan->scan;
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         uint32_t rc = 0;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         bool submitted_async = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         try {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             rc = launch_segment_sync_only(seg, *slot, async_end,
                                           &submitted_async, prescanned,
                                           &fixed_dma_preflight.submission_lease);
-#else // RHINOFORGE_QWEN4_RUNTIME
-            rc = launch_segment_sync_only(seg, *slot);
-#endif // RHINOFORGE_QWEN4_RUNTIME
         } catch (...) {
             invalidate_failed_queue();
             throw;
@@ -2893,9 +2699,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
                     "launch_segment_sync_only: SDK rc=", rc,
                     " on segment idx=", seg_idx,
                     " (mutable_dmas.size=", seg.mutable_dmas.size(), ")");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (submitted_async && async_end_submitted != nullptr) *async_end_submitted = true;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         ++last_stats_.prepared_segment_hit_total;
         ++last_stats_.hw_batch_submit_total;
         return slot->queue.get();
@@ -2910,9 +2714,7 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
             captured.fixed_dma_table == seg.fixed_dma_table &&
             captured.graph_lifetime_id == graph_lifetime_id_ &&
             captured.build_generation == build_generation_ &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             captured.prologue_spans == seg.prologue_spans &&
-#endif // RHINOFORGE_QWEN4_RUNTIME
             captured.start_idx == seg.start_idx &&
             captured.end_idx == seg.end_idx &&
             captured.core_ids == seg.core_ids &&
@@ -2930,15 +2732,11 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
                 requests.reserve(captured.dmas.size() * 2);
                 size_t dma_index = 0;
                 size_t mutable_index = 0;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 std::vector<size_t> seg_node_indices;
                 seg.for_each_node_index([&](size_t idx) {
                     seg_node_indices.push_back(idx);
                 });
                 for (size_t i : seg_node_indices) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-                for (size_t i = seg.start_idx; i < seg.end_idx; ++i) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
                     const auto& node = nodes_[i];
                     if (node.kind == GraphNodeKind::Kernel ||
                         node.kind == GraphNodeKind::Barrier) continue;
@@ -3144,33 +2942,19 @@ uint32_t RpuKernelGraph::prepare_segment_queue(
 bool RpuKernelGraph::capture_segment_kernel_register_tokens(
         const Segment& seg,
         std::vector<std::pair<size_t, uint64_t>>& tokens) const {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     RECORD_FUNCTION("rpu_graph::kernel_token_scan", {});
-#endif // RHINOFORGE_QWEN4_RUNTIME
     tokens.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const auto append_current_token = [&](size_t kernel_idx) {
         if (kernel_idx >= kernels_.size() || !kernels_[kernel_idx]) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (size_t i = seg.start_idx; i < seg.end_idx; ++i) {
-        if (nodes_[i].kind != GraphNodeKind::Kernel) continue;
-        const auto& node = nodes_[i].as_kernel();
-        if (node.kernel_idx >= kernels_.size() || !kernels_[node.kernel_idx]) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
             tokens.clear();
             return false;
         }
         uint64_t token = 0;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (kernels_[kernel_idx]->query_register_state_token(&token) !=
-#else // RHINOFORGE_QWEN4_RUNTIME
-        if (kernels_[node.kernel_idx]->query_register_state_token(&token) !=
-#endif // RHINOFORGE_QWEN4_RUNTIME
             ::rhino_lkn::kKernelQueryOk) {
             tokens.clear();
             return false;
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         tokens.emplace_back(kernel_idx, token);
         return true;
     };
@@ -3182,27 +2966,13 @@ bool RpuKernelGraph::capture_segment_kernel_register_tokens(
         }
     });
     return token_ok;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        tokens.emplace_back(node.kernel_idx, token);
-    }
-    return true;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 RpuKernelGraph::KernelTokenScan RpuKernelGraph::scan_kernel_register_tokens(
         const Segment& seg,
         const PreparedQueueSlot& prepared_slot,
         std::vector<std::pair<size_t, uint64_t>>& pending) const {
     RECORD_FUNCTION("rpu_graph::kernel_token_compare", {});
-#else // RHINOFORGE_QWEN4_RUNTIME
-uint32_t RpuKernelGraph::launch_segment_sync_only(
-        Segment& seg,
-        PreparedQueueSlot& prepared_slot) {
-    TORCH_CHECK(prepared_slot.queue != nullptr,
-                "launch_segment_sync_only: prepared queue is missing");
-    auto& wq = *prepared_slot.queue;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // A dirty invocation or disabled skip policy already requires a full sync.
     // Avoid collecting tokens that cannot authorize a skip; successful submit
     // below invalidates the old snapshot so the next clean replay syncs once
@@ -3214,22 +2984,12 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
                             prepared_slot.kernel_register_tokens_valid;
     const bool current_tokens_valid = [&] {
         if (!may_skip_param_sync) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             pending.clear();
-#else // RHINOFORGE_QWEN4_RUNTIME
-            prepared_slot.pending_kernel_register_tokens.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
             return false;
         }
         if (!prepared_slot.kernel_register_tokens_valid) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             return capture_segment_kernel_register_tokens(seg, pending);
-#else // RHINOFORGE_QWEN4_RUNTIME
-            return capture_segment_kernel_register_tokens(
-                seg, prepared_slot.pending_kernel_register_tokens);
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         const auto& committed_tokens = prepared_slot.kernel_register_tokens;
         const size_t count = committed_tokens.size();
         pending.assign(count, {});
@@ -3263,21 +3023,7 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
                 }
                 pending[j] = {kernel_idx, token};
                 chunk_changed = chunk_changed || token != committed.second;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        auto& pending = prepared_slot.pending_kernel_register_tokens;
-        pending.clear();
-        pending.reserve(prepared_slot.kernel_register_tokens.size());
-        for (const auto& committed : prepared_slot.kernel_register_tokens) {
-            const size_t kernel_idx = committed.first;
-            uint64_t token = 0;
-            if (kernel_idx >= kernels_.size() || !kernels_[kernel_idx] ||
-                kernels_[kernel_idx]->query_register_state_token(&token) !=
-                    ::rhino_lkn::kKernelQueryOk) {
-                pending.clear();
-                return false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
             }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             if (chunk_changed) changed.store(true, std::memory_order_relaxed);
         };
         const int threads = at::in_parallel_region()
@@ -3287,18 +3033,11 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
         if (failed.load(std::memory_order_relaxed)) {
             pending.clear();
             return false;
-#else // RHINOFORGE_QWEN4_RUNTIME
-            pending.emplace_back(kernel_idx, token);
-            tokens_unchanged = tokens_unchanged && token == committed.second;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         tokens_unchanged = tokens_unchanged &&
             !changed.load(std::memory_order_relaxed);
-#endif // RHINOFORGE_QWEN4_RUNTIME
         return true;
     }();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     return KernelTokenScan{current_tokens_valid, tokens_unchanged};
 }
 
@@ -3317,13 +3056,8 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
         : scan_kernel_register_tokens(
               seg, prepared_slot, prepared_slot.pending_kernel_register_tokens);
     const bool current_tokens_valid = token_scan.current_tokens_valid;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     const bool kernel_register_tokens_match =
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         current_tokens_valid && token_scan.tokens_unchanged;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        current_tokens_valid && tokens_unchanged;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // 前提:caller 已确认 wq 的 kd_buf
     // 是本段刚 build 的状态;mutable_dmas 与 SDK 内部 dma_id 计数一致。
     //
@@ -3346,7 +3080,6 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
     std::vector<RpuDeviceDmaEndpointRequest> endpoint_requests;
     resolutions.reserve(seg.mutable_dmas.size());
     endpoint_requests.reserve(seg.mutable_dmas.size() * 2);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     {
         RECORD_FUNCTION("rpu_graph::mutable_dma_validate", {});
         for (const auto& slot : seg.mutable_dmas) {
@@ -3400,75 +3133,15 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
                     live, slot.bytes, "launch_segment_sync_only/MutableDst/dst"});
             }
             resolutions.push_back(MutableDmaResolution{fixed_addr, {}, {}});
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (const auto& slot : seg.mutable_dmas) {
-        TORCH_CHECK(
-            slot.node_idx < nodes_.size() &&
-                nodes_[slot.node_idx].kind == GraphNodeKind::Dma,
-            "launch_segment_sync_only: mutable DMA node sidecar is stale at "
-            "node ", slot.node_idx);
-        const auto& dma = nodes_[slot.node_idx].as_dma();
-        validate_semantic_dma_owner_for_execution(
-            dma, slot.node_idx, "launch_segment_sync_only");
-        const auto expected_variant =
-            slot.kind == Segment::PreparedMutableDmaSlot::Kind::MutableSrc
-            ? DmaNodeData::Variant::MutableSrc
-            : DmaNodeData::Variant::MutableDst;
-        TORCH_CHECK(
-            dma.variant == expected_variant && dma.bytes == slot.bytes &&
-                dma.channel == slot.channel,
-            "launch_segment_sync_only: mutable DMA topology drift at node ",
-            slot.node_idx);
-        TORCH_CHECK(
-            dma.semantic_endpoint_id == 0 ||
-                (dma.live_base == slot.live_base &&
-                 dma.live_offset == slot.live_offset),
-            "launch_segment_sync_only: mutable DMA slot drift at node ",
-            slot.node_idx);
-        TORCH_CHECK(dma.live_base != nullptr,
-                    "launch_segment_sync_only: mutable DMA missing live_base "
-                    "at node ", slot.node_idx);
-        const uint64_t live = checked_dma_live_address(
-            *dma.live_base, dma.live_offset, slot.node_idx,
-            "launch_segment_sync_only");
-        const uint64_t fixed_addr =
-            slot.kind == Segment::PreparedMutableDmaSlot::Kind::MutableSrc
-            ? dma.dst_addr : dma.src_addr;
-        TORCH_CHECK(
-            dma.semantic_endpoint_id == 0 || fixed_addr == slot.fixed_addr,
-            "launch_segment_sync_only: semantic mutable DMA fixed endpoint "
-            "address drift at node ", slot.node_idx);
-        if (slot.kind == Segment::PreparedMutableDmaSlot::Kind::MutableSrc) {
-            endpoint_requests.push_back(RpuDeviceDmaEndpointRequest{
-                live, slot.bytes, "launch_segment_sync_only/MutableSrc/src"});
-            endpoint_requests.push_back(RpuDeviceDmaEndpointRequest{
-                fixed_addr, slot.bytes,
-                "launch_segment_sync_only/MutableSrc/dst"});
-        } else {
-            endpoint_requests.push_back(RpuDeviceDmaEndpointRequest{
-                fixed_addr, slot.bytes,
-                "launch_segment_sync_only/MutableDst/src"});
-            endpoint_requests.push_back(RpuDeviceDmaEndpointRequest{
-                live, slot.bytes, "launch_segment_sync_only/MutableDst/dst"});
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-        resolutions.push_back(MutableDmaResolution{fixed_addr, {}, {}});
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     std::vector<RpuDmaEndpoint> endpoints(endpoint_requests.size());
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     auto mutable_submission_lease = [&] {
         RECORD_FUNCTION("rpu_graph::mutable_dma_resolve", {});
         return rpu_resolve_device_dma_endpoints(
             endpoint_requests.data(), endpoint_requests.size(), endpoints.data());
     }();
-#else // RHINOFORGE_QWEN4_RUNTIME
-    [[maybe_unused]] auto mutable_submission_lease =
-        rpu_resolve_device_dma_endpoints(
-        endpoint_requests.data(), endpoint_requests.size(), endpoints.data());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto& pending_packets = prepared_slot.pending_mutable_dma_packets;
     pending_packets.clear();
     pending_packets.reserve(seg.mutable_dmas.size());
@@ -3498,7 +3171,6 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
     // a historical owner, cache a lease, or compare device addresses alone.
     const bool packet_snapshot_matches_size =
         prepared_slot.mutable_dma_packets.size() == pending_packets.size();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     {
         RECORD_FUNCTION("rpu_graph::mutable_dma_patch", {});
         for (size_t i = 0; i < seg.mutable_dmas.size(); ++i) {
@@ -3517,23 +3189,6 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
                 // 直接返回给 caller 让 TORCH_CHECK 给出 dma_id / segment idx 上下文。
                 return rc;
             }
-#else // RHINOFORGE_QWEN4_RUNTIME
-    for (size_t i = 0; i < seg.mutable_dmas.size(); ++i) {
-        if (packet_snapshot_matches_size &&
-            prepared_slot.mutable_dma_packets[i] == pending_packets[i]) {
-            continue;
-        }
-        const auto& slot = seg.mutable_dmas[i];
-        const auto& resolved = resolutions[i];
-        const uint32_t rc = wq.update_dma_kernel(
-            slot.dma_id,
-            *resolved.src_endpoint.owner, resolved.src_endpoint.offset,
-            *resolved.dst_endpoint.owner, resolved.dst_endpoint.offset,
-            /*size=*/0);
-        if (rc != 0) {
-            // 直接返回给 caller 让 TORCH_CHECK 给出 dma_id / segment idx 上下文。
-            return rc;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
     }
     // Kernel_t's public register-state token is the authoritative fine-grained
@@ -3559,15 +3214,10 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
     // submission doorbell.  This is intentionally shape/model independent.
     __sync_synchronize();
     RECORD_FUNCTION("rpu_graph::segment_submit_wait", {});
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Async replay end: return after submission and let
     // rpu_graph_async_end_wait() complete it and release the lease.
     const uint32_t rc_submit = wq.enqueu_batch(/*wait_finish=*/!async_end);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    const uint32_t rc_submit = wq.enqueu_batch(/*wait_finish=*/true);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (rc_submit != 0) return rc_submit;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (async_end) {
         if (extra_lease && rpu_graph_async_end_begin(
                 &wq, this, std::move(mutable_submission_lease), std::move(*extra_lease), tensor_refs_)) {
@@ -3576,7 +3226,6 @@ uint32_t RpuKernelGraph::launch_segment_sync_only(
             wq.finish();  // Bookkeeping failed: complete synchronously.
         }
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     prepared_slot.kernel_register_tokens.swap(
         prepared_slot.pending_kernel_register_tokens);
@@ -4033,7 +3682,6 @@ void RpuKernelGraph::execute_data_node(const GraphNode& node) {
 namespace {
 
 const char* kernel_id_short_name(KernelId id) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const auto ordinal = static_cast<int64_t>(id) -
         static_cast<int64_t>(KernelId::PL_AUTOTILE_BEGIN);
     if (ordinal >= 0 &&
@@ -4041,7 +3689,6 @@ const char* kernel_id_short_name(KernelId id) {
         return rpu_pl_tiling::detail::parallel_candidates[ordinal].acc32
             ? "LINEAR_ACC32" : "LINEAR_ACC16";
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     switch (id) {
     // RMSNorm family
     case KernelId::RMS_NORM_BF16:           return "RMSNORM";
@@ -4055,20 +3702,6 @@ const char* kernel_id_short_name(KernelId id) {
     case KernelId::MROPE:                   return "MROPE";
     case KernelId::ROPE_2D_DDR:             return "ROPE_2D_DDR";
     case KernelId::ROPE_2D_SPM:             return "ROPE_2D_SPM";
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    // Linear family
-    case KernelId::PL_AT_FP16_ACC32_M208N128:
-    case KernelId::PL_AT_FP16_ACC32_M240N112:
-    case KernelId::PL_AT_FP16_ACC32_M272N96:
-    case KernelId::PL_AT_FP16_ACC32_M304N80:
-    case KernelId::PL_AT_FP16_ACC32_M352N64:
-    case KernelId::PL_AT_FP16_ACC32_M416N48:
-    case KernelId::PL_AT_FP16_ACC32_M496N32:
-                                            return "LINEAR_ACC32";
-    case KernelId::PL_ACC32_OUT_BF16_M416N48:
-    case KernelId::PL_ACC32_OUT_BF16_M496N32:
-                                            return "LINEAR_ACC32_BF16";
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // SDPA family
     case KernelId::SDPA_FLASH_ATTN_SPM:     return "SDPA_SPM";
     case KernelId::SDPA_FLASH_ATTN_SPM_VCTXLEN:
@@ -4202,7 +3835,6 @@ std::string kernel_summary_string(const std::vector<GraphNode>& nodes,
 // The public Launch API owns sanitized Chrome serialization. Graph companion
 // metadata uses only host lifecycle/census values and an address-free filename.
 std::string build_hw_perf_dump_path(const std::string& output_dir,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                      const std::string& graph_name,
                                      bool is_replay,
                                      size_t seg_idx, uint64_t seq) {
@@ -4239,20 +3871,8 @@ std::string build_hw_perf_dump_path(const std::string& output_dir,
         return std::string();
     }
     return buf;
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                   const std::string& graph_name,
-                                   bool is_replay, size_t seg_idx, uint64_t seq) {
-    std::ostringstream filename;
-    filename << "rpu_hwperf_pid" << static_cast<int>(::getpid())
-             << "_seq" << seq << "_graph" << std::hex
-             << std::hash<std::string>{}(graph_name) << std::dec
-             << (is_replay ? "_replay" : "_build")
-             << "_seg" << seg_idx << ".json";
-    return (std::filesystem::path(output_dir) / filename.str()).string();
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 FILE* open_graph_companion_file(const char* path) {
     if (path == nullptr || path[0] == '\0') return nullptr;
     int fd;
@@ -4271,43 +3891,22 @@ FILE* open_graph_companion_file(const char* path) {
         return nullptr;
     }
     FILE* file = ::fdopen(fd, "wb");
-#else // RHINOFORGE_QWEN4_RUNTIME
-FILE* open_graph_companion_file(const std::string& path) {
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL |
-                                      O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return nullptr;
-    FILE* file = ::fdopen(fd, "w");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (file == nullptr) {
         ::close(fd);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         ::unlink(path);
-#else // RHINOFORGE_QWEN4_RUNTIME
-        ::unlink(path.c_str());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     return file;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 void write_graph_json_string(FILE* file, const char* value) {
     if (value == nullptr) return;
     for (const auto* p = reinterpret_cast<const unsigned char*>(value); *p; ++p) {
         const unsigned char c = *p;
-#else // RHINOFORGE_QWEN4_RUNTIME
-void write_graph_json_string(FILE* file, const std::string& value) {
-    for (unsigned char c : value) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (c == '"' || c == '\\') {
             std::fputc('\\', file);
             std::fputc(c, file);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         } else if (c < 0x20 || c > 0x7e) {
             std::fprintf(file, "\\u%04x", static_cast<unsigned>(c));
-#else // RHINOFORGE_QWEN4_RUNTIME
-        } else if (c < 0x20) {
-            std::fprintf(file, "\\u%04x", static_cast<unsigned int>(c));
-#endif // RHINOFORGE_QWEN4_RUNTIME
         } else {
             std::fputc(c, file);
         }
@@ -4318,19 +3917,11 @@ void write_graph_json_string(FILE* file, const std::string& value) {
 // An existing file or symlink is never replaced. Failed .part files cannot look like evidence.
 int64_t write_hw_perf_graph_companion(const GraphSegmentExecution& record) {
     const std::string temporary = record.companion_path + ".part";
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     FILE* file = open_graph_companion_file(temporary.c_str());
-#else // RHINOFORGE_QWEN4_RUNTIME
-    FILE* file = open_graph_companion_file(temporary);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (file == nullptr) return 3;
     const auto string_field = [&](const char* key, const std::string& value) {
         std::fprintf(file, ",\"%s\":\"", key);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         write_graph_json_string(file, value.c_str());
-#else // RHINOFORGE_QWEN4_RUNTIME
-        write_graph_json_string(file, value);
-#endif // RHINOFORGE_QWEN4_RUNTIME
         std::fputc('"', file);
     };
     const auto number_field = [&](const char* key, uint64_t value) {
@@ -4645,25 +4236,16 @@ void RpuKernelGraph::execute_graph_for_recording() {
 // Each segment reuses its prepared slot or rebuilds after a fingerprint miss;
 // interleaved data nodes consume the bindings updated during capture replay.
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 void RpuKernelGraph::execute_graph_for_replaying(bool async_end,
                                                  bool* async_end_submitted) {
     // Reuse end()'s full marker scan; child replays and other callers scan.
     const std::optional<bool> end_scanned_markers = std::exchange(
         end_scanned_semantic_spm_producer_yield_markers_, std::nullopt);
-#else // RHINOFORGE_QWEN4_RUNTIME
-void RpuKernelGraph::execute_graph_for_replaying() {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     begin_execution_stats();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (end_scanned_markers.value_or(true)) {
         verify_semantic_spm_producer_yield_replay_arm(
             "execute_graph_for_replaying");
     }
-#else // RHINOFORGE_QWEN4_RUNTIME
-    verify_semantic_spm_producer_yield_replay_arm(
-        "execute_graph_for_replaying");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     RECORD_FUNCTION("rpu_graph::execute_replay", {});
     // P6 (debug-level): per-graph REPLAY visibility.
     //   INFO  (3): one-line "FIRST REPLAY" announcement on the transition
@@ -4703,7 +4285,6 @@ void RpuKernelGraph::execute_graph_for_replaying() {
     const std::string hw_perf_gid =
         built_signature_.op_id_str.empty() ? std::string("rpu_graph")
                                             : built_signature_.op_id_str;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // A previously ended Graph may still be running. The first segment's
     // register-token scan reads only host Kernel_t state, so take it while
     // that submission runs. Every leased step (fixed/mutable DMA preflight,
@@ -4743,7 +4324,6 @@ void RpuKernelGraph::execute_graph_for_replaying() {
     const bool async_end_armed =
         async_end && !hw_perf_cfg_replay.enabled && !segments_.empty() &&
         segments_.back().end_idx == nodes_.size();
-#endif // RHINOFORGE_QWEN4_RUNTIME
     {
         RECORD_FUNCTION("rpu_graph::replay_segment_loop", {});
         size_t next_node = 0;
@@ -4751,15 +4331,10 @@ void RpuKernelGraph::execute_graph_for_replaying() {
             for (size_t i = next_node; i < seg.start_idx; ++i) {
                 execute_data_node(nodes_[i]);
             }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             ::rhino_lkn::Queue_t* executed_queue = launch_segment_for_replay(
                 seg, hw_perf_cfg_replay.enabled,
                 async_end_armed && &seg == &segments_.back(),
                 async_end_submitted, &kernel_token_prescan_);
-#else // RHINOFORGE_QWEN4_RUNTIME
-            ::rhino_lkn::Queue_t* executed_queue =
-                launch_segment_for_replay(seg, hw_perf_cfg_replay.enabled);
-#endif // RHINOFORGE_QWEN4_RUNTIME
             ++seg.replay_count;
 
             record_segment_execution(

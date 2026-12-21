@@ -36,12 +36,9 @@ inline int qwen3_fp16_profile_num_layers(
     if (q_heads == 32 &&
         ((hidden == 2560 && intermediate == 9728) ||
          (hidden == 4096 && intermediate == 12288))) return 36;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (q_heads == 40 && hidden == 5120 && intermediate == 17408) return 40;
     if (q_heads == 64 && hidden == 5120 && intermediate == 25600) return 64;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return 0;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 // GR00T N1.7 runs only the first 16 layers of exact Qwen3-VL-2B text
@@ -123,7 +120,6 @@ inline int lingbot2_expert_profile_num_layers(
         int64_t hidden, int64_t intermediate) {
     return q_heads == 32 && kv_heads == 8 && head_dim == 128 &&
            hidden == 768 && intermediate == 768 ? 36 : 0;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // Only execution width is padded. Exact profile admission above always sees
@@ -132,20 +128,15 @@ inline int64_t decoder_mlp_intermediate_size(int64_t logical_size, int mlp_tp) {
     if (mlp_tp == 6) {
         if (logical_size == 9728) return 9792;
         if (logical_size == 3584) return 3648;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (logical_size == 8192) return 8256;  // Llama-3.2-1B (8192 % 96 == 32)
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (logical_size == 17408) return 17472;  // exact legacy Qwen3.8 W8 owner
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (logical_size == 25600) return 25728;
         if (logical_size == 18944) return 19008;  // InternVLA text (18944 % 96 == 32)
         // Wall-OSS text (11008 % 96 == 64). 11136 rather than 11040 keeps the
         // W8 Down row stripe a multiple of 32 (K % 192), like every row above.
         if (logical_size == 11008) return 11136;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     return logical_size;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 // Signed W4 pgrp packing uses the unified N32K32 ABI, so a row-partitioned Down
@@ -166,7 +157,6 @@ inline int64_t decoder_nvfp4_mlp_intermediate_size(int64_t logical_size, int mlp
     if (mlp_tp != 6) return logical_size;
     constexpr int64_t alignment = 64 * 6;
     return ((logical_size + alignment - 1) / alignment) * alignment;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 inline DecoderExecutionTopology resolve_decoder_execution_topology(
@@ -181,7 +171,6 @@ inline DecoderExecutionTopology resolve_decoder_execution_topology(
     // Geometry for other owners must not silently manufacture a new profile.
     if (num_cores != 8) {
         if ((num_cores != 4 && num_cores != 6) ||
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             (qwen3_fp16_profile_num_layers(
                  q_heads, kv_heads, head_dim, hidden, intermediate) == 0 &&
              llama_fp16_profile_num_layers(
@@ -198,10 +187,6 @@ inline DecoderExecutionTopology resolve_decoder_execution_topology(
                  q_heads, kv_heads, head_dim, hidden, intermediate) == 0 &&
              lingbot2_expert_profile_num_layers(
                  q_heads, kv_heads, head_dim, hidden, intermediate) == 0)) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-            qwen3_fp16_profile_num_layers(
-                q_heads, kv_heads, head_dim, hidden, intermediate) == 0) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
             throw std::invalid_argument("no admitted reduced-core decoder template");
         }
         return {num_cores, 4, num_cores};

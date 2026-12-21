@@ -218,7 +218,6 @@ private:
         c10::ArrayRef<KvInsertCostCertificate> cost_certificates);
 };
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // Current dependency tuple, frozen before P7 calibration. A dependency bump
 // updates this structural receipt identity and invalidates sealed hardware
 // cost certificates; it does not relabel historical calibration evidence.
@@ -229,7 +228,6 @@ inline constexpr char kKvInsertCostRhinoforgeOpsSha[] =
 inline constexpr char kKvInsertCostRhinoforgeOpsOplibSha256[] =
     "91310c4987b1e02d44cf55fd22dfea488bc373fdb87b8398a41f2560b641d096";
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 // The no-argument overload is only the unsealed structural fallback.
 const KvInsertCostCertificate& rpu_kvinsert_cost_certificate();
 KvInsertCostCertificate rpu_kvinsert_cost_certificate(

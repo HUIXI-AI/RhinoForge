@@ -13,13 +13,10 @@ namespace {
 constexpr int64_t kPrefillStageCandidateDescriptorVersionV1 = 1;
 constexpr int64_t kPrefillStageCandidateDescriptorVersionV2 = 2;
 constexpr int64_t kPrefillStageCandidateDescriptorVersion = 3;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 constexpr int64_t kPrefillStageCandidateDescriptorVersionV4 = 4;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 constexpr int64_t kPrefillStageDomainDescriptorVersion = 1;
 constexpr size_t kPrefillStageCandidateHeaderWords = 15;
 constexpr size_t kPhysicalManifestHeaderWords = 11;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 constexpr size_t kMaxPrefillStageCandidateDescriptorWords = 1048576;
 
 void validate_prefill_ranking(const FmbPrefillStageCandidate& candidate) {
@@ -34,9 +31,6 @@ void validate_prefill_ranking(const FmbPrefillStageCandidate& candidate) {
          rank.mixer_calls <= candidate.physical_manifest.physical_length),
         "RPU_PLANNER_REJECT:CAPABILITY: invalid prefill ranking policy or mixer count");
 }
-#else // RHINOFORGE_QWEN4_RUNTIME
-constexpr size_t kMaxPrefillStageCandidateDescriptorWords = 65536;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 ResolvedFmbStageChunks make_stage(std::vector<ChunkInfo> chunks) {
     return {{chunks.empty() ? 0 : chunks.front().len,
@@ -310,39 +304,26 @@ bool fmb_prefill_stage_candidate_less(
                lhs.input_chunk_size, lhs.qkv_chunk_size,
                lhs.compute_chunk_size,
                physical_capability_rank(lhs.physical_manifest),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                fmb_physical_manifest_fingerprint(lhs.physical_manifest),
                lhs.ranking.policy, lhs.ranking.mixer_calls) <
-#else // RHINOFORGE_QWEN4_RUNTIME
-               fmb_physical_manifest_fingerprint(lhs.physical_manifest)) <
-#endif // RHINOFORGE_QWEN4_RUNTIME
         std::make_tuple(
                rhs.input_chunk_size, rhs.qkv_chunk_size,
                rhs.compute_chunk_size,
                physical_capability_rank(rhs.physical_manifest),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                fmb_physical_manifest_fingerprint(rhs.physical_manifest),
                rhs.ranking.policy, rhs.ranking.mixer_calls);
-#else // RHINOFORGE_QWEN4_RUNTIME
-               fmb_physical_manifest_fingerprint(rhs.physical_manifest));
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 bool fmb_prefill_stage_candidate_same_identity(
     const FmbPrefillStageCandidate& lhs,
     const FmbPrefillStageCandidate& rhs) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     return lhs.ranking.policy == rhs.ranking.policy &&
         lhs.ranking.mixer_calls == rhs.ranking.mixer_calls &&
         lhs.input_chunk_size == rhs.input_chunk_size &&
-#else // RHINOFORGE_QWEN4_RUNTIME
-    return lhs.input_chunk_size == rhs.input_chunk_size &&
-#endif // RHINOFORGE_QWEN4_RUNTIME
         lhs.qkv_chunk_size == rhs.qkv_chunk_size &&
         lhs.compute_chunk_size == rhs.compute_chunk_size &&
         fmb_physical_manifest_fingerprint(lhs.physical_manifest) ==
             fmb_physical_manifest_fingerprint(rhs.physical_manifest);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 std::vector<uint64_t> fmb_prefill_stage_candidate_score(
@@ -378,7 +359,6 @@ std::vector<uint64_t> fmb_prefill_stage_candidate_score(
             static_cast<uint64_t>(rope_rank), fmb_physical_manifest_fingerprint(manifest)});
     }
     return score;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 }  // namespace detail
@@ -413,11 +393,7 @@ int64_t fmb_ring_all_reduce_route_selector(int64_t rows, int64_t cols,
 
 int64_t fmb_ring_all_reduce_route_selector(int64_t rows, int64_t cols, bool pi05_xor3, int num_cores) {
     const bool exact = ((rows == 512 || rows == 768) && cols == 1152) ||
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         ((rows == 272 || rows == 288 || rows == 304 || rows == 320 || rows == 336 || rows == 400 || rows == 416 || rows == 432 || rows == 448 || rows == 464 || rows == 480) && cols == 2048) || ((rows == 50 || rows == 10) && cols == 1024);
-#else // RHINOFORGE_QWEN4_RUNTIME
-        ((rows == 272 || rows == 288 || rows == 304 || rows == 320 || rows == 336 || rows == 400 || rows == 416 || rows == 432 || rows == 448 || rows == 464) && cols == 2048) || (rows == 50 && cols == 1024);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (!pi05_xor3 || !exact || num_cores != 8) return fmb_ring_all_reduce_route_selector(rows, cols, num_cores);
     return static_cast<int64_t>(FmbSharedAllReduceRouteSelector::RING_PI05_XOR3);
 }
@@ -442,9 +418,7 @@ void append_fmb_shared_runtime_routes(
     constexpr uint32_t kKnownRoutes =
         FMB_SHARED_LAYER_INPUT_DMA |
         FMB_SHARED_LAYER_INPUT_ROW_RUN_DMA |
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         FMB_SHARED_LAYER_INPUT_SCATTER_DMA |
-#endif // RHINOFORGE_QWEN4_RUNTIME
         FMB_SHARED_PIPELINE_INGRESS_DMA |
         FMB_SHARED_MLP_AUTO_TILE |
         FMB_SHARED_MLP_ACC32_OUT_BF16 |
@@ -492,7 +466,6 @@ void append_fmb_shared_runtime_routes(
             FmbRouteFamily::MUTABLE_DMA,
             static_cast<int64_t>(
                 FmbSharedMutableDmaRouteSelector::DDR_BROADCAST_TO_SPM));
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     }
     if (route_mask & FMB_SHARED_LAYER_INPUT_SCATTER_DMA) {
         append(
@@ -500,7 +473,6 @@ void append_fmb_shared_runtime_routes(
             FmbRouteFamily::MUTABLE_DMA,
             static_cast<int64_t>(
                 FmbSharedMutableDmaRouteSelector::DDR_SCATTER_TO_SPM));
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     if (route_mask & FMB_SHARED_PIPELINE_INGRESS_DMA) {
         append(
@@ -1137,10 +1109,8 @@ uint64_t fmb_three_stage_chunk_plan_fingerprint(
 
 std::vector<int64_t> encode_fmb_prefill_stage_candidate(
     const FmbPrefillStageCandidate& candidate) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     validate_prefill_ranking(candidate);
     const bool ranked = candidate.ranking.policy != FmbPrefillRankingPolicy::LEGACY;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     validate_fmb_three_stage_chunk_plan(candidate.stage_plan);
     validate_candidate_capacity(
         candidate.input_chunk_size, candidate.stage_plan.input,
@@ -1165,11 +1135,7 @@ std::vector<int64_t> encode_fmb_prefill_stage_candidate(
              candidate.stage_plan.qkv.chunks.size() +
              candidate.stage_plan.compute.chunks.size()) +
         3 * candidate.stage_plan.spans.size() +
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         kPhysicalManifestHeaderWords + (ranked ? 2 : 0);
-#else // RHINOFORGE_QWEN4_RUNTIME
-        kPhysicalManifestHeaderWords;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     for (const FmbRouteManifestEntry& route :
          candidate.physical_manifest.routes) {
         TORCH_CHECK(
@@ -1194,12 +1160,8 @@ std::vector<int64_t> encode_fmb_prefill_stage_candidate(
     std::vector<int64_t> descriptor;
     descriptor.reserve(total_words);
     descriptor.insert(descriptor.end(), {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         ranked ? kPrefillStageCandidateDescriptorVersionV4
                : kPrefillStageCandidateDescriptorVersion,
-#else // RHINOFORGE_QWEN4_RUNTIME
-        kPrefillStageCandidateDescriptorVersion,
-#endif // RHINOFORGE_QWEN4_RUNTIME
         static_cast<int64_t>(total_words),
         candidate.input_chunk_size,
         candidate.qkv_chunk_size,
@@ -1249,10 +1211,8 @@ std::vector<int64_t> encode_fmb_prefill_stage_candidate(
         descriptor.insert(
             descriptor.end(), route.arguments.begin(), route.arguments.end());
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (ranked) descriptor.insert(descriptor.end(), {
         static_cast<int64_t>(candidate.ranking.policy), candidate.ranking.mixer_calls});
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_INTERNAL_ASSERT(descriptor.size() == total_words);
     return descriptor;
 }
@@ -1268,21 +1228,15 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
     TORCH_CHECK(
         descriptor_version == kPrefillStageCandidateDescriptorVersionV1 ||
             descriptor_version == kPrefillStageCandidateDescriptorVersionV2 ||
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             descriptor_version == kPrefillStageCandidateDescriptorVersion ||
             descriptor_version == kPrefillStageCandidateDescriptorVersionV4,
-#else // RHINOFORGE_QWEN4_RUNTIME
-            descriptor_version == kPrefillStageCandidateDescriptorVersion,
-#endif // RHINOFORGE_QWEN4_RUNTIME
         reject, "unsupported prefill stage descriptor version ",
         descriptor_version);
     TORCH_CHECK(
         descriptor[1] == static_cast<int64_t>(descriptor.size()),
         reject, "prefill stage descriptor length field is stale");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const bool ranked = descriptor_version == kPrefillStageCandidateDescriptorVersionV4;
     const size_t physical_end = descriptor.size() - (ranked ? 2 : 0);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     auto decode_count = [&](size_t index, const char* role) {
         const int64_t value = descriptor[index];
@@ -1306,13 +1260,8 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
                     "prefill stage descriptor payload size is inconsistent");
     } else {
         TORCH_CHECK(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             stage_words <= physical_end &&
                 physical_end - stage_words >=
-#else // RHINOFORGE_QWEN4_RUNTIME
-            stage_words <= descriptor.size() &&
-                descriptor.size() - stage_words >=
-#endif // RHINOFORGE_QWEN4_RUNTIME
                     kPhysicalManifestHeaderWords,
             reject, "prefill stage descriptor physical payload is truncated");
     }
@@ -1419,18 +1368,10 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
         manifest.routes.reserve(static_cast<size_t>(raw_route_count));
         for (int64_t ordinal = 0; ordinal < raw_route_count; ++ordinal) {
             const size_t route_header_words =
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 descriptor_version >= kPrefillStageCandidateDescriptorVersion
-#else // RHINOFORGE_QWEN4_RUNTIME
-                descriptor_version == kPrefillStageCandidateDescriptorVersion
-#endif // RHINOFORGE_QWEN4_RUNTIME
                     ? 6 : 5;
             TORCH_CHECK(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 physical_end - cursor >= route_header_words,
-#else // RHINOFORGE_QWEN4_RUNTIME
-                descriptor.size() - cursor >= route_header_words,
-#endif // RHINOFORGE_QWEN4_RUNTIME
                 reject, "physical manifest route is truncated");
             const int64_t raw_family = descriptor[cursor++];
             FmbRouteManifestEntry route;
@@ -1440,20 +1381,12 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
             route.flags = descriptor[cursor++];
             const int64_t raw_argument_count = descriptor[cursor++];
             route.invocation =
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 descriptor_version >= kPrefillStageCandidateDescriptorVersion
-#else // RHINOFORGE_QWEN4_RUNTIME
-                descriptor_version == kPrefillStageCandidateDescriptorVersion
-#endif // RHINOFORGE_QWEN4_RUNTIME
                     ? descriptor[cursor++] : 0;
             TORCH_CHECK(
                 raw_argument_count >= 0 &&
                     static_cast<uint64_t>(raw_argument_count) <=
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                         physical_end - cursor,
-#else // RHINOFORGE_QWEN4_RUNTIME
-                        descriptor.size() - cursor,
-#endif // RHINOFORGE_QWEN4_RUNTIME
                 reject, "physical manifest route argument count exceeds its "
                         "payload");
             route.arguments.assign(
@@ -1463,11 +1396,7 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
             manifest.routes.push_back(std::move(route));
         }
         TORCH_CHECK(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             cursor == physical_end, reject,
-#else // RHINOFORGE_QWEN4_RUNTIME
-            cursor == descriptor.size(), reject,
-#endif // RHINOFORGE_QWEN4_RUNTIME
             "prefill stage descriptor physical payload has trailing words");
         const ValidatedStage stage =
             validate_stage(candidate.stage_plan.input, "input");
@@ -1483,7 +1412,6 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
             reject, "physical manifest fingerprint is stale");
         candidate.physical_manifest = std::move(manifest);
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (ranked) {
         TORCH_CHECK(descriptor[physical_end] == static_cast<int64_t>(
                         FmbPrefillRankingPolicy::OUTER_THEN_MIXER_V1) ||
@@ -1494,7 +1422,6 @@ FmbPrefillStageCandidate decode_fmb_prefill_stage_candidate(
                              descriptor[physical_end + 1]};
     }
     validate_prefill_ranking(candidate);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     validate_candidate_capacity(
         candidate.input_chunk_size, candidate.stage_plan.input,
         "input", /*require_v16=*/false);

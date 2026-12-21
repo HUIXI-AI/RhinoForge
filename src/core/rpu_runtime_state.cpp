@@ -11,7 +11,6 @@
 
 #include "rpu_runtime_state.h"
 #include "rpu_ops.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <cstdlib>
 #include <cstring>
 
@@ -27,7 +26,6 @@ bool rpu_concurrent_safe_spm_enabled() {
                 "RPU_CONCURRENT_SAFE_SPM must be unset, empty, '0', or '1'; got '",
                 raw, "'");
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // Globals — explicit zero/default-init per D-03

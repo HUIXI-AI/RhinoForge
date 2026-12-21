@@ -7,14 +7,8 @@
 
 #include <ATen/native/TensorShape.h>
 #include <ATen/Parallel.h>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <ATen/record_function.h>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <ATen/ops/view.h>
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-#include <ATen/ops/as_strided_native.h>
-#include <ATen/ops/squeeze_native.h>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <c10/util/Half.h>
 #include <pybind11/pybind11.h>
 #if defined(__aarch64__)
@@ -23,18 +17,12 @@
 
 #include "rpu_ops.h"
 #include "rpu_host_argmax.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_host_sample.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_tensor_ops.h"
 #include "rpu_profile.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_worker_pool.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "graph/execution_coordinator.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "graph/graph_async_end.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include "rpu_runtime_state.h"  // v5-07: g_chunk_size_override + g_debug_tensors + 9 accessors (D-06)
 
@@ -63,9 +51,7 @@ void graph_clear_passthrough_kernel_queues();
 #include "fused_model_base.h"    // v3::detail::prefer_balanced_chunk (chunk_helpers)
 #include "graph/graph_pybind.h"  // P5: expose Graph / GraphCache / GraphSignature to Python
 #include <algorithm>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <array>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -73,10 +59,6 @@ void graph_clear_passthrough_kernel_queues();
 #include <unordered_map>
 #include <atomic>
 #include <filesystem>
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-#include <unistd.h>
-#include "rhino_launch_def.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <mutex>
 
 using namespace at;
@@ -391,7 +373,6 @@ void rpu_qwen3vl_publish_inputs(at::TensorList tensors) {
   }
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_qwen35_vla_copy_prefix_(
     at::TensorList source_k, at::TensorList source_v,
     at::TensorList destination_k, at::TensorList destination_v,
@@ -555,7 +536,6 @@ void rpu_qwen35_vla_copy_prefix_(
   }
 }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 // =============================================================================
 // Global Debug and Profile Switches - 默认关闭
 // =============================================================================
@@ -786,11 +766,7 @@ at::Tensor host_top1_impl(
 
 at::Tensor rpu_lm_head_logits_top1(const at::Tensor& logits) {
   TORCH_CHECK(logits.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "lm_head_logits_top1: logits must be on RPU device");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "lm_head_logits_top1: logits must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   return host_top1_impl(logits, /*copy_result_to_rpu=*/true);
 }
 
@@ -802,7 +778,6 @@ at::Tensor rpu_argmax_lastdim_host(const at::Tensor& logits) {
               "argmax_lastdim_host expects 2-D [rows, cols] logits, got ",
               logits.dim(), "-D");
   return host_top1_impl(logits, /*copy_result_to_rpu=*/false);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 std::tuple<at::Tensor, at::Tensor> rpu_argmax_lastdim_host_values(
@@ -968,7 +943,6 @@ at::Tensor rpu_sample_topk_lastdim_host(
   }
   return rpu::host_sample::sample_topk_lastdim_cpu(
       cpu_logits, temperature, top_k, std::move(generator));
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_zero_contiguous_tensor_blocks_sized(
@@ -1096,34 +1070,10 @@ at::Tensor rpu_lm_head_logits_top2_rescore_cpu(
 // =============================================================================
 // HW perf trace global config — see rpu_profile.h for design notes.
 // =============================================================================
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 static std::mutex g_hw_perf_mu;
 static HwPerfConfig g_hw_perf_cfg{};
 static std::atomic<int64_t>  g_hw_perf_dumps_left{0};
 static std::atomic<uint64_t> g_hw_perf_dump_seq{0};
-#else // RHINOFORGE_QWEN4_RUNTIME
-namespace {
-std::mutex g_hw_perf_mu;
-HwPerfConfig g_hw_perf_cfg{};
-std::atomic<bool> g_hw_perf_enabled_fast{false};
-std::atomic<int64_t> g_hw_perf_dumps_left{0};
-std::atomic<uint64_t> g_hw_perf_dump_seq{0};
-
-}  // namespace
-
-bool rpu_hw_perf_runtime_compatible() noexcept {
-  if (&rhino_lkn::rhino_launch_runtime_build_flavor == nullptr ||
-      &rhino_lkn::rhino_launch_runtime_capabilities == nullptr) {
-    return false;
-  }
-  constexpr uint32_t kReleaseFlavor = 0;
-  constexpr uint64_t kSanitizedChrome = UINT64_C(1) << 0;
-  constexpr uint64_t kDevelopmentApi = UINT64_C(1) << 1;
-  return rhino_lkn::rhino_launch_runtime_build_flavor() == kReleaseFlavor &&
-      (rhino_lkn::rhino_launch_runtime_capabilities() & kSanitizedChrome) != 0 &&
-      (rhino_lkn::rhino_launch_runtime_capabilities() & kDevelopmentApi) == 0;
-}
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 HwPerfConfig rpu_hw_perf_snapshot() {
   std::lock_guard<std::mutex> lock(g_hw_perf_mu);
@@ -1133,13 +1083,6 @@ HwPerfConfig rpu_hw_perf_snapshot() {
 void rpu_set_hw_perf_trace(bool enabled,
                            const std::string& output_dir,
                            int64_t max_dumps) {
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    if (enabled) {
-        TORCH_CHECK(rpu_hw_perf_runtime_compatible(),
-                    "set_hw_perf_trace: loaded Rhino Launch is not the sanitized Release runtime");
-    }
-
-#endif // RHINOFORGE_QWEN4_RUNTIME
     {
         std::lock_guard<std::mutex> lock(g_hw_perf_mu);
         g_hw_perf_cfg.enabled = enabled;
@@ -1148,9 +1091,6 @@ void rpu_set_hw_perf_trace(bool enabled,
     }
     // Reset dump budget so each setter call refreshes the per-process limit.
     g_hw_perf_dumps_left.store(max_dumps, std::memory_order_relaxed);
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    g_hw_perf_enabled_fast.store(enabled, std::memory_order_release);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Directory creation is best-effort; the writer reports any failure.
     if (enabled && !output_dir.empty()) {
@@ -1164,44 +1104,20 @@ void rpu_set_hw_perf_trace(bool enabled,
     }
 }
 
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-bool rpu_hw_perf_enabled_fast() noexcept {
-  return g_hw_perf_enabled_fast.load(std::memory_order_acquire);
-}
-
-#endif // RHINOFORGE_QWEN4_RUNTIME
 bool rpu_get_hw_perf_trace() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     std::lock_guard<std::mutex> lock(g_hw_perf_mu);
     return g_hw_perf_cfg.enabled;
-#else // RHINOFORGE_QWEN4_RUNTIME
-  return rpu_hw_perf_enabled_fast();
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 bool rpu_hw_perf_try_consume_dump() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     int64_t old = g_hw_perf_dumps_left.load(std::memory_order_relaxed);
     while (old > 0) {
         if (g_hw_perf_dumps_left.compare_exchange_weak(
                 old, old - 1, std::memory_order_relaxed)) {
             return true;
         }
-#else // RHINOFORGE_QWEN4_RUNTIME
-  int64_t remaining =
-      g_hw_perf_dumps_left.load(std::memory_order_relaxed);
-  while (remaining > 0) {
-    if (g_hw_perf_dumps_left.compare_exchange_weak(
-            remaining, remaining - 1, std::memory_order_relaxed)) {
-      return true;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     return false;
-#else // RHINOFORGE_QWEN4_RUNTIME
-  }
-  return false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 uint64_t rpu_hw_perf_next_dump_seq() {
@@ -1251,10 +1167,6 @@ static void initialize_rpu_backend_runtime() {
         g_rpu_backend_lifecycle == RpuBackendLifecycleState::kCold,
         "device backend runtime cannot be reinitialized after shutdown");
 
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    TORCH_CHECK(rpu_hw_perf_runtime_compatible(),
-                "RhinoForge requires the sanitized Release Rhino Launch runtime");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     initialize_rpu_tensor_runtime();
     KernelCache::instance().initialize();
     g_rpu_backend_lifecycle = RpuBackendLifecycleState::kReady;

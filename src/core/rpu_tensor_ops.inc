@@ -17,24 +17,16 @@
 #include "rpu_spm_allocator.h"
 
 #include <algorithm>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <cerrno>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cstdint>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <cstdlib>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <cstring>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <fcntl.h>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <sys/stat.h>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <vector>
 #include <unistd.h>
 
@@ -80,29 +72,16 @@ struct RPUAllocator final : public c10::Allocator {
 
     TORCH_CHECK(
         rpu_device_nodes_accessible(),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "RPU device is unavailable to this process: require read/write access "
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "device is unavailable to this process: require read/write access "
-#endif // RHINOFORGE_QWEN4_RUNTIME
         "to /dev/rpu and /dev/mem");
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const auto allocate_once = [&]() -> at::DataPtr {
       return rpu_tensor_ddr_lifecycle().run_allocation([&]() -> at::DataPtr {
         if (rpu_caching_allocator_for_allocation()) {
           // 使用 caching allocator
           return rpu::RPUCachingAllocatorAdapter::get().allocate(nbytes);
         }
-#else // RHINOFORGE_QWEN4_RUNTIME
-    return rpu_tensor_ddr_lifecycle().run_allocation([&]() -> at::DataPtr {
-      if (rpu_caching_allocator_for_allocation()) {
-        // 使用 caching allocator
-        return rpu::RPUCachingAllocatorAdapter::get().allocate(nbytes);
-      }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         // 使用 direct allocator
         void* ptr = rpu_allocate_registered_ddr(nbytes);
         return {ptr, ptr, &rpu_free_registered_ddr,
@@ -118,13 +97,6 @@ struct RPUAllocator final : public c10::Allocator {
     }
     rpu_graph_async_end_wait("allocation_retry");
     return allocate_once();
-#else // RHINOFORGE_QWEN4_RUNTIME
-      // 使用 direct allocator
-      void* ptr = rpu_allocate_registered_ddr(nbytes);
-      return {ptr, ptr, &rpu_free_registered_ddr,
-              at::Device(c10::DeviceType::PrivateUse1, 0)};
-    });
-#endif // RHINOFORGE_QWEN4_RUNTIME
   }
   void copy_data(void *dest, const void *src,
                  std::size_t count) const override {
@@ -236,11 +208,7 @@ at::Tensor rpu_empty(c10::IntArrayRef size,
 // ------------------------ view (zero-copy) ------------------------
 at::Tensor rpu_view(const at::Tensor &self, at::IntArrayRef new_sizes) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_view: self must be on rpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_view: self must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   // validate numel matches
   int64_t old_numel = self.numel();
   int64_t new_numel = 1;
@@ -291,11 +259,7 @@ at::Tensor rpu_transpose(const at::Tensor &self, int64_t dim0, int64_t dim1) {
 // ------------------------ expand (view operation) ------------------------
 at::Tensor rpu_expand(const at::Tensor &self, at::IntArrayRef size, bool implicit) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_expand: self must be on rpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_expand: self must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   auto self_sizes = self.sizes();
   auto self_strides = self.strides();
@@ -353,11 +317,7 @@ at::Tensor rpu_expand(const at::Tensor &self, at::IntArrayRef size, bool implici
 // ------------------------ unsqueeze (view operation) ------------------------
 at::Tensor rpu_unsqueeze(const at::Tensor &self, int64_t dim) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_unsqueeze: self must be on rpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_unsqueeze: self must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   int64_t ndim = self.dim();
   // Normalize dim: allow negative indexing
@@ -456,13 +416,9 @@ static at::Tensor rpu_to_cpu_zerocopy_impl(const at::Tensor &rpu_tensor,
                                            bool flush,
                                            bool graph_sync) {
   TORCH_CHECK(rpu_tensor.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_to_cpu_zerocopy: input must be on RPU device");
   // An asynchronously ended Graph may still write this storage.
   rpu_graph_async_end_wait("zerocopy_to_cpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_to_cpu_zerocopy: input must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   // Q2 (task #63):defensive sync — 内部直接调本函数的 op (e.g.
   // rpu_linear CPU fallback / rpu_eltwise_binary CPU fallback) 期望立即拿到
   // 有效 DDR data。RECORDING + pending nodes 时 sync_point() 把已录前缀 oneshot
@@ -888,7 +844,6 @@ at::Tensor &rpu_copy_impl(at::Tensor &self, const at::Tensor &src,
   // Early exit: same underlying data
   if (self.is_same(src)) {
     return self;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   }
 
   // An asynchronously ended Graph may still read or write either side.  The
@@ -907,7 +862,6 @@ at::Tensor &rpu_copy_impl(at::Tensor &self, const at::Tensor &src,
           src.device().type() == c10::DeviceType::PrivateUse1 ? "copy_from_rpu"
                                                                : "copy_to_rpu");
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
   }
 
   const bool same_dtype = (self.dtype() == src.dtype());
@@ -1395,11 +1349,7 @@ at::Tensor rpu_bmm_fallback(const at::Tensor &self, const at::Tensor &mat2) {
 at::Tensor rpu_softmax(const at::Tensor &self, int64_t dim,
                        c10::optional<at::ScalarType> dtype_opt) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_softmax: tensor must be on rpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_softmax: tensor must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   // The native kernel is a narrow [1,N,C] FP16 fast path. It ignores B, uses
   // 16-element DMA blocks, and allocates both input and output in core-0 SPM;
@@ -1440,17 +1390,9 @@ at::Tensor rpu_softmax(const at::Tensor &self, int64_t dim,
 
 at::Tensor rpu_bmm(const at::Tensor &self, const at::Tensor &mat2) {
   TORCH_CHECK(self.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "self must be on rpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "self must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(mat2.device().type() == c10::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "mat2 must be on rpu");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "mat2 must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(self.dim() == 3 && mat2.dim() == 3,
               "rpu_bmm: bmm expects 3D tensors");
   TORCH_CHECK(self.options().dtype() == at::kHalf,
@@ -1704,7 +1646,6 @@ std::vector<at::Tensor> rpu_broadcast(c10::ArrayRef<at::Tensor> tensors) {
 //   // rpu_launch_linear_kernel(input, weight, result, bias, has_bias);
 //   // return result;
 // }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 namespace {
 
@@ -2194,4 +2135,3 @@ RpubinLoadResult rpu_load_rpubin_tensors(
       : 0;
   return result;
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME

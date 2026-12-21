@@ -21,10 +21,10 @@ template in one PyTorch backend.
 The distribution name is `rhinoforge`; the Python import remains
 `rpu_backend`.
 
-This source tree targets **v1.3.0.dev0** and depends on archived **Rhino Launch v1.2.0**.
-Use the published components specified in the [runtime asset guide](docs/runtime_assets.md).
-See the [release policy](docs/release_policy.md), [changelog](CHANGELOG.md)
-and [upgrade guide](docs/upgrading_1_2.md) before updating an existing installation.
+**This is a Qwen4-35B-A3B delivery branch, not a general runtime upgrade for main.**
+The default build uses Launch 1.3 and R45 operators. Follow the [Qwen4 guide](examples/internal/qwen4/README.md)
+with the branch SDK in a separate installation. Other models stay on `main`, Launch 1.2 and their existing assets.
+Their code and documentation remain as development context; only Qwen4 is delivered on this branch.
 
 The current stable release is **v1.3.0** (branch `release/1.3`); its code is identical to `main`.
 `main` will not be updated until 2.0.0 is released. 2.0.0 is a breaking restructuring and will ship with an upgrade guide.

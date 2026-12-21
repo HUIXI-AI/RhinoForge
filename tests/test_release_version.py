@@ -94,9 +94,9 @@ def test_rejects_wrong_branch_or_tag(source, version, branch, tag):
     ("release_version", "1.2.0.dev01", "canonical"),
     ("release_version", "1.2.0+local", "canonical"),
     ("release_version", 120, "canonical"),
-    ("release_version", "1.3.0", "numeric version"),
-    ("cmake_version", "1.3.0", "numeric version"),
-    ("version", "1.3.0", "numeric version"),
+    ("release_version", "9.9.9", "numeric version"),
+    ("cmake_version", "9.9.9", "numeric version"),
+    ("version", "9.9.9", "numeric version"),
 ])
 def test_rejects_invalid_or_inconsistent_launch_versions(source, field, value, error):
     set_launch(source, **{field: value})
@@ -158,7 +158,7 @@ def test_existing_build_reconfigures_after_version_or_lock_changes(source):
     set_version(source, "1.2.0rc2")
     subprocess.run(["cmake", "--build", str(build)], check=True)
     assert (build / "version.txt").read_text() == "1.2.0rc2"
-    set_launch(source, cmake_version="1.3.0")
+    set_launch(source, cmake_version="9.9.9")
     failed = subprocess.run(["cmake", "--build", str(build)], capture_output=True)
     assert failed.returncode != 0
 

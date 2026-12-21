@@ -448,11 +448,7 @@ void rpu_launch_rhinovla_rope_spm_kernel(
               "RhinoVLA RoPE requires 1..8 cores");
   if (partial) {
     TORCH_CHECK(rows == 31 && head_dim == 128 &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                     (local_heads == 1 || local_heads == 2 || local_heads == 4),
-#else // RHINOFORGE_QWEN4_RUNTIME
-                    (local_heads == 1 || local_heads == 2),
-#endif // RHINOFORGE_QWEN4_RUNTIME
                 "RhinoVLA partial RoPE requires exact v3 Q/K geometry");
     // Rotate the entire head, retaining the original table and logical offset.
     // The owned launcher checks the table range and binds both DDR operands.

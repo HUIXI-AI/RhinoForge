@@ -1,5 +1,7 @@
 # RhinoForge 安装、运行与开发
 
+> 本交付分支仅支持 Qwen4，请按 [Qwen4 指南](../examples/internal/qwen4/README.md)安装。下文通用的 Launch 1.2／Qwen3 安装流程适用于 `main`。
+
 简体中文 | [English](getting_started.md)
 
 本指南从独立的 RhinoForge 应用环境开始，最终跑通 Qwen3-0.6B FP16；首次部署和

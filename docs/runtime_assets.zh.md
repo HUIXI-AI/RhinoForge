@@ -1,9 +1,6 @@
 # 外部运行时资产
 
-Qwen4 使用显式启用的独立构建配置 `RHINOFORGE_BUILD_QWEN4=ON`，配套 R45 SDK 包提供
-Launch 1.3 头文件、动态库、CMake 配置和统一算子，包内不含预编译后端。公开源码的编译、
-执行方式见 [Qwen4 示例](../examples/internal/qwen4/README.md)。其他模型继续使用下述
-默认 Launch 1.2 包和原依赖清单。两种后端须使用独立构建目录和进程。
+本分支直接构建 Qwen4，使用 Launch 1.3／R45 和 [Qwen4 指南](../examples/internal/qwen4/README.md)中的分支依赖包，由[依赖清单](../release/runtime-dependencies.json)锁定。包内不含预编译后端。下文保留的是 `main` 的 Launch 1.2 安装说明，不适用于本分支。
 
 简体中文 | [English](runtime_assets.md)
 
@@ -16,7 +13,7 @@ RhinoForge 源码和 wheel 不包含 Rhino Launch 二进制、主算子资产与
 commit 为 `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`，CMake 数值版本为 `1.2.0`，ABI 为 `1`。
 联系商务 business@rhino.auto 获取正式版 `RhinoForge-runtime-v1.2.0.tar.gz` 及其 `.tar.gz.sha256`。
 其中 Launch 开发包目录为 `rhino-launch-kernel-v1.2.0-linux-aarch64`，main 和
-DDR-expansion 资产与[依赖清单](../release/runtime-dependencies.json)一致，
+DDR-expansion 资产与[依赖清单](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json)一致，
 两份资产都需保留相邻的 `.ref.kernels` 清单。
 历史候选包可能使用同一整包文件名，须核对校验和、`RELEASE.txt` 和 Launch commit。
 `v1.1.0-2-gbdc0dae` 目录对应旧 Launch 开发包，其 CMake 版本为 `1.0.0`，不满足当前依赖。
@@ -95,7 +92,7 @@ runtime/
     lib/                       # 动态库及 cmake/rhino_launch/
 ```
 
-将 `RELEASE.txt` 与[源码依赖清单](../release/runtime-dependencies.json)对照：
+将 `RELEASE.txt` 与[源码依赖清单](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json)对照：
 Launch 的 commit、版本、ABI 以及两份算子资产的 commit、SHA256 均须匹配。
 随包校验和验证下载完整性，源码依赖清单确定该包是否适配当前源码。
 清除继承环境中冲突的 Launch 路径，同时保留 SDK
@@ -118,7 +115,7 @@ delay `0–6` 验证使用以下基线：
 这是已验证组合，不是通用 SDK 最低版本，也不表示更新的 SDK 必然兼容。
 具体 OS/内核/驱动组合及其他 SDK 版本的适配，应由平台方确认。
 板卡 SDK 与 **Rhino Launch 1.2.0** 是不同组件；Launch 版本及算子身份仍以
-[runtime-dependencies.json](../release/runtime-dependencies.json)为准。
+[runtime-dependencies.json](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json)为准。
 
 Runtime 包和公开依赖环境包均**不提供**板卡 SDK、SDK 用户态库或内核驱动。
 其中 `libHxMem.so`、`libHxil.so`、`librpu_api.so` 属于平台 SDK。
@@ -184,7 +181,7 @@ PY
 
 ## 算子库角色与替换
 
-两种角色固定为 main 和 DDR-expansion，由 [依赖清单](../release/runtime-dependencies.json)记录源码提交及 SHA256。源码入口和安装后的包使用相同角色，切换模型不增加模型专用 REF。
+两种角色固定为 main 和 DDR-expansion，由 [依赖清单](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json)记录源码提交及 SHA256。源码入口和安装后的包使用相同角色，切换模型不增加模型专用 REF。
 
 `RPU_KERNEL_LIB_PATH` 与 `RPU_KERNEL_LIB_PATH_EXPANSION` 可指向安装目录中的同内容副本。入口核对选中资产与清单，拒绝内容不符、角色互换或冲突的继承路径。GR00T 配置不接受 `example.expansion_ref`。替换任一库后启动新进程。
 

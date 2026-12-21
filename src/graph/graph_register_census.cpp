@@ -271,11 +271,7 @@ void validate_ddr_register_operand(
 
 void validate_ddr_register_device_address(uint64_t dev_addr) {
     TORCH_CHECK(dev_addr != 0,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 "typed DDR-register operand has no RPU device address");
-#else // RHINOFORGE_QWEN4_RUNTIME
-                "typed DDR-register operand has no device address");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK((dev_addr & UINT64_C(0xff)) == 0,
                 "typed DDR-register device address must be 256-byte aligned; "
                 "got 0x", std::hex, dev_addr, std::dec);
@@ -373,7 +369,6 @@ GraphDdrRegisterOccurrence snapshot_operand(
         const_cast<void*>(occurrence.data_ptr));
     validate_ddr_register_device_address(occurrence.dev_addr);
     validate_grouped_uint4_metadata_address(spec, occurrence.dev_addr);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     occurrence.is_contiguous = spec.tensor.is_contiguous();
     occurrence.allow_subrange_rebind = spec.allow_subrange_rebind;
     if (spec.allow_subrange_rebind) {
@@ -386,14 +381,12 @@ GraphDdrRegisterOccurrence snapshot_operand(
             const_cast<void*>(occurrence.storage_data_ptr));
         validate_ddr_register_device_address(occurrence.storage_dev_addr);
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return occurrence;
 }
 
 void check_same_occurrence(const GraphDdrRegisterOccurrence& built,
                            const GraphDdrRegisterOccurrence& live,
                            const char* context) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (!built.allow_subrange_rebind && !live.allow_subrange_rebind) {
         TORCH_CHECK(
             built.abi == live.abi &&
@@ -447,9 +440,7 @@ void check_same_occurrence(const GraphDdrRegisterOccurrence& built,
             }
         }
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         built.allow_subrange_rebind && live.allow_subrange_rebind &&
             built.abi == live.abi &&
             (built.abi.role == GraphDdrRegisterRole::KeyCache ||
@@ -459,41 +450,16 @@ void check_same_occurrence(const GraphDdrRegisterOccurrence& built,
             static_cast<bool>(live.storage_owner) &&
             built.storage_owner.unsafeGetStorageImpl() == built.storage_impl &&
             live.storage_owner.unsafeGetStorageImpl() == live.storage_impl &&
-#else // RHINOFORGE_QWEN4_RUNTIME
-        built.abi == live.abi &&
-            built.tensor_impl == live.tensor_impl &&
-#endif // RHINOFORGE_QWEN4_RUNTIME
             built.storage_impl == live.storage_impl &&
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-            built.data_ptr == live.data_ptr &&
-#endif // RHINOFORGE_QWEN4_RUNTIME
             built.storage_data_ptr == live.storage_data_ptr &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             built.storage_nbytes == live.storage_nbytes &&
             built.storage_dev_addr == live.storage_dev_addr &&
-#endif // RHINOFORGE_QWEN4_RUNTIME
             built.dtype == live.dtype && built.device == live.device &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             built.layout == live.layout && built.strides == live.strides &&
             built.is_contiguous && live.is_contiguous &&
             dims_match && range_ok,
-#else // RHINOFORGE_QWEN4_RUNTIME
-            built.layout == live.layout && built.sizes == live.sizes &&
-            built.strides == live.strides &&
-            built.storage_offset == live.storage_offset &&
-            built.tensor_nbytes == live.tensor_nbytes &&
-            built.storage_nbytes == live.storage_nbytes &&
-            built.dev_addr == live.dev_addr &&
-            built.tensor_topology_id == live.tensor_topology_id &&
-            built.storage_owner.unsafeGetStorageImpl() ==
-                built.storage_impl,
-#endif // RHINOFORGE_QWEN4_RUNTIME
         context,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         ": bounded KV-cache subrange provenance drifted");
-#else // RHINOFORGE_QWEN4_RUNTIME
-        ": TensorImpl/StorageImpl/data/layout/address provenance drifted");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void check_same_retained_owner_snapshot(
@@ -917,11 +883,7 @@ RpuKernelGraph::snapshot_kernel_register_outer_fast_tensor(
     snapshot.dev_addr = rhino_lkn::RpuGetDevAddr(
         const_cast<void*>(snapshot.data_ptr));
     TORCH_CHECK(snapshot.dev_addr != 0,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 "outer fast replay tensor owner has no RPU device address");
-#else // RHINOFORGE_QWEN4_RUNTIME
-                "outer fast replay tensor owner has no device address");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return snapshot;
 }
 

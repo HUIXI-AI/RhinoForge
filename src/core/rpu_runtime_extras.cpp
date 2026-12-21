@@ -137,20 +137,15 @@ bool ring_all_reduce_sum_residual_admitted(
     int core_num,
     bool residual_local_shard = false,
     bool cpu_dry = false,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     bool allow_exact_m576_inplace = false,
     bool allow_exact_qwen_residual_alias = false,
     bool allow_exact_qwen_local_shard = false) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    bool allow_exact_m576_inplace = false) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (core_num < 1 || core_num > kRingCoreNum ||
         (allow_exact_m576_inplace && core_num != kRingCoreNum) ||
         M <= 0 || N <= 0 || !SPM_ALLOC.is_initialized() ||
         (cpu_dry && residual_ddr != nullptr)) {
         return false;
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const bool exact_qwen_local_shard = allow_exact_qwen_local_shard &&
         residual_local_shard && !cpu_dry && residual_ddr == nullptr &&
         !allow_exact_m576_inplace && !allow_exact_qwen_residual_alias &&
@@ -158,14 +153,9 @@ bool ring_all_reduce_sum_residual_admitted(
         (input_spm & 255U) == 0 && (residual_spm & 255U) == 0 &&
         (output_spm & 255U) == 0;
     if (allow_exact_qwen_local_shard != exact_qwen_local_shard) return false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     const bool admitted_local_shape =
         (M == 576 && N == 1280) || (M == 320 && N == 2048) ||
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         (M == 1200 && N == 1024) || exact_qwen_local_shard;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        (M == 1200 && N == 1024);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (residual_local_shard &&
         (residual_ddr != nullptr || core_num != kRingCoreNum ||
          !admitted_local_shape)) {
@@ -214,7 +204,6 @@ bool ring_all_reduce_sum_residual_admitted(
     const bool exact_m576_inplace =
         allow_exact_m576_inplace && M == 576 && N == 1280 &&
         residual_ddr == nullptr && input_spm == output_spm;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // The C192/C256 owners also use this path for a final C128 chunk. Their
     // original paced ring consumes each residual shard before publishing the
     // same shard, as verified for these three complete FP16 geometries only.
@@ -226,11 +215,8 @@ bool ring_all_reduce_sum_residual_admitted(
         (input_spm & 255U) == 0 && (residual_spm & 255U) == 0 &&
         uint64_t(input_spm) + tensor_bytes <= (UINT64_C(1) << 32) &&
         uint64_t(residual_spm) + tensor_bytes <= (UINT64_C(1) << 32);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (allow_exact_m576_inplace != exact_m576_inplace ||
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         allow_exact_qwen_residual_alias != exact_qwen_residual_alias ||
-#endif // RHINOFORGE_QWEN4_RUNTIME
         (!exact_m576_inplace &&
          !ranges_are_disjoint(
              input_spm, tensor_bytes, output_spm, tensor_bytes))) {
@@ -239,27 +225,9 @@ bool ring_all_reduce_sum_residual_admitted(
     return residual_ddr != nullptr ||
         (ranges_are_disjoint(
              input_spm, tensor_bytes, residual_spm, residual_bytes) &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
          (exact_qwen_residual_alias || ranges_are_disjoint(
              residual_spm, residual_bytes, output_spm, tensor_bytes)));
-#else // RHINOFORGE_QWEN4_RUNTIME
-         ranges_are_disjoint(
-             residual_spm, residual_bytes, output_spm, tensor_bytes));
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-
-struct G05RingRtcEpilogue {
-    uint32_t clean_gate;
-    uint32_t noisy_gate;
-    int64_t clean_rows;
-};
-
-struct G05ActionTailNorm {
-    uint32_t clean_scale, clean_shift, noisy_scale, noisy_shift;
-    double eps;
-};
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void launch_ring_all_reduce_sum_residual(
     uint32_t input_spm,
@@ -272,7 +240,6 @@ void launch_ring_all_reduce_sum_residual(
     bool residual_local_shard = false,
     bool allow_exact_m576_inplace = false,
     bool pi05_xor3 = false,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const G05RingSplitOperands* g05_split = nullptr,
     const G05RingSplitNormOperands* g05_norm = nullptr,
     const RingAdaRmsOperands* attn_adarms = nullptr,
@@ -300,28 +267,15 @@ void launch_ring_all_reduce_sum_residual(
          gate_spm == 0 && skip_spm == 0 && !vla_three_images &&
          owner_rms_weight_spm == 0 && ring_norm == nullptr),
         "Qwen bounded residual alias requires the original ordinary paced ring");
-#else // RHINOFORGE_QWEN4_RUNTIME
-    const G05RingRtcEpilogue* g05_rtc = nullptr,
-    const G05ActionTailNorm* g05_norm = nullptr,
-    const RingAdaRmsOperands* attn_adarms = nullptr) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
         ring_all_reduce_sum_residual_admitted(
             input_spm, residual_spm, residual_ddr, output_spm,
             M, N, core_num, residual_local_shard,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             /*cpu_dry=*/false, allow_exact_m576_inplace, allow_exact_qwen_residual_alias,
             allow_exact_qwen_local_shard),
-#else // RHINOFORGE_QWEN4_RUNTIME
-            /*cpu_dry=*/false, allow_exact_m576_inplace),
-#endif // RHINOFORGE_QWEN4_RUNTIME
         "ring all-reduce requires 1..8 cores, positive FP16 geometry, "
         "complete SPM operands, and either disjoint input/output or the "
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "validated exact M576N1280 or Qwen C256/C192/C128 residual in-place layout");
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "validated exact M576N1280 in-place layout");
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     TORCH_CHECK(!pi05_xor3 ||
         (residual_ddr == nullptr && !residual_local_shard && !allow_exact_m576_inplace &&
@@ -368,14 +322,9 @@ void launch_ring_all_reduce_sum_residual(
     }
     TORCH_INTERNAL_ASSERT(num_rounds <= UINT16_MAX);
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(g05_split == nullptr ||
-#else // RHINOFORGE_QWEN4_RUNTIME
-    TORCH_CHECK(g05_rtc == nullptr ||
-#endif // RHINOFORGE_QWEN4_RUNTIME
         (M == 32 && N == 1024 && core_num == 8 && use_nopace && num_rounds == 1 &&
          !pi05_xor3 && attn_adarms == nullptr && !residual_local_shard && !allow_exact_m576_inplace && residual_ddr == nullptr),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "G05 split epilogue requires the exact original M32/H1024 TP8 nopace ring");
     TORCH_CHECK(g05_norm == nullptr || g05_split != nullptr,
                 "G05 Action tail norm requires its original split ring");
@@ -419,15 +368,6 @@ void launch_ring_all_reduce_sum_residual(
         ? KernelId::G05_RING_ALLREDUCE_SPLIT_RESIDUAL_NORM_SHIFT_M32H1024
         : g05_split != nullptr
         ? KernelId::G05_RING_ALLREDUCE_SPLIT_SUB_GATED_RESIDUAL_M32H1024
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "G05 RTC epilogue requires the exact original M32/H1024 TP8 nopace ring");
-    TORCH_CHECK(g05_norm == nullptr || g05_rtc != nullptr,
-                "G05 Action tail norm requires its original RTC ring");
-    const KernelId kernel_id = g05_norm != nullptr
-        ? KernelId::G05_RING_RTC_THEN_NORM_SHIFT_M32H1024
-        : g05_rtc != nullptr
-        ? KernelId::G05_RING_RTC_SUB_GATED_RESIDUAL_M32H1024
-#endif // RHINOFORGE_QWEN4_RUNTIME
         : attn_adarms != nullptr
         ? KernelId::LINGBOT2_ATTN_ALL_REDUCE_ADARMS_T51_H768
         : pi05_xor3
@@ -435,9 +375,7 @@ void launch_ring_all_reduce_sum_residual(
            : M == 272 ? KernelId::PI05_RING_XOR3_M272N2048
            : M == 432 ? KernelId::PI05_RING_XOR3_M432N2048
            : M == 464 ? KernelId::PI05_RING_XOR3_M464N2048
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
            : M == 480 ? KernelId::PI05_RING_XOR3_M480N2048
-#endif // RHINOFORGE_QWEN4_RUNTIME
            : M == 448 ? KernelId::PI05_RING_XOR3_M448N2048
            : M == 416 ? KernelId::PI05_RING_XOR3_M416N2048
            : M == 288 ? KernelId::PI05_RING_XOR3_M288N2048
@@ -445,7 +383,6 @@ void launch_ring_all_reduce_sum_residual(
            : M == 336 ? KernelId::PI05_RING_XOR3_M336N2048
            : M == 320 ? KernelId::PI05_RING_XOR3_M320N2048
            : M == 768 ? KernelId::PI05_RING_XOR3_M768N1152
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
            : M == 400 ? KernelId::PI05_RING_XOR3_M400N2048
            : M == 10 ? KernelId::PI05_RING_XOR3_M10N1024 : KernelId::PI05_RING_XOR3_M50N1024)
         : owner_rms
@@ -457,9 +394,6 @@ void launch_ring_all_reduce_sum_residual(
                                : KernelId::VLA_QWEN35_RING_GATED_NORM_SHIFT_M32H1024)
         : vla_gated
         ? KernelId::VLA_QWEN35_RING_GATED_RESIDUAL_M32H1024
-#else // RHINOFORGE_QWEN4_RUNTIME
-           : M == 400 ? KernelId::PI05_RING_XOR3_M400N2048 : KernelId::PI05_RING_XOR3_M50N1024)
-#endif // RHINOFORGE_QWEN4_RUNTIME
         : residual_local_shard
         ? KernelId::LLM_ALL_REDUCE_RESIDUAL_RING_LOCAL_SPM
         : (use_nopace
@@ -470,20 +404,16 @@ void launch_ring_all_reduce_sum_residual(
     TORCH_CHECK(
         KernelCache::instance().get(kernel_id) != nullptr,
         "Failed to get ",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         qwen27_owner_rows ? "q3527_paced_owner_m256h5120" :
         vl32_owner_output ? "vl32_reduce_scatter_residual_local_m128h5120" :
-#endif // RHINOFORGE_QWEN4_RUNTIME
         attn_adarms != nullptr
             ? "lingbot2_ring_adarms_norm_shift_t51_h768"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             : owner_rms ? "qwen35_vla_ring_owner_rms_m384h2048"
             : vla_three_images ? "qwen35_vla_ring_3xm196h1024"
             : ring_norm != nullptr
             ? (ring_norm->identity ? "qwen35_vla_ring_gated_identity_m32h1024"
                                    : "qwen35_vla_ring_gated_norm_shift_m32h1024")
             : vla_gated ? "qwen35_vla_ring_gated_residual_m32h1024"
-#endif // RHINOFORGE_QWEN4_RUNTIME
             : residual_local_shard
             ? "llm_all_reduce_residual_local_spm"
             : (use_nopace
@@ -535,27 +465,14 @@ void launch_ring_all_reduce_sum_residual(
     kernel->set_regs(
         6, static_cast<uint16_t>(
                residual_local_shard ? 2 : (residual_ddr != nullptr)));
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (g05_split != nullptr) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    if (g05_rtc != nullptr) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         for (const auto& entry : {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                  std::pair<uint32_t,uint32_t>{18, g05_split->first_gate},
                  {20, residual_spm}, {22, g05_split->second_gate}}) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-                 std::pair<uint32_t,uint32_t>{18, g05_rtc->clean_gate},
-                 {20, residual_spm}, {22, g05_rtc->noisy_gate}}) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
             kernel->set_regs(entry.first, static_cast<uint16_t>(entry.second));
             kernel->set_regs(entry.first + 1, static_cast<uint16_t>(entry.second >> 16));
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         kernel->set_regs(24, static_cast<uint16_t>(g05_split->split_rows));
-#else // RHINOFORGE_QWEN4_RUNTIME
-        kernel->set_regs(24, static_cast<uint16_t>(g05_rtc->clean_rows));
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     if (g05_norm != nullptr) {
         const auto set = [&](uint32_t reg, uint16_t value) {
@@ -567,15 +484,9 @@ void launch_ring_all_reduce_sum_residual(
         };
         set(32, 1024); set(33, c10::Half(1.0f / 1024).x); pair(34, 2048);
         pair(36, output_spm); pair(38, residual_spm);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         pair(40, g05_norm->first_scale); set(42, c10::Half(g05_norm->eps).x);
         pair(44, g05_norm->first_shift); pair(46, g05_norm->second_scale);
         pair(48, g05_norm->second_shift); set(50, uint16_t(g05_split->split_rows));
-#else // RHINOFORGE_QWEN4_RUNTIME
-        pair(40, g05_norm->clean_scale); set(42, c10::Half(g05_norm->eps).x);
-        pair(44, g05_norm->clean_shift); pair(46, g05_norm->noisy_scale);
-        pair(48, g05_norm->noisy_shift); set(50, uint16_t(g05_rtc->clean_rows));
-#endif // RHINOFORGE_QWEN4_RUNTIME
         // Original ring atomics and the new local completion counter0 are
         // explicit zero-valued packet inputs, including every replay.
         for (uint32_t reg = 128; reg < 256; ++reg) set(reg, 0);
@@ -614,7 +525,6 @@ void launch_ring_all_reduce_sum_residual(
         }
     }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (vla_gated) {
         kernel->set_regs(18, static_cast<uint16_t>(gate_spm));
         kernel->set_regs(19, static_cast<uint16_t>(gate_spm >> 16));
@@ -672,7 +582,6 @@ void launch_ring_all_reduce_sum_residual(
         kernel->set_regs(26, static_cast<uint16_t>(0x0011));
     }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     constexpr uint32_t kScmBase = 4096;
     const uint32_t input_local = static_cast<uint32_t>(
         static_cast<uint64_t>(input_spm) - spm_base0);
@@ -682,23 +591,17 @@ void launch_ring_all_reduce_sum_residual(
         const uint32_t input_base =
             SPM_ALLOC.addr(core, input_local) -
             static_cast<uint32_t>(spm_base0);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         const uint32_t output_core_base =
-#else // RHINOFORGE_QWEN4_RUNTIME
-        const uint32_t output_base =
-#endif // RHINOFORGE_QWEN4_RUNTIME
             SPM_ALLOC.addr(core, output_local) -
             static_cast<uint32_t>(spm_base0);
         const uint32_t chunk_offset_bytes =
             chunk_offsets[core] * static_cast<uint32_t>(kFp16Bytes);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         // The original reduction adds the owner's row offset to SCM16/24.
         // Rebase only this compact output so every core stores at its local root.
         TORCH_CHECK(!vl32_owner_output || output_core_base >= chunk_offset_bytes,
                     "VL32 owner output base underflows the SCM address");
         const uint32_t output_base = vl32_owner_output
             ? output_core_base - chunk_offset_bytes : output_core_base;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         const uint32_t chunk_size_elements = chunk_sizes[core];
         rpu_set_legacy_scm_u16_checked(
             kernel,
@@ -736,7 +639,6 @@ void launch_ring_all_reduce_sum_residual(
             kScmBase + 56 + core,
             static_cast<uint16_t>(chunk_size_elements >> 16),
             "ring all-reduce");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (owner_rms) {
             const uint32_t normalized_base = SPM_ALLOC.addr(core, residual_base) -
                 static_cast<uint32_t>(spm_base0);
@@ -760,7 +662,6 @@ void launch_ring_all_reduce_sum_residual(
                 kernel, kScmBase + 72 + core,
                 static_cast<uint16_t>(raw_base >> 16), "VLA ring norm");
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     if (queue == nullptr) queue = GET_QUEUE(core_num);
@@ -815,7 +716,6 @@ void rpu_launch_all_reduce_sum_residual_impl(
 
 }  // namespace
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_qwen35_vla_gdn_last_sub_exp_kernel(
     uint32_t gc_spm, uint32_t output_spm) {
     const auto state = RpuKernelGraph::active().state();
@@ -1339,7 +1239,6 @@ void rpu_launch_qwen35_vla_ring_norm_kernel(const VlaRingNormOperands& spm) {
         spm.gate, spm.skip, /*vla_three_images=*/false, /*owner_rms_weight_spm=*/0, &spm);
 }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_prepare_ring_all_reduce_input(
     uint32_t input_spm,
     int64_t M,
@@ -1378,65 +1277,12 @@ void rpu_prepare_ring_all_reduce_input(
         output_num_cores);
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 bool rpu_g05_ring_split_admitted(
     uint32_t input_spm, uint32_t residual_spm, uint32_t output_spm) {
     return ring_all_reduce_sum_residual_admitted(
         input_spm, residual_spm, nullptr, output_spm, 32, 1024, 8);
-#else // RHINOFORGE_QWEN4_RUNTIME
-void rpu_launch_g05_action_tail_spm_kernel(
-    uint32_t input, uint32_t residual, uint32_t raw,
-    uint32_t clean_gate, uint32_t noisy_gate,
-    uint32_t clean_scale, uint32_t clean_shift,
-    uint32_t noisy_scale, uint32_t noisy_shift, int64_t clean_rows, double eps) {
-    auto& graph = RpuKernelGraph::active();
-    TORCH_CHECK((graph.state() == RpuKernelGraph::State::RECORDING ||
-                 graph.state() == RpuKernelGraph::State::REPLAYING) &&
-                    SPM_ALLOC.is_initialized() && clean_rows >= 0 && clean_rows <= 32 &&
-                    std::isfinite(eps) && eps == 1e-6,
-                "G05 Action tail requires retained M32/H1024 TP8 RTC and original epsilon");
-    constexpr uint64_t matrix_bytes = 32 * 1024 * sizeof(c10::Half);
-    constexpr uint64_t row_bytes = 1024 * sizeof(c10::Half);
-    const uint64_t base = SPM_ALLOC.addr(0, 0);
-    const auto valid = [base](uint32_t address, uint64_t bytes) {
-        return address % 256 == 0 && address >= base &&
-            uint64_t(address) - base + bytes <= SpmAllocator::SPM_USABLE;
-    };
-    const auto disjoint = [](uint32_t a, uint64_t an, uint32_t b, uint64_t bn) {
-        return uint64_t(a) + an <= b || uint64_t(b) + bn <= a;
-    };
-    const std::array<uint32_t,3> matrices{input,residual,raw};
-    for (size_t i = 0; i < matrices.size(); ++i) {
-        TORCH_CHECK(valid(matrices[i],matrix_bytes), "G05 Action tail incomplete matrix");
-        for (size_t j = 0; j < i; ++j)
-            TORCH_CHECK(disjoint(matrices[i],matrix_bytes,matrices[j],matrix_bytes),
-                        "G05 Action tail requires independent partial, skip and raw matrices");
-    }
-    const std::array<uint32_t,6> parameters{
-        clean_gate,noisy_gate,clean_scale,clean_shift,noisy_scale,noisy_shift};
-    for (size_t i = 0; i < parameters.size(); ++i) {
-        TORCH_CHECK(valid(parameters[i],row_bytes), "G05 Action tail incomplete parameter row");
-        for (auto matrix : matrices)
-            TORCH_CHECK(disjoint(parameters[i],row_bytes,matrix,matrix_bytes),
-                        "G05 Action tail parameter overlaps a matrix");
-        for (size_t j = 0; j < i; ++j)
-            TORCH_CHECK(parameters[i] == parameters[j] ||
-                        disjoint(parameters[i],row_bytes,parameters[j],row_bytes),
-                        "G05 Action tail partial parameter alias");
-    }
-    TORCH_CHECK(KernelCache::instance().has_loaded(
-                    KernelId::G05_RING_RTC_THEN_NORM_SHIFT_M32H1024),
-                "G05 Action tail optional payload unavailable");
-    // The original ring's global retirement barrier makes the old skip dead.
-    // New norm writes that exact full skip root; raw remains fully retained.
-    const G05RingRtcEpilogue ring{clean_gate,noisy_gate,clean_rows};
-    const G05ActionTailNorm norm{clean_scale,clean_shift,noisy_scale,noisy_shift,eps};
-    launch_ring_all_reduce_sum_residual(input,residual,nullptr,raw,32,1024,8,
-                                       false,false,false,&ring,&norm);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_g05_ring_split_epilogue_spm(
     uint32_t input_spm, uint32_t residual_spm, uint32_t output_spm,
     const G05RingSplitOperands& split,
@@ -1451,14 +1297,6 @@ void rpu_launch_g05_ring_allreduce_split_sub_gated_residual_spm_kernel(
     uint32_t output_spm, int cores) {
     TORCH_CHECK(cores == 8 && SPM_ALLOC.is_initialized(),
                 "G05 ring split sub-gated residual requires M32/H1024, cores8 and live SPM");
-#else // RHINOFORGE_QWEN4_RUNTIME
-void rpu_launch_g05_ring_rtc_residual_spm_kernel(
-    uint32_t input_spm, uint32_t residual_spm, uint32_t clean_gate_spm,
-    uint32_t noisy_gate_spm, uint32_t output_spm, int64_t clean_rows, int cores) {
-    TORCH_CHECK(clean_rows >= 0 && clean_rows <= 32 && cores == 8 &&
-                    SPM_ALLOC.is_initialized(),
-                "G05 ring RTC residual requires M32/H1024, cores8, clean_rows0..32 and live SPM");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     constexpr uint64_t matrix_bytes = 32 * 1024 * sizeof(c10::Half);
     constexpr uint64_t gate_bytes = 1024 * sizeof(c10::Half);
     const uint64_t base = SPM_ALLOC.addr(0, 0);
@@ -1470,49 +1308,21 @@ void rpu_launch_g05_ring_rtc_residual_spm_kernel(
         return uint64_t(a) + an <= b || uint64_t(b) + bn <= a;
     };
     TORCH_CHECK(checked(input_spm, matrix_bytes) && checked(residual_spm, matrix_bytes) &&
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                     checked(output_spm, matrix_bytes) && checked(gate_spm, gate_bytes) &&
-#else // RHINOFORGE_QWEN4_RUNTIME
-                    checked(output_spm, matrix_bytes) && checked(clean_gate_spm, gate_bytes) &&
-                    checked(noisy_gate_spm, gate_bytes) &&
-#endif // RHINOFORGE_QWEN4_RUNTIME
                     ring_all_reduce_sum_residual_admitted(
                         input_spm, residual_spm, nullptr, output_spm, 32, 1024, 8),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 "G05 ring split sub-gated residual requires full aligned, disjoint input/residual/output SPM");
     TORCH_CHECK(disjoint(gate_spm, gate_bytes, input_spm, matrix_bytes) &&
                     disjoint(gate_spm, gate_bytes, residual_spm, matrix_bytes) &&
                     disjoint(gate_spm, gate_bytes, output_spm, matrix_bytes),
                 "G05 ring split sub-gated residual gate overlaps a matrix owner");
-#else // RHINOFORGE_QWEN4_RUNTIME
-                "G05 ring RTC residual requires full aligned, disjoint input/residual/output SPM");
-    for (auto gate : {clean_gate_spm, noisy_gate_spm}) {
-        TORCH_CHECK(disjoint(gate, gate_bytes, input_spm, matrix_bytes) &&
-                        disjoint(gate, gate_bytes, residual_spm, matrix_bytes) &&
-                        disjoint(gate, gate_bytes, output_spm, matrix_bytes),
-                    "G05 ring RTC residual gate overlaps a matrix owner");
-    }
-    TORCH_CHECK(clean_gate_spm == noisy_gate_spm ||
-                    disjoint(clean_gate_spm, gate_bytes, noisy_gate_spm, gate_bytes),
-                "G05 ring RTC residual rejects partial gate alias");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(KernelCache::instance().has_loaded(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                     KernelId::G05_RING_ALLREDUCE_SPLIT_SUB_GATED_RESIDUAL_M32H1024),
                 "G05 ring split sub-gated residual optional payload is unavailable");
     const G05RingSplitOperands epilogue{gate_spm, gate_spm, 0};
-#else // RHINOFORGE_QWEN4_RUNTIME
-                    KernelId::G05_RING_RTC_SUB_GATED_RESIDUAL_M32H1024),
-                "G05 ring RTC residual optional payload is unavailable");
-    // Gate/residual replication is a model-owned COMPLETE invariant, not a
-    // new generic ring option. All shared generator parameters, SCM and census
-    // staging remain centralized in the original ring launcher.
-    const G05RingRtcEpilogue epilogue{clean_gate_spm, noisy_gate_spm, clean_rows};
-#endif // RHINOFORGE_QWEN4_RUNTIME
     launch_ring_all_reduce_sum_residual(
         input_spm, residual_spm, nullptr, output_spm, 32, 1024, 8,
         false, false, false, &epilogue);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 void rpu_launch_qwen3_c512_all_reduce_residual_local_spm_kernel(
@@ -1545,7 +1355,6 @@ void rpu_launch_vl32_reduce_scatter_residual_spm_kernel(
         /*allow_exact_qwen_local_shard=*/true,
         /*qwen27_owner_rows=*/false,
         /*vl32_owner_output=*/true);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_launch_all_reduce_sum_residual_kernel(
@@ -1683,7 +1492,6 @@ void rpu_launch_wall_vision_all_reduce_sum_residual_m576_inplace_kernel(
         /*M=*/576, /*N=*/1280, /*core_num=*/8,
         /*residual_local_shard=*/false,
         /*allow_exact_m576_inplace=*/true);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 void rpu_launch_qwen35_27b_owner_rows_kernel(uint32_t partial, uint32_t residual) {
@@ -1710,7 +1518,6 @@ void rpu_launch_qwen3_c192_all_reduce_residual_inplace_kernel(
         /*attn_adarms=*/nullptr, /*gate_spm=*/0, /*skip_spm=*/0,
         /*vla_three_images=*/false, /*owner_rms_weight_spm=*/0, /*ring_norm=*/nullptr,
         /*allow_exact_qwen_residual_alias=*/true);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void rpu_launch_all_reduce_sum_residual_kernel(
@@ -1857,11 +1664,7 @@ void rpu_launch_wall_oss_mixed_ring_allreduce(
         ((M == 288 || M == 576) && N == 1280) || (M == 320 && N == 2048)
             || (M == 336 && N == 2048),
         "Wall-OSS mixed ring all-reduce supports only Vision (288/576,1280) or "
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "BF16 mixed prefill (320/336,2048); got M=",
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "RTC prefill (320/336,2048); got M=",
-#endif // RHINOFORGE_QWEN4_RUNTIME
         M, " N=", N);
     TORCH_CHECK(
         !residual_local_shard ||
@@ -2105,12 +1908,7 @@ void rpu_launch_wall_oss_mixed_ring_allreduce(
     TORCH_CHECK(
         kernel != nullptr,
         "Wall-OSS mixed ring all-reduce kernel is unavailable; install the "
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "current rhinoOpLib_current.ref or set RPU_KERNEL_LIB_PATH");
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "combined rhinoExpansionOpLib_current.ref or set "
-        "RPU_KERNEL_LIB_PATH_EXPANSION");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     kernel->reset_regs();
     kernel->set_regs(0, static_cast<uint16_t>(kCoreNum));
     kernel->set_regs(1, static_cast<uint16_t>(num_rounds));

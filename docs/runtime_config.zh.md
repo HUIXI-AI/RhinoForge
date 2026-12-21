@@ -566,7 +566,6 @@ heading 之后。
 | 变量 | 未设置时的默认值 | 接受值 | 作用 |
 |---|---|---|---|
 | `HALO_CHUNK_DIAG` | 未设置 | 未设置关闭；只要设置即开启 | 记录共享规划器的候选 SPM 占用和最终分块，每次规划读取。 |
-| `HALO_NODE_HIST` | 未设置 | 未设置关闭；只要设置即开启 | 提交批次前记录捕获的节点和算子数量，每批读取。 |
 | `HALO_PROFILE` | 0 | 仅字面值 `1` 开启 | 用 torch.profiler 记录 HALO forward，每次进入分析上下文读取。 |
 | `HALO_PROFILE_DIR` | output/halo_profile | 目录路径 | HALO_PROFILE 开启时，表格和 Chrome trace 的输出目录。 |
 | `QWEN3_5_VISION_DBG_Q` | 0 | `1` 或 `true` 开启 | 开启张量导出时捕获各层旋转后的 Q，首次使用读取。 |

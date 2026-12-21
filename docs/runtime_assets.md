@@ -1,11 +1,6 @@
 # External runtime assets
 
-Qwen4 has an explicit, separate build profile: `RHINOFORGE_BUILD_QWEN4=ON`.
-It uses the Qwen4 R45 SDK package with Launch 1.3 headers/libraries and the unified
-operator asset, and compiles its backend from public source. The package contains
-no prebuilt backend. See [Qwen4 build and execution](../examples/internal/qwen4/README.md).
-All other models keep the default Launch 1.2 package and dependency lock below;
-use separate build directories and processes for the two backends.
+This branch builds Qwen4 directly with Launch 1.3 and R45 operators. Use the branch SDK described in [Qwen4 build and execution](../examples/internal/qwen4/README.md), pinned by [runtime-dependencies.json](../release/runtime-dependencies.json). It contains no prebuilt backend. The remaining guide below documents the Launch 1.2 installation for `main`, not this branch.
 
 [简体中文](runtime_assets.zh.md) | English
 
@@ -22,7 +17,7 @@ commit `3dd1b410f5f46373997fef3dfbf9b67eecec6a84`, with CMake version `1.2.0` an
 ABI version `1`. Request the stable `RhinoForge-runtime-v1.2.0.tar.gz` and its
 `.tar.gz.sha256` from business@rhino.auto. Its Launch package directory is
 `rhino-launch-kernel-v1.2.0-linux-aarch64`; its main and DDR-expansion assets match
-[runtime-dependencies.json](../release/runtime-dependencies.json).
+[runtime-dependencies.json](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json).
 Each operator asset requires its adjacent `.ref.kernels` file.
 Historical candidates can have the same bundle filename: verify the checksum,
 `RELEASE.txt` and Launch commit. A directory named `v1.1.0-2-gbdc0dae` contains
@@ -108,7 +103,7 @@ runtime/
     lib/                       # shared libraries and cmake/rhino_launch/
 ```
 
-Compare `RELEASE.txt` with [the source dependency lock](../release/runtime-dependencies.json):
+Compare `RELEASE.txt` with [the source dependency lock](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json):
 Launch commit/version/ABI and both operator commits and SHA256 values must match.
 The supplied checksum validates receipt of a particular bundle; the dependency
 lock establishes whether that bundle belongs to this source. Remove conflicting
@@ -134,7 +129,7 @@ version or a claim that newer SDKs are compatible. The platform provider must
 confirm the matching OS/kernel/driver combination and any alternative SDK.
 The board SDK and **Rhino Launch 1.2.0** are different components; the Launch
 version and operator identities remain pinned by
-[runtime-dependencies.json](../release/runtime-dependencies.json).
+[runtime-dependencies.json](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json).
 
 The runtime package and public dependency environment bundle do **not** supply
 the board SDK, its user-space libraries, or the kernel driver. In particular,
@@ -209,7 +204,7 @@ An ordinary CPU-only import can succeed with the native backend unavailable;
 
 ## Operator roles and replacement
 
-The main and DDR-expansion roles are fixed. [runtime-dependencies.json](../release/runtime-dependencies.json) records their source commits and SHA256 identities. Source and installed-package entries use the same roles across models.
+The main and DDR-expansion roles are fixed. [runtime-dependencies.json](https://github.com/HUIXI-AI/RhinoForge/blob/main/release/runtime-dependencies.json) records their source commits and SHA256 identities. Source and installed-package entries use the same roles across models.
 
 `RPU_KERNEL_LIB_PATH` and `RPU_KERNEL_LIB_PATH_EXPANSION` may point to identical installed copies. Entries reject hash mismatches, swapped roles and conflicting inherited paths. GR00T configurations reject `example.expansion_ref`. Start a new process after replacing either asset.
 

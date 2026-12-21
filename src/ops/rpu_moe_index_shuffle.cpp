@@ -50,10 +50,8 @@ uint32_t kvsort_addr_v16(uint32_t address, const char* name) {
     return address / 32;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 enum class KvSortRoute { Generic, QsaTagged, QsaRaw };
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 void launch_moe_topk_by_kvsort_fp16_pass(
     uint32_t input_key_spm_addr,
     uint32_t input_value_spm_addr,
@@ -63,12 +61,8 @@ void launch_moe_topk_by_kvsort_fp16_pass(
     int64_t c,
     int64_t k,
     bool descending,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     int num_cores,
     KvSortRoute route = KvSortRoute::Generic) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    int num_cores) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(num_cores >= 1 && num_cores <= 8,
                 "moe_topk_by_kvsort: num_cores must be in [1,8], got ",
                 num_cores);
@@ -96,7 +90,6 @@ void launch_moe_topk_by_kvsort_fp16_pass(
                 "moe_topk_by_kvsort: slice count must fit u16, got ",
                 c_slice_count);
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const bool qsa_m1 = route != KvSortRoute::Generic;
     const bool valid_width = route == KvSortRoute::QsaTagged ? c == 2048
         : (c == 512 || c == 1024 || c == 2048 || c == 4096);
@@ -105,17 +98,10 @@ void launch_moe_topk_by_kvsort_fp16_pass(
     Kernel_t* kernel = qsa_m1
         ? RpuKernelGraph::active().get_kernel_reset("qwen4_qsa_top512_m1")
         : GET_KERNEL(KernelId::MOE_TOPK_BY_KVSORT_FP16);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    Kernel_t* kernel = GET_KERNEL(KernelId::MOE_TOPK_BY_KVSORT_FP16);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
         kernel != nullptr,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         "moe_topk_by_kvsort: ", qsa_m1 ? "qwen4_qsa_top512_m1" : "topk_by_kvsort_fp16",
         " is absent from the active oplib");
-#else // RHINOFORGE_QWEN4_RUNTIME
-        "moe_topk_by_kvsort: topk_by_kvsort_fp16 is absent from the active oplib");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     kernel->reset_regs();
     set_reg_u32(kernel, 0, kvsort_addr_v16(input_key_spm_addr, "input key"));
     set_reg_u32(kernel, 2,
@@ -170,7 +156,6 @@ void launch_moe_topk_by_kvsort_fp16_pass(
 }
 
 }  // namespace
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 void rpu_launch_qwen4_qsa_top512_m1_spm_kernel(
     uint32_t scores, uint32_t ids, uint32_t top, uint32_t selected) {
@@ -319,7 +304,6 @@ void rpu_launch_moe_kvsort_fp16_spm_kernel(
         cores.push_back(static_cast<uint8_t>(core));
     queue->enqueu_kernel(*kernel, {p.warps, 1, 1}, cores);
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 void rpu_launch_lingbot2_route_compact_e32_t51_tp64_spm_kernel(
     uint32_t mask_spm_addr, uint32_t expert_ids_spm_addr,

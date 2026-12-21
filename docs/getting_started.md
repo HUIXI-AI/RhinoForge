@@ -1,5 +1,7 @@
 # Install, run and develop RhinoForge
 
+> This delivery branch supports Qwen4 only. Follow the [Qwen4 guide](../examples/internal/qwen4/README.md); the general Launch 1.2 / Qwen3 installation below applies to `main`.
+
 [简体中文](getting_started.zh.md) | English
 
 Use this single guide and one `RHINOFORGE_ENV` for the first model run and later

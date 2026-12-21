@@ -1,50 +1,38 @@
-"""The Qwen4 build is explicit and cannot change the default Launch 1.2 build."""
+"""The delivery branch builds Qwen4 directly from one source tree."""
 from pathlib import Path
 import json
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_qwen4_build_is_opt_in_and_uses_public_source():
+def test_branch_build_uses_one_source_tree_and_launch_13():
     cmake = (ROOT / 'CMakeLists.txt').read_text()
-    assert 'option(RHINOFORGE_BUILD_QWEN4' in cmake
-    assert 'if(RHINOFORGE_BUILD_QWEN4)' in cmake
-    assert 'add_subdirectory(src/qwen4_runtime)' in cmake
-    qwen4 = (ROOT / 'src/qwen4_runtime/CMakeLists.txt').read_text()
-    assert 'find_package(rhino_launch 1.3.0 EXACT CONFIG REQUIRED)' in qwen4
-    assert 'git archive' not in qwen4
-    assert 'FetchContent' not in qwen4
-    assert 'configure_file(' not in qwen4
-    assert 'RHINOFORGE_QWEN4_RUNTIME=1' in qwen4
-    assert 'RHINOFORGE_QWEN4_RUNTIME' not in (ROOT / 'src/CMakeLists.txt').read_text()
-    assert '1.2.0' == json.loads((ROOT / 'release/runtime-dependencies.json').read_text())['launch_kernel']['version']
-    assert 'qwen4_decode_graph.cpp' not in (ROOT / 'src/CMakeLists.txt').read_text()
+    native = (ROOT / 'src/CMakeLists.txt').read_text()
+    assert not (ROOT / 'src/qwen4_runtime').exists()
+    assert 'RHINOFORGE_BUILD_QWEN4' not in cmake
+    assert 'add_subdirectory(src)' in cmake
+    assert 'find_package(rhino_launch 1.3.0 EXACT CONFIG REQUIRED)' in native
+    assert 'install(TARGETS rpu_backend' in cmake
+    assert 'configure_file(' not in native and 'FetchContent' not in native
+    lock = json.loads((ROOT / 'release/runtime-dependencies.json').read_text())
+    assert lock['profile'] == 'qwen4-r45'
+    assert lock['launch_kernel']['version'] == '1.3.0'
+    assert lock['op_abi_epoch'] == 3
+    assert set(lock['artifacts']) == {'rhino_ops_main'}
+    for source in (ROOT / 'src').rglob('*'):
+        if source.is_file():
+            assert 'RHINOFORGE_QWEN4_RUNTIME' not in source.read_text(), source
 
 
-def test_qwen4_source_manifest_has_no_external_inputs():
-    source_root = ROOT / 'src'
-    manifest = json.loads((source_root / 'qwen4_runtime/sources.json').read_text())
-    assert manifest['sources']
-    for destination, source in manifest['files'].items():
-        assert not Path(destination).is_absolute() and '..' not in Path(destination).parts
+def test_branch_source_list_is_explicit_and_local():
+    import re
+    cmake = (ROOT / 'src/CMakeLists.txt').read_text()
+    sources = re.findall(r'^    "([^"$]+\.cpp)"$', cmake, re.MULTILINE)
+    assert sources and len(sources) == len(set(sources))
+    assert any('qwen4' in name for name in sources)
+    for source in sources:
         assert not Path(source).is_absolute() and '..' not in Path(source).parts
-        assert (source_root / source).is_file(), source
-    for source in manifest['sources']:
-        assert source in manifest['files']
-    assert not any(p.startswith('fused/') for p in manifest['sources'])
-
-
-def test_qwen4_shares_common_implementations():
-    source_root = ROOT / 'src'
-    manifest = json.loads((source_root / 'qwen4_runtime/sources.json').read_text())
-    abi_tables = {
-        'core/rpu_graph_program_contracts.h',
-        'core/rpu_grouped_linear_tiling.h',
-        'ops/rpu_linear_tiling.h',
-    }
-    for destination, source in manifest['files'].items():
-        if (source_root / destination).is_file() and destination not in abi_tables:
-            assert source == destination, f'Common implementation duplicated: {destination}'
+        assert (ROOT / 'src' / source).is_file()
 
 
 def test_qwen4_runtime_rejects_other_adapters_without_importing_them(monkeypatch):
@@ -90,16 +78,5 @@ int main() {
 }
 ''')
     binary = tmp_path / 'manifest'
-    subprocess.run(['c++', '-std=c++17', '-DRHINOFORGE_QWEN4_RUNTIME=1', '-I', str(ROOT / 'src/qwen4_runtime/core'),
-                    '-I', str(ROOT / 'src/core'), str(source), '-o', str(binary)], check=True)
+    subprocess.run(['c++', '-std=c++17', '-I', str(ROOT / 'src/core'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-
-
-def test_mock_sources_select_only_the_qwen4_profile():
-    from qwen4_native import runtime_source
-    text = ('shared\n#if !defined(RHINOFORGE_QWEN4_RUNTIME)\nlegacy\n'
-            '#else // RHINOFORGE_QWEN4_RUNTIME\nqwen4\n'
-            '#endif // RHINOFORGE_QWEN4_RUNTIME\n#if EXISTING_FEATURE\n'
-            'existing\n#endif\n')
-    assert runtime_source(text, qwen4=True) == 'shared\nqwen4\n#if EXISTING_FEATURE\nexisting\n#endif\n'
-    assert runtime_source(text, qwen4=False) == 'shared\nlegacy\n#if EXISTING_FEATURE\nexisting\n#endif\n'

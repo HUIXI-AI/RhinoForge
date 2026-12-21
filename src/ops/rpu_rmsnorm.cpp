@@ -141,17 +141,9 @@ at::Tensor rpu_rmsnorm(const at::Tensor &input, c10::IntArrayRef normalized_shap
 
   // Validate input
   TORCH_CHECK(input.device().type() == at::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_rmsnorm: input must be on RPU device");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_rmsnorm: input must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(weight.device().type() == at::DeviceType::PrivateUse1,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
               "rpu_rmsnorm: weight must be on RPU device");
-#else // RHINOFORGE_QWEN4_RUNTIME
-              "rpu_rmsnorm: weight must be on device");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(input.scalar_type() == at::ScalarType::Half,
               "rpu_rmsnorm: only FP16 input is supported");
   TORCH_CHECK(weight.scalar_type() == at::ScalarType::Half,
@@ -455,16 +447,10 @@ void rpu_launch_rmsnorm_nogamma_spm_kernel(
 
 void rpu_launch_pi05_adarms_norm_shift_spm_kernel(
     uint32_t input_spm, uint32_t output_spm, uint32_t scale_spm,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     uint32_t shift_spm, int64_t rows, double eps, int cores, bool denoise_siblings) {
   TORCH_CHECK(rows >= 1 && rows <= 64 &&
                   (cores == 1 || cores == 4 || cores == 6 || cores == 8),
               "Pi0.5 norm-shift requires H1024, M1..64 and 1, 4, 6 or 8 cores");
-#else // RHINOFORGE_QWEN4_RUNTIME
-    uint32_t shift_spm, int64_t rows, double eps, int cores) {
-  TORCH_CHECK(rows >= 1 && rows <= 64 && (cores == 1 || cores == 8),
-              "Pi0.5 norm-shift requires H1024, M1..64 and 1 or 8 cores");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(std::isfinite(eps) && eps > 0 && eps <= 1.0,
               "Pi0.5 norm-shift requires finite eps in (0,1]");
   TORCH_CHECK(SPM_ALLOC.is_initialized(), "Pi0.5 norm-shift requires live SPM");
@@ -488,7 +474,6 @@ void rpu_launch_pi05_adarms_norm_shift_spm_kernel(
                   disjoint(output_spm, matrix_bytes, scale_spm, row_bytes) &&
                   disjoint(output_spm, matrix_bytes, shift_spm, row_bytes),
               "Pi0.5 norm-shift rejects partial output alias or parameter overwrite");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   // An owner that admits them takes a sibling when the expansion REF provides
   // it, with the same register image and the same output bytes. At exact M50
   // the warp8 payload's eight blocks cover row = block + 8k with scale/shift
@@ -503,9 +488,6 @@ void rpu_launch_pi05_adarms_norm_shift_spm_kernel(
   auto* kernel = GET_KERNEL(warp8 ? KernelId::PI05_ADARMS_NORM_SHIFT_H1024_M50_WARP8
       : row_pair ? KernelId::PI05_ADARMS_NORM_SHIFT_H1024_ROW_PAIR
                  : KernelId::PI05_ADARMS_NORM_SHIFT_H1024);
-#else // RHINOFORGE_QWEN4_RUNTIME
-  auto* kernel = GET_KERNEL(KernelId::PI05_ADARMS_NORM_SHIFT_H1024);
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(kernel, "Pi0.5 norm-shift expansion kernel is unavailable");
   kernel->reset_regs();
   kernel->set_regs(0, uint16_t(1024));
@@ -518,78 +500,13 @@ void rpu_launch_pi05_adarms_norm_shift_spm_kernel(
     kernel->set_regs(entry.first + 1, uint16_t(entry.second >> 16));
   }
   kernel->set_regs(10, half_to_u16(c10::Half(eps)));
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   if (row_pair) kernel->set_regs(14, uint16_t(rows));
   const uint16_t grid = warp8 ? 8 : row_pair ? uint16_t((rows + 1) / 2) : uint16_t(rows);
-#endif // RHINOFORGE_QWEN4_RUNTIME
   auto* queue = GET_QUEUE(cores);
   queue->set_broadcast_mode(true);
   std::vector<uint8_t> core_ids;
   for (int core = 0; core < cores; ++core) core_ids.push_back(core);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   queue->enqueu_kernel(*kernel, {grid, 1, 1}, core_ids);
-#else // RHINOFORGE_QWEN4_RUNTIME
-  queue->enqueu_kernel(*kernel, {uint16_t(rows), 1, 1}, core_ids);
-}
-
-// One M32 parent launch, with per-row clean/noisy parameter selection only.
-void rpu_launch_g05_rtc_adarms_norm_shift_spm_kernel(
-    uint32_t input_spm, uint32_t output_spm, uint32_t clean_scale_spm,
-    uint32_t clean_shift_spm, uint32_t noisy_scale_spm, uint32_t noisy_shift_spm,
-    int64_t clean_rows, double eps, int cores) {
-  constexpr int64_t rows = 32;
-  TORCH_CHECK(clean_rows >= 0 && clean_rows <= rows && cores == 8,
-              "G05 RTC norm-shift requires M32/H1024, clean rows in [0,32] and 8 cores");
-  TORCH_CHECK(std::isfinite(eps) && eps > 0 && eps <= 1.0,
-              "G05 RTC norm-shift requires finite eps in (0,1]");
-  TORCH_CHECK(SPM_ALLOC.is_initialized(), "G05 RTC norm-shift requires live SPM");
-  constexpr uint64_t row_bytes = 1024 * sizeof(c10::Half);
-  const uint64_t matrix_bytes = rows * row_bytes;
-  const uint64_t base = SPM_ALLOC.addr(0, 0);
-  auto checked_range = [base](uint32_t address, uint64_t bytes) {
-    return address % 256 == 0 && address >= base &&
-        uint64_t(address) - base + bytes <= SpmAllocator::SPM_USABLE;
-  };
-  TORCH_CHECK(checked_range(input_spm, matrix_bytes) &&
-                  checked_range(output_spm, matrix_bytes) &&
-                  checked_range(clean_scale_spm, row_bytes) &&
-                  checked_range(clean_shift_spm, row_bytes) &&
-                  checked_range(noisy_scale_spm, row_bytes) &&
-                  checked_range(noisy_shift_spm, row_bytes),
-              "G05 RTC norm-shift requires complete aligned absolute SPM operands");
-  auto disjoint = [](uint32_t a, uint64_t as, uint32_t b, uint64_t bs) {
-    return uint64_t(a) + as <= b || uint64_t(b) + bs <= a;
-  };
-  TORCH_CHECK((input_spm == output_spm ||
-                   disjoint(input_spm, matrix_bytes, output_spm, matrix_bytes)) &&
-                  disjoint(output_spm, matrix_bytes, clean_scale_spm, row_bytes) &&
-                  disjoint(output_spm, matrix_bytes, clean_shift_spm, row_bytes) &&
-                  disjoint(output_spm, matrix_bytes, noisy_scale_spm, row_bytes) &&
-                  disjoint(output_spm, matrix_bytes, noisy_shift_spm, row_bytes),
-              "G05 RTC norm-shift rejects partial output alias or parameter overwrite");
-  TORCH_CHECK(KernelCache::instance().has_loaded(KernelId::G05_RTC_ADARMS_NORM_SHIFT_M32H1024),
-              "G05 RTC norm-shift optional payload is unavailable");
-  auto* kernel = GET_KERNEL(KernelId::G05_RTC_ADARMS_NORM_SHIFT_M32H1024);
-  TORCH_CHECK(kernel, "G05 RTC norm-shift expansion kernel is unavailable");
-  kernel->reset_regs();
-  kernel->set_regs(0, uint16_t(1024));
-  kernel->set_regs(1, half_to_u16(c10::Half(1.0f / 1024)));
-  kernel->set_regs(2, uint16_t(row_bytes));
-  kernel->set_regs(3, uint16_t(0));
-  for (auto entry : {std::pair<uint32_t, uint32_t>{4, input_spm},
-                     {6, output_spm}, {8, clean_scale_spm}, {12, clean_shift_spm},
-                     {14, noisy_scale_spm}, {16, noisy_shift_spm}}) {
-    kernel->set_regs(entry.first, uint16_t(entry.second & 0xffff));
-    kernel->set_regs(entry.first + 1, uint16_t(entry.second >> 16));
-  }
-  kernel->set_regs(10, half_to_u16(c10::Half(eps)));
-  kernel->set_regs(18, uint16_t(clean_rows));
-  auto* queue = GET_QUEUE(cores);
-  queue->set_broadcast_mode(true);
-  std::vector<uint8_t> core_ids;
-  for (int core = 0; core < cores; ++core) core_ids.push_back(core);
-  queue->enqueu_kernel(*kernel, {uint16_t(rows), 1, 1}, core_ids);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // The existing Pi0.5 payload is parameterized by width. The independently
@@ -648,15 +565,10 @@ void rpu_launch_lingbot2_adarms_norm_shift_h768_spm_kernel(
 void rpu_launch_rhinovla_newton_norm_shift_spm_kernel(
     uint32_t input_spm, uint32_t output_spm, uint32_t scale_spm,
     uint32_t shift_spm, int64_t rows, double eps, int cores) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   // Broadcast: every listed core normalizes all rows of its own replica, so
   // the 4/6-core expert residual uses the same payload on its budget.
   TORCH_CHECK(rows >= 1 && rows <= 64 && cores >= 1 && cores <= 8,
               "RhinoVLA Newton norm-shift requires H1024, M1..64 and 1..8 cores");
-#else // RHINOFORGE_QWEN4_RUNTIME
-  TORCH_CHECK(rows >= 1 && rows <= 64 && (cores == 1 || cores == 8),
-              "RhinoVLA Newton norm-shift requires H1024, M1..64 and 1 or 8 cores");
-#endif // RHINOFORGE_QWEN4_RUNTIME
   TORCH_CHECK(std::isfinite(eps) && eps > 0 && eps <= 1.0,
               "RhinoVLA Newton norm-shift requires finite eps in (0,1]");
   TORCH_CHECK(SPM_ALLOC.is_initialized(), "RhinoVLA Newton norm-shift requires live SPM");
@@ -700,7 +612,6 @@ void rpu_launch_rhinovla_newton_norm_shift_spm_kernel(
   queue->enqueu_kernel(*kernel, {uint16_t(rows), 1, 1}, core_ids);
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 void rpu_launch_rmsnorm_bf16in_fp16out_spm_kernel(
     uint32_t input_spm_addr,
     uint32_t output_spm_addr,
@@ -769,14 +680,6 @@ void rpu_launch_rmsnorm_bf16in_fp16out_spm_kernel(
 //   reg2      : <0 表示用默认 `C*dwidth`
 //   reg3      : 基版恒为 0（"reserved"）；v16/v32 是否用它正是要查的
 // =============================================================================
-#else // RHINOFORGE_QWEN4_RUNTIME
-// rpu_rmsnorm_spm_test is a conformance-only register-contract probe.
-// Production models do not call it. Parameters are forwarded directly:
-//   kernel_sel: 0 = base, 16 = V16, 32 = V32.
-//   grid_x <= 0 uses M.
-//   reg2 < 0 uses C*dwidth.
-//   reg3 is reserved for BASE and explicit for the vector variants.
-#endif // RHINOFORGE_QWEN4_RUNTIME
 at::Tensor rpu_rmsnorm_spm_test(const at::Tensor& input,
                                 const at::Tensor& weight,
                                 double eps,
@@ -862,59 +765,3 @@ at::Tensor rpu_rmsnorm_spm_test(const at::Tensor& input,
   SPM_ALLOC.reset_temporary();
   return out;
 }
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-
-
-void rpu_launch_rmsnorm_bf16in_fp16out_spm_kernel(
-    uint32_t input_spm_addr,
-    uint32_t output_spm_addr,
-    uint32_t weight_spm_addr,
-    int64_t M,
-    int64_t C,
-    double eps,
-    RpuMixedRmsNormSpmRoute route)
-{
-  const RpuMixedRmsNormSpmRoute expected =
-      rpu_resolve_mixed_rmsnorm_spm_route(M, C);
-  TORCH_CHECK(
-      route == expected,
-      "Wall-OSS mixed RMSNorm route does not match its certified shape; got ",
-      static_cast<int64_t>(route), " expected ",
-      static_cast<int64_t>(expected));
-
-  const c10::Half c_reciprocal = static_cast<c10::Half>(1.0f / C);
-  const c10::Half eps_half = static_cast<c10::Half>(eps);
-  const uint32_t blk_stride =
-      static_cast<uint32_t>(C * static_cast<int64_t>(sizeof(c10::Half)));
-
-  Kernel_t* kernel = route == RpuMixedRmsNormSpmRoute::V16
-      ? GET_KERNEL(std::string("llama_rms_norm_bf16in_fp16out_v16"))
-      : GET_KERNEL(KernelId::RMS_NORM_BF16IN_FP16OUT_V32);
-  TORCH_CHECK(
-      kernel != nullptr,
-      "Wall-OSS mixed RMSNorm kernel is unavailable; install the combined "
-      "rhinoExpansionOpLib_current.ref or set RPU_KERNEL_LIB_PATH_EXPANSION");
-  kernel->reset_regs();
-  kernel->set_regs(0, static_cast<uint16_t>(C));
-  kernel->set_regs(1, half_to_u16(c_reciprocal));
-  kernel->set_regs(2, static_cast<uint16_t>(blk_stride));
-  kernel->set_regs(3, static_cast<uint16_t>(M / 8));  // rows per core/warp
-  kernel->set_regs(4, static_cast<uint16_t>(input_spm_addr & 0xFFFF));
-  kernel->set_regs(5, static_cast<uint16_t>(input_spm_addr >> 16));
-  kernel->set_regs(6, static_cast<uint16_t>(output_spm_addr & 0xFFFF));
-  kernel->set_regs(7, static_cast<uint16_t>(output_spm_addr >> 16));
-  kernel->set_regs(8, static_cast<uint16_t>(weight_spm_addr & 0xFFFF));
-  kernel->set_regs(9, static_cast<uint16_t>(weight_spm_addr >> 16));
-  kernel->set_regs(10, half_to_u16(eps_half));
-  kernel->set_regs(64, static_cast<uint16_t>(8));
-  kernel->set_regs(65, static_cast<uint16_t>(1));
-  kernel->set_regs(66, static_cast<uint16_t>(1));
-
-  auto* queue = GET_QUEUE(UNIFIED_NUM_CORES);
-  queue->set_broadcast_mode(true);
-  queue->enqueu_kernel(
-      *kernel, {static_cast<uint16_t>(8), static_cast<uint16_t>(1),
-                static_cast<uint16_t>(1)},
-      {0, 1, 2, 3, 4, 5, 6, 7});
-}
-#endif // RHINOFORGE_QWEN4_RUNTIME

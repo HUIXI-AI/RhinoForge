@@ -1,245 +1,125 @@
-cmake_minimum_required(VERSION 3.18)
-project(rpu_backend LANGUAGES CXX)
+# Qwen4 delivery branch: one Launch 1.3 / R45 target.
+find_package(rhino_launch 1.3.0 EXACT CONFIG REQUIRED)
+if(NOT RHINO_LAUNCH_RELEASE_VERSION STREQUAL "1.3.0" OR
+   NOT RHINO_LAUNCH_ABI_VERSION STREQUAL "1")
+    message(FATAL_ERROR "Qwen4 requires the matching Launch 1.3.0 / ABI 1 SDK")
+endif()
+find_package(OpenMP REQUIRED COMPONENTS CXX)
+set(qwen4_lock "${CMAKE_SOURCE_DIR}/release/runtime-dependencies.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${qwen4_lock}")
+file(READ "${qwen4_lock}" qwen4_dependencies)
+get_filename_component(qwen4_sdk "${rhino_launch_DIR}/../../.." REALPATH)
+string(JSON expected_launch GET "${qwen4_dependencies}" launch_kernel sha256)
+string(JSON expected_ops GET "${qwen4_dependencies}" artifacts rhino_ops_main sha256)
+string(JSON expected_sidecar GET "${qwen4_dependencies}" artifacts rhino_ops_main sidecar_sha256)
+file(SHA256 "${qwen4_sdk}/lib/librhino_launch.so.1.3.0" actual_launch)
+file(SHA256 "${qwen4_sdk}/ops/rhinoOpLib_current.ref" actual_ops)
+file(SHA256 "${qwen4_sdk}/ops/rhinoOpLib_current.ref.kernels" actual_sidecar)
+if(NOT actual_launch STREQUAL expected_launch OR NOT actual_ops STREQUAL expected_ops OR
+   NOT actual_sidecar STREQUAL expected_sidecar)
+    message(FATAL_ERROR "Qwen4 SDK components do not match runtime-dependencies.json")
+endif()
+rhinoforge_generate_runtime_identity("${CMAKE_CURRENT_BINARY_DIR}/generated")
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-# Keep production source membership explicit.
-set(RPU_CORE_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/fused_model_base.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/fmb_three_stage_chunk_plan.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_backend.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_caching_allocator.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_runtime_extras.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_runtime_state.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_spm_allocator.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/rpu_spm_pipeline.cpp"
+set(qwen4_sources
+    "core/fused_model_base.cpp"
+    "core/fmb_three_stage_chunk_plan.cpp"
+    "core/rpu_backend.cpp"
+    "core/rpu_caching_allocator.cpp"
+    "core/rpu_runtime_extras.cpp"
+    "core/rpu_runtime_state.cpp"
+    "core/rpu_spm_allocator.cpp"
+    "core/rpu_spm_pipeline.cpp"
+    "graph/graph_infra.cpp"
+    "graph/graph_register_census.cpp"
+    "graph/graph_runtime.cpp"
+    "graph/graph_runtime_capture.cpp"
+    "graph/graph_runtime_child.cpp"
+    "graph/graph_runtime_dump.cpp"
+    "graph/graph_runtime_execute.cpp"
+    "graph/graph_cpu_fallback_stub.cpp"
+    "graph/graph_pybind.cpp"
+    "graph/custom_cpu_fallback_dispatch.cpp"
+    "graph/graph_spm_reset_guard.cpp"
+    "graph/graph_async_end.cpp"
+    "ops/rpu_argmax.cpp"
+    "ops/rpu_bmm.cpp"
+    "ops/rpu_cast.cpp"
+    "ops/rpu_concat.cpp"
+    "ops/rpu_conv2d.cpp"
+    "ops/rpu_eltwise_binary.cpp"
+    "ops/rpu_eltwise_unary.cpp"
+    "ops/rpu_embedding.cpp"
+    "ops/rpu_im2col.cpp"
+    "ops/rpu_layernorm.cpp"
+    "ops/rpu_linear.cpp"
+    "ops/rpu_linear_gemv.cpp"
+    "ops/rpu_kvinsert_segment_plan.cpp"
+    "ops/rpu_llama_kvcache.cpp"
+    "ops/rpu_memcpy.cpp"
+    "ops/rpu_moe_select.cpp"
+    "ops/rpu_mrope.cpp"
+    "ops/rpu_partial_mrope.cpp"
+    "ops/rpu_l2norm.cpp"
+    "ops/rpu_cumsum.cpp"
+    "ops/rpu_unit_tril_inv.cpp"
+    "ops/rpu_fla_conv1d.cpp"
+    "ops/rpu_tile.cpp"
+    "ops/rpu_slice.cpp"
+    "ops/rpu_permute.cpp"
+    "ops/rpu_gdn_recurrent.cpp"
+    "ops/rpu_gather.cpp"
+    "ops/rpu_grouped_parallel_linear.cpp"
+    "ops/rpu_moe_gather_mul.cpp"
+    "ops/rpu_moe_index_shuffle.cpp"
+    "ops/rpu_moe_topk_prob_norm.cpp"
+    "ops/qwen4_decode_graph.cpp"
+    "ops/qwen4_gdn_cpu.cpp"
+    "ops/qwen4_hc_fused.cpp"
+    "ops/qwen4_grouped_experts.cpp"
+    "ops/qwen4_host_projections.cpp"
+    "ops/qwen4_ple_rows.cpp"
+    "ops/qwen4_native_session.cpp"
+    "ops/rpu_qwen3_5_gdn_fused.cpp"
+    "ops/rpu_pad.cpp"
+    "ops/rpu_reduce.cpp"
+    "ops/rpu_rmsnorm.cpp"
+    "ops/rpu_rope.cpp"
+    "ops/rpu_rope_2d.cpp"
+    "ops/rpu_fast_pos_embed.cpp"
+    "ops/rpu_all_gather.cpp"
+    "ops/rpu_sdpa.cpp"
+    "ops/rpu_sdpa_dispatch.cpp"
+    "ops/rpu_sdpa_vctxlen.cpp"
+    "ops/rpu_scatternd_add.cpp"
+    "ops/rpu_sdpa_minibatch.cpp"
+    "ops/rpu_softmax.cpp"
+    "ops/rpu_transpose.cpp"
+    "ops/rpu_forge.cpp"
+    "core/rpu_projection_kernel_policy.cpp"
 )
 
-set(RPU_FUSED_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3_5_moe_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3_5_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_gemma_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_gemma4_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_adarms_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_rhino_vla_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_pi05_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_pi05_denoise_step_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_wall_oss_action_step_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_lingbot_v2_moe_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_hyvla_vlm_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_hyvla_expert_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_siglip_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_hyvit2_vision_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3vl_vision_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3vl_decode_replay.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3_5_vision_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen25vl_vision_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_dinov3_vision_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_gr00t_dit_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_gr00t_vl_encoder_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_navdp_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_gemma2_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_gr00t_spm_z2.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_halo_action_expert_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_halo_image_flow_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_internvla_nextdit_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_lingbot_denoise_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3_5_spm_z2.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3vl_multiview_spm_z2.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwen3vl_pooler_spm_z1.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_qwenpi05_model.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused/rpu_wall_oss_spm_z1.cpp"
-)
-
-set(RPU_GRAPH_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_infra.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_register_census.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_runtime.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_runtime_capture.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_runtime_child.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_runtime_execute.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_runtime_dump.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_cpu_fallback_stub.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_pybind.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/custom_cpu_fallback_dispatch.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/graph/graph_spm_reset_guard.cpp"
-)
-
-set(RPU_OPS_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_gather.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_grouped_parallel_linear.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_moe_gather_mul.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_moe_index_shuffle.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_moe_topk_prob_norm.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_scatternd_add.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_argmax.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_bmm.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_cast.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_concat.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_conv2d.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_eltwise_binary.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_eltwise_unary.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_embedding.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_im2col.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_layernorm.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_linear.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_llama_kvcache.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_hyvla_merger.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_memcpy.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_moe_select.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_mrope.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_partial_mrope.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_l2norm.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_cumsum.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_unit_tril_inv.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_fla_conv1d.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_tile.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_slice.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_permute.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_gdn_recurrent.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_gr00t_adaln.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pad.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_reduce.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pi05_down_pair.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pi05_owner_norm.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pi05_prefill_pair.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pi05_producer_chain.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pi05_q_rope.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_pi05_vision_fc.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_rmsnorm.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_rope.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_rope_2d.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_all_gather.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa_dispatch.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa_vctxlen.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_sdpa_minibatch.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_softmax.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_transpose.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_fast_pos_embed.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_kvinsert_segment_plan.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_linear_gemv.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_qwen3_5_gdn_fused.cpp"
-)
-
-add_library(rpu_backend SHARED
-    ${RPU_CORE_SOURCES}
-    ${RPU_FUSED_SOURCES}
-    ${RPU_OPS_SOURCES}
-    ${RPU_GRAPH_SOURCES}
-)
-
-target_link_libraries(rpu_backend PRIVATE ${TORCH_LIBRARIES} ${CMAKE_DL_LIBS})
+add_library(rpu_backend SHARED ${qwen4_sources})
+target_compile_definitions(rpu_backend PRIVATE
+    RPU_PUBLIC_RELEASE_BUILD=1)
 target_include_directories(rpu_backend PRIVATE
-    ${TORCH_INCLUDE_DIRS}
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/core
-    ${CMAKE_CURRENT_SOURCE_DIR}/fused
-    ${CMAKE_CURRENT_SOURCE_DIR}/ops
-    ${CMAKE_CURRENT_SOURCE_DIR}/graph
-)
-
-target_link_libraries(rpu_backend
-    PRIVATE
-    rhino_launch::rhino_launch
-    rpu_api
-    Hxil
-)
-
-set_target_properties(rpu_backend PROPERTIES
-    PREFIX ""
-    SUFFIX ".so"
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN YES
-)
-
-if(RHINOFORGE_BUILD_HOST_TESTS)
-    set(RHINOFORGE_TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tests")
-    get_target_property(RHINOFORGE_LAUNCH_HEADERS
-        rhino_launch::rhino_launch INTERFACE_INCLUDE_DIRECTORIES)
-
-    add_executable(test_fmb_three_stage_chunk_plan
-        ${RHINOFORGE_TEST_DIR}/test_fmb_three_stage_chunk_plan.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/core/fmb_three_stage_chunk_plan.cpp)
-    add_executable(test_kvinsert_segment_plan
-        ${RHINOFORGE_TEST_DIR}/test_kvinsert_segment_plan.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/ops/rpu_kvinsert_segment_plan.cpp)
-    add_executable(test_rmsnorm_route
-        ${RHINOFORGE_TEST_DIR}/test_rmsnorm_route.cpp)
-    foreach(host_test IN ITEMS test_fmb_three_stage_chunk_plan
-            test_kvinsert_segment_plan test_rmsnorm_route)
-        target_include_directories(${host_test} PRIVATE
-            ${TORCH_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/core ${CMAKE_CURRENT_SOURCE_DIR}/ops
-            ${RHINOFORGE_LAUNCH_HEADERS})
-        target_link_libraries(${host_test} PRIVATE ${TORCH_LIBRARIES})
-    endforeach()
-
-    add_executable(test_pi05_execution_topology
-        ${RHINOFORGE_TEST_DIR}/test_pi05_execution_topology.cpp)
-    target_include_directories(test_pi05_execution_topology PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/core)
-    add_executable(test_lingbot_v2_moe_select
-        ${RHINOFORGE_TEST_DIR}/test_lingbot_v2_moe_select.cpp)
-    target_include_directories(test_lingbot_v2_moe_select PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/fused)
-    foreach(host_test IN ITEMS test_fmb_three_stage_chunk_plan
-            test_kvinsert_segment_plan test_rmsnorm_route
-            test_pi05_execution_topology test_lingbot_v2_moe_select)
-        target_compile_options(${host_test} PRIVATE -UNDEBUG)
-        set_target_properties(${host_test} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-        add_test(NAME ${host_test} COMMAND ${host_test})
-    endforeach()
-
-    add_library(test_lingbot_v2_moe_cos_sin_offset_static OBJECT
-        ${RHINOFORGE_TEST_DIR}/test_lingbot_v2_moe_cos_sin_offset_static.cpp)
-    target_compile_options(test_lingbot_v2_moe_cos_sin_offset_static PRIVATE -UNDEBUG)
-    target_include_directories(test_lingbot_v2_moe_cos_sin_offset_static PRIVATE
-        ${TORCH_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/core ${CMAKE_CURRENT_SOURCE_DIR}/fused
-        ${CMAKE_CURRENT_SOURCE_DIR}/ops ${CMAKE_CURRENT_SOURCE_DIR}/graph
-        ${RHINOFORGE_LAUNCH_HEADERS})
-endif()
-
-if(RHINOFORGE_BUILD_DEVICE_TESTS)
-    # The installed extension hides native symbols. Link tests from the same
-    # implementation sources without changing the published extension's ABI.
-    add_library(rhinoforge_device_test_backend STATIC EXCLUDE_FROM_ALL
-        ${RPU_CORE_SOURCES} ${RPU_FUSED_SOURCES}
-        ${RPU_OPS_SOURCES} ${RPU_GRAPH_SOURCES})
-    target_include_directories(rhinoforge_device_test_backend PRIVATE
-        ${TORCH_INCLUDE_DIRS} ${Python3_INCLUDE_DIRS}
-        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/core
-        ${CMAKE_CURRENT_SOURCE_DIR}/fused ${CMAKE_CURRENT_SOURCE_DIR}/ops
-        ${CMAKE_CURRENT_SOURCE_DIR}/graph ${CMAKE_BINARY_DIR}/generated)
-    target_link_libraries(rhinoforge_device_test_backend PUBLIC
-        ${TORCH_LIBRARIES} torch_python rhino_launch::rhino_launch
-        rpu_api Hxil ${CMAKE_DL_LIBS} Python3::Python)
-    set(RHINOFORGE_DEVICE_TESTS
-        test_buffer_scope_contract
-        test_graph_ddr_pingpong
-        test_graph_multi_group
-        test_graph_ops_canary
-        test_graph_replay_dma_ordering
-        test_graph_two_phase_capture
-        test_spm_pipeline_contract)
-    foreach(device_test IN LISTS RHINOFORGE_DEVICE_TESTS)
-        add_executable(${device_test} EXCLUDE_FROM_ALL
-            ${CMAKE_CURRENT_SOURCE_DIR}/../tests/${device_test}.cpp)
-        target_compile_options(${device_test} PRIVATE -UNDEBUG)
-        target_include_directories(${device_test} PRIVATE
-            ${TORCH_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/core ${CMAKE_CURRENT_SOURCE_DIR}/fused
-            ${CMAKE_CURRENT_SOURCE_DIR}/ops ${CMAKE_CURRENT_SOURCE_DIR}/graph
-            ${CMAKE_BINARY_DIR}/generated)
-        target_link_libraries(${device_test} PRIVATE
-            "-Wl,--whole-archive" rhinoforge_device_test_backend
-            "-Wl,--no-whole-archive")
-        set_target_properties(${device_test} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-    endforeach()
-    add_custom_target(rhino_device_tests DEPENDS ${RHINOFORGE_DEVICE_TESTS})
-endif()
+    ${TORCH_INCLUDE_DIRS} ${Python3_INCLUDE_DIRS}
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/src/core"
+    "${CMAKE_SOURCE_DIR}/src/ops" "${CMAKE_SOURCE_DIR}/src/graph"
+    "${CMAKE_SOURCE_DIR}/src/fused")
+execute_process(COMMAND ${Python3_EXECUTABLE} -c
+    "import pathlib,torch; print(pathlib.Path(torch.__file__).parent / 'lib')"
+    OUTPUT_VARIABLE qwen4_torch_lib OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+find_library(qwen4_torch_python NAMES torch_python PATHS "${qwen4_torch_lib}" NO_DEFAULT_PATH REQUIRED)
+target_link_libraries(rpu_backend PRIVATE
+    ${TORCH_LIBRARIES} ${qwen4_torch_python} Python3::Python
+    rhino_launch::rhino_launch OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} rpu_api Hxil)
+target_link_options(rpu_backend PRIVATE "-Wl,--no-undefined")
+target_compile_options(rpu_backend PRIVATE
+    "-ffile-prefix-map=${qwen4_torch_lib}/..=torch"
+    "-fmacro-prefix-map=${qwen4_torch_lib}/..=torch")
+set_target_properties(rpu_backend PROPERTIES PREFIX "" SUFFIX ".so"
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/rpu_backend")

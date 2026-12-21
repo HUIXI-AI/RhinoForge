@@ -16,14 +16,10 @@
 #include "rhino_launch_kernel.h"
 #include "rhino_launch_queue.h"
 #include "rpu_dma_endpoint.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_oplib_certified_sha.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_oplib_snapshot.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_linear_tiling.h"
 #include "rpu_pi_wall_tiling.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 // =============================================================================
 // Kernel ID 枚举 - 用于 O(1) 数组索引访问
@@ -131,66 +127,16 @@ enum class KernelId : uint16_t {
     REDUCE_SUM_NON_LAST_DIM_OUT_SEG,
     CUMSUM,
     UNIT_TRIL_INV,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Explicit high-accuracy unary formulas.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PL_AT_W8A16_M288N128,
-    PL_AT_W8A16_M320N112,
-    PL_AT_W8A16_M352N96,
-    PL_AT_W8A16_M400N80,
-    PL_AT_W8A16_M448N64,
-    PL_AT_W8A16_M512N48,
-    PL_AT_W8A16_M592N32,
-    PL_AT_FP16_M320N128,
-    PL_AT_FP16_M352N112,
-    PL_AT_FP16_M384N96,
-    PL_AT_FP16_M432N80,
-    PL_AT_FP16_M480N64,
-    PL_AT_FP16_M528N48,
-    PL_AT_FP16_M608N32,
-    PL_AT_INT4_PGRP_M304N128,
-    PL_AT_INT4_PGRP_M336N112,
-    PL_AT_INT4_PGRP_M368N96,
-    PL_AT_INT4_PGRP_M416N80,
-    PL_AT_INT4_PGRP_M464N64,
-    PL_AT_INT4_PGRP_M512N48,
-    PL_AT_INT4_PGRP_M592N32,
-    PL_AT_W8A16_ACC32_M192N128,
-    PL_AT_W8A16_ACC32_M208N112,
-    PL_AT_W8A16_ACC32_M240N96,
-    PL_AT_W8A16_ACC32_M288N80,
-    PL_AT_W8A16_ACC32_M336N64,
-    PL_AT_W8A16_ACC32_M400N48,
-    PL_AT_W8A16_ACC32_M496N32,
-    PL_AT_FP16_ACC32_M208N128,
-    PL_AT_FP16_ACC32_M240N112,
-    PL_AT_FP16_ACC32_M272N96,
-    PL_AT_FP16_ACC32_M304N80,
-    PL_AT_FP16_ACC32_M352N64,
-    PL_AT_FP16_ACC32_M416N48,
-    PL_AT_FP16_ACC32_M496N32,
-    PL_AT_INT4_PGRP_ACC32_M208N128,
-    PL_AT_INT4_PGRP_ACC32_M224N112,
-    PL_AT_INT4_PGRP_ACC32_M256N96,
-    PL_AT_INT4_PGRP_ACC32_M304N80,
-    PL_AT_INT4_PGRP_ACC32_M352N64,
-    PL_AT_INT4_PGRP_ACC32_M400N48,
-    PL_AT_INT4_PGRP_ACC32_M496N32,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     UNARY_GELU_TANH_SPM,
     UNARY_GELU_ERF_SPM,
     UNARY_GELU_ERF_ULTRA_SPM,
     UNARY_SOFTPLUS_SPM,
     LLM_ALL_REDUCE_RESIDUAL_RING_PACED,
     LLM_ALL_REDUCE_RESIDUAL_RING_NOPACE,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Wall-OSS BF16 mixed-precision path. These kernels live in the expansion
     // ref and are optional unless that path is enabled. Keep them at the end
     // so existing KernelId values stay stable.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PL_ACC32_OUT_BF16_M416N48,
-    PL_ACC32_OUT_BF16_M496N32,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     LLM_ALL_REDUCE_BF16_PARTIAL_FP16_RESIDUAL,
     LLM_ALL_REDUCE_BF16_PARTIAL_FP16_RESIDUAL_NOPACE,
     LLM_ALL_REDUCE_FP16_PARTIAL_BF16_RESIDUAL,
@@ -205,7 +151,6 @@ enum class KernelId : uint16_t {
     RMS_NORM_SPM_NEWTON_V16,
     RMS_NORM_SPM_NEWTON_V32,
     MROPE_SPM_TBL,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall P640/C320 W8A16 QKV. The optional expansion symbol keeps
     // independently swizzled Q/K/V DDR bases and writes unified-head SPM.
     // Exact Wall Vision 3x576 W8A16 QKV, packed as M1728/H1280.
@@ -214,21 +159,10 @@ enum class KernelId : uint16_t {
     // Exact Wall Action H20 W8A16 gate+up dual-base projection.
     // Exact Wall Prefill M320/M640 gate+up+SwiGLU with bounded tile scratch.
     // Exact Wall P640/C320 attention ring + compact residual + post RMSNorm.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_QKV_W8A16_MULTIBASE_M448N64,
-    WALL_VISION_QKV_W8A16_MULTIBASE_M400N80,
-    WALL_ACTION_QKV_W8A16_MULTIBASE_M592N32,
-    WALL_ACTION_GATE_UP_W8A16_MULTIBASE_M592N32,
-    WALL_PREFILL_GATE_UP_SWIGLU_W8A16_M320N112,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_RING_POSTNORM_FP16_PARTIAL_BF16_RESIDUAL_M320N2048,
     WALL_RING_POSTNORM_FP16_PARTIAL_BF16_RESIDUAL_LOCAL_INOUT_M320N2048,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall Vision M576 gate+up+SwiGLU with per-projection bias.
     // Exact Wall Vision M576 down ring + compact raw carry + next RMSNorm.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_VISION_GATE_UP_SWIGLU_W8A16_M352N96,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_DOWN_POSTNORM_M576_FP16_PARTIAL_FP16_RESIDUAL,
     WALL_DOWN_POSTNORM_M576_BF16_PARTIAL_FP16_RESIDUAL,
     WALL_DOWN_POSTNORM_M576_FP16_PARTIAL_BF16_RESIDUAL,
@@ -236,7 +170,6 @@ enum class KernelId : uint16_t {
     WALL_RING_POSTNORM_M576_FP16_PARTIAL_FP16_RESIDUAL_LOCAL_INOUT,
     WALL_RING_POSTNORM_M576_BF16_PARTIAL_FP16_RESIDUAL_LOCAL_INOUT,
     WALL_RING_POSTNORM_M576_FP16_PARTIAL_BF16_RESIDUAL_LOCAL_INOUT,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall P640 packed QKV with one N64 weight load for two M320 halves.
     // Exact Wall P640 Down with one N64 weight load for two C320 halves.
     // Exact Wall P640 GateUp with one N96 weight load across five M128 tiles.
@@ -244,21 +177,9 @@ enum class KernelId : uint16_t {
     // Exact Wall Vision GateUp with one N96 weight load across three images.
     // Exact Wall Vision QKV with one N96 weight load across three images.
     // Exact Wall Action M20 QKV with in-place partial M-RoPE on Q/K.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_QKV_W8A16_MULTIBASE_M320X2N64,
-    WALL_DOWN_WEIGHT_OUTER_W8A16_C320X2_N64,
-    WALL_PREFILL_GATE_UP_SWIGLU_W8A16_M128X5N96K128,
-    WALL_OPROJ_WEIGHT_OUTER_W8A16_C320X2_N64,
-    WALL_VISION_GATE_UP_SWIGLU_W8A16_MULTIBASE_M192X3N96,
-    WALL_VISION_QKV_W8A16_MULTIBASE_M192X3N96,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_ACTION_QKV_PARTIAL_MROPE_W8A16_M20N64,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall Action M20 row-linear + ring + residual + RMSNorm.
     // Exact Wall P640 pair: two contiguous C320 carriers in one launch.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_ACTION_LINEAR_RING_POSTNORM_W8A16_M20N1024K256,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_RING_POSTNORM_PAIR_FP16_PARTIAL_BF16_RESIDUAL_LOCAL_INOUT_M320X2N2048,
     FLA_CONV1D_NOINPLACE,
     QWEN3_5_RMS_NORM_GATED,
@@ -272,12 +193,7 @@ enum class KernelId : uint16_t {
     QWEN3VL_RMS_NORM_MULTIWARP_V64,
     QWEN3VL_PREFILL_QKV_PLANAR_DIRECT,
     QWEN3VL_SILU_MUL_EXACT_STRIDED,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Qwen3.5 sparse-MoE kernels. Append-only to preserve all existing IDs.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    GROUPED_PARALLEL_LINEAR_ACC16,
-    GROUPED_PARALLEL_LINEAR_8BIT_ACC16,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     MOE_TOPK_SCALAR_FP16,
     MOE_TOPK_BY_KVSORT_FP16,
     MOE_BINCOUNT_SCALAR,
@@ -287,93 +203,48 @@ enum class KernelId : uint16_t {
     GATHER_FP16,
     MOE_GATHER_MUL_V2_FP16,
     SCATTERND_ADD_INT16_FP16,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Bounded shared row W8A16 schedule: one N80 weight tile across M blocks.
     // Optional expansion payload; append-only to preserve existing identities.
     // Qwen3-VL 4B W8 decode fused routes.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    W8A16_ROW_WEIGHT_REUSE_M352N80K256,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     QWEN3VL_GATEUP_SWIGLU_GEMV,
     QWEN3VL_QK_NORM_MROPE_D128,
     QWEN3VL_QK_NORM_MROPE_KV_INSERT_D128,
     QWEN3VL_O_RING_NORM_M1_H2560_W8,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_GATE_UP_GEGLU_W8A16_M400N80,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_ADARMS_NORM_SHIFT_H1024,
     PI05_GATED_RESIDUAL_H1024,
     PI05_RING_XOR3_M768N1152,
     PI05_RING_XOR3_M400N2048,
     PI05_RING_XOR3_M50N1024,
     PI05_K_ROPE_INSERT_M50D256P64,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_DENOISE_GATEUP_RESIDENT_W8A16_M512N48K128,
-    PI05_PREFILL_O_LINEAR_XOR3_RMSNORM_M400N2048K256,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C400X2_M160N80K128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_OWNER_NORM_FULL_RESIDUAL_M400N2048,
     PI05_OWNER_NORM_COMPACT_RESIDUAL_M400N2048,
     PI05_XOR3_COMPACT_RESIDUAL_RAW_FULL_M400N2048,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Pi0.5 denoise continuation: XOR3 sum, FP16 gate, residual add.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_PREFILL_QKV_WEIGHT_OUTER_W8A16_C400X2_M128N64K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C400X2_M128N80K128,
-    PI05_VISION_FC_WEIGHT_OUTER_W8A16_M768N80K128,
-    PI05_DENOISE_Q_PAIR16_ROPE_M50N256K1024,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_XOR3_GATED_RESIDUAL_M50N1024,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Owner-local alias of the generated M592/N32/K128 W8A16 program.  The
     // distinct ID makes KV1 typed-census counts independent of other linears.
     // Optional expansion payload: consumes pair-mapped compact K/V stripes
     // and writes the exact P800/M50/PAD64 physical-KV8 cache suffix.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_KV1_STRIPE_W8A16_M592N32,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_DENOISE_KV1_DIRECT_CACHE_M50D256P64,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Optional expansion payload: reads the installed full replicated K/V
     // W8A16 owners and emits both pair-mapped compact projections at once.
     // Optional exact-prefill expansion payload: reads the installed K2048
     // physical-KV8 owners and emits compact logical-KV1 K/V together.
     // Optional exact-prefill expansion payload: applies K RoPE to the compact
     // pair and writes one aligned C400 segment directly to physical-KV8 cache.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_DENOISE_KV1_PAIR_OWNER_W8A16_M50N32X2K1024,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M400N32X2K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_PREFILL_KV1_DIRECT_CACHE_M400D256P400,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Optional exact-prefill expansion payload: reuses each Gate/Up weight
     // tile across both C400 halves and retires the production FP16 GeGLU.
     // Exact M50/H1024/I4096: original N48 ACC16 Gate/Up plus FP16 GeGLU.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C400X2_M160N80K128,
-    PI05_DENOISE_GATE_UP_GEGLU_W8A16_M512N48K128,
-    PI05_DENOISE_GATE_UP_GEGLU_WINT4A16_PGRP_M512N48K128,
-    PI05_DENOISE_GATE_UP_GEGLU_WINT4A16_PGRP_M464N64K128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PARALLEL_LINEAR_NVFP4_V2_M320N64,
     PARALLEL_LINEAR_NVFP4_V2_M384N48,
     PI05_DENOISE_GATE_UP_GEGLU_NVFP4_M320N64K128,
     PI05_OWNER_NORM_COMPACT_A8_M400N2048,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Optional exact Vision owner96 LayerNorm and compact-residual companion.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_M48N32K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_ONLINE_W8A8_P544_C272,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_VISION_OWNER_REDUCE_LAYERNORM_M768N1152,
     PI05_VISION_XOR3_COMPACT_RESIDUAL_RAW_FULL_M768N1152,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Append-only Pi0.5 dtype/camera coverage variants. Internal IDs exceed
     // 255; cache and graph name lookups must retain the complete index.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_DENOISE_KV1_PAIR_OWNER_FP16_M50N32X2K1024,
-    PI05_DENOISE_GATE_UP_GEGLU_FP16_M608N32K128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_VISION_OWNER_REDUCE_LAYERNORM_M512N1152,
     PI05_VISION_XOR3_COMPACT_RESIDUAL_RAW_FULL_M512N1152,
     PI05_RING_XOR3_M512N1152,
@@ -383,55 +254,18 @@ enum class KernelId : uint16_t {
     PI05_XOR3_COMPACT_RESIDUAL_RAW_FULL_M272N2048,
     PI05_OWNER_NORM_COMPACT_A8_M272N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M272D256P272,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C400X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C272X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C272X2_M128N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C400X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C272X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C272X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C400X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C272X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C272X2_M160N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M400N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M272N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M272N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C272_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_RING_XOR3_M416N2048,
     PI05_OWNER_NORM_FULL_RESIDUAL_M416N2048,
     PI05_OWNER_NORM_COMPACT_RESIDUAL_M416N2048,
     PI05_XOR3_COMPACT_RESIDUAL_RAW_FULL_M416N2048,
     PI05_OWNER_NORM_COMPACT_A8_M416N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M416D256P416,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C416X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C416X2_M128N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C416X2_M128N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C416X2_M128N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C416X2_M128N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C416X2_M128N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M416N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M416N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C416_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_RING_XOR3_M288N2048,
     PI05_OWNER_NORM_FULL_RESIDUAL_M288N2048,
     PI05_OWNER_NORM_COMPACT_RESIDUAL_M288N2048,
     PI05_XOR3_COMPACT_RESIDUAL_RAW_FULL_M288N2048,
     PI05_OWNER_NORM_COMPACT_A8_M288N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M288D256P288,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C288X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C288X2_M128N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C288X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C288X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C288X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C288X2_M160N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M288N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M288N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C288_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_RING_XOR3_M448N2048,
     PI05_RING_XOR3_M464N2048,
     PI05_OWNER_NORM_FULL_RESIDUAL_M448N2048,
@@ -444,26 +278,6 @@ enum class KernelId : uint16_t {
     PI05_OWNER_NORM_COMPACT_A8_M464N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M448D256P448,
     PI05_PREFILL_KV1_DIRECT_CACHE_M464D256P464,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C448X2_M96N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C464X2_M80N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C448X2_M96N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C464X2_M80N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C448X2_M96N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C464X2_M80N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C448X2_M96N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C464X2_M80N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C448X2_M96N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C464X2_M80N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C448X2_M96N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C464X2_M80N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M448N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M464N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M448N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M464N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C448_M48N32K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C464_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_RING_XOR3_M320N2048,
     PI05_RING_XOR3_M336N2048,
     PI05_OWNER_NORM_FULL_RESIDUAL_M320N2048,
@@ -476,122 +290,37 @@ enum class KernelId : uint16_t {
     PI05_OWNER_NORM_COMPACT_A8_M336N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M320D256P320,
     PI05_PREFILL_KV1_DIRECT_CACHE_M336D256P336,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C320X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C336X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C320X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C336X2_M128N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C320X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C336X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C320X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C336X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C320X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C336X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C320X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C336X2_M160N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M320N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M336N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M320N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M336N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C320_M48N32K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C336_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_RING_XOR3_M432N2048,
     PI05_OWNER_NORM_FULL_RESIDUAL_M432N2048,
     PI05_OWNER_NORM_COMPACT_RESIDUAL_M432N2048,
     PI05_XOR3_COMPACT_RESIDUAL_RAW_FULL_M432N2048,
     PI05_OWNER_NORM_COMPACT_A8_M432N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M432D256P432,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C432X2_M112N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C432X2_M112N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C432X2_M112N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C432X2_M112N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C432X2_M112N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C432X2_M112N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M432N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M432N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C432_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PI05_RING_XOR3_M304N2048,
     PI05_OWNER_NORM_FULL_RESIDUAL_M304N2048,
     PI05_OWNER_NORM_COMPACT_RESIDUAL_M304N2048,
     PI05_XOR3_COMPACT_RESIDUAL_RAW_FULL_M304N2048,
     PI05_OWNER_NORM_COMPACT_A8_M304N2048,
     PI05_PREFILL_KV1_DIRECT_CACHE_M304D256P304,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall Action kernels with core-local compact SPM weights.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    PI05_PREFILL_O_WEIGHT_OUTER_FP16_C304X2_M128N80K128,
-    PI05_PREFILL_O_WEIGHT_OUTER_W8A16_C304X2_M128N80K128,
-    PI05_DOWN_WEIGHT_OUTER_FP16_C304X2_M160N80K128,
-    PI05_DOWN_WEIGHT_OUTER_W8A16_C304X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_FP16_C304X2_M160N80K128,
-    PI05_PREFILL_GATE_UP_GEGLU_WEIGHT_OUTER_W8A16_C304X2_M160N80K128,
-    PI05_PREFILL_KV1_PAIR_OWNER_FP16_M304N32X2K2048,
-    PI05_PREFILL_KV1_PAIR_OWNER_W8A16_M304N32X2K2048,
-    PI05_PREFILL_GATE_UP_GEGLU_W8A8_SPLIT_C304_M48N32K2048,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_ACTION_QKV_PARTIAL_MROPE_W8A16_M20N64_SPM_WEIGHT,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall Action DDR QKV: one K/V owner per four-core KV group,
     // followed by a remote-SPM read/local-SPM write fanout.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_ACTION_GATE_UP_W8A16_MULTIBASE_M592N32_SPM_WEIGHT,
-    WALL_ACTION_LINEAR_RING_POSTNORM_W8A16_M20N1024K256_SPM_WEIGHT,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_ACTION_QKV_OWNER_PARTIAL_MROPE_W8A16_M20N64,
     WALL_ACTION_KV_OWNER_FANOUT_M20,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Exact Wall Prefill P640 QKV: K/V are computed only by the four owners
     // consumed by WALL_PREFILL_OWNER_DIRECT_KV_M640.
     // Exact Wall Prefill P640 owner K/V -> RoPE/transpose -> DDR cache.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_QKV_W8A16_MULTIBASE_TILE_OWNER_M320X2N64,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_PREFILL_OWNER_DIRECT_KV_M640,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Experimental exact Vision row Linear: full local-K weight reuse over M1728.
     // Adopted compact-route schedules; all main-branch IDs above stay fixed.
     // Prefill row activation reuse.
     // Prefill MLP and paired postnorm retile.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_VISION_ROW_WEIGHT_OUTER_W8A16_M256N80K448,
-    WALL_VISION_ROW_WEIGHT_OUTER_W8A16_M352N80K160,
-    WALL_ACTION_GATE_UP_W8A16_A16RESIDENT_SPM_WEIGHT_M20N32K1024,
-    WALL_PREFILL_ROW_W8A16_M160X4N96K128,
-    WALL_PREFILL_GATE_UP_SWIGLU_W8A16_M160X4N96K128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_RING_POSTNORM_PAIR_TILE40_FP16_PARTIAL_BF16_RESIDUAL_LOCAL_INOUT_M320X2N2048,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    WALL_VISION_QKV_FP16_MULTIBASE_M192X3N96K128,
-    WALL_VISION_GATE_UP_SWIGLU_FP16_MULTIBASE_M192X3N96K128,
-    WALL_VISION_ROW_WEIGHT_OUTER_FP16_M352N80K160,
-    WALL_VISION_ROW_WEIGHT_OUTER_FP16_M256N80K448,
-    WALL_PREFILL_QKV_FP16_M448N64K128,
-    WALL_PREFILL_QKV_FP16_M320X2N64K128,
-    WALL_PREFILL_QKV_FP16_TILE_OWNER_M320X2N64K128,
-    WALL_PREFILL_GATE_UP_SWIGLU_FP16_M320N112K128,
-    WALL_PREFILL_GATE_UP_SWIGLU_FP16_M160X4N96K128,
-    WALL_PREFILL_GATE_UP_SWIGLU_FP16_M224X3N96K128,
-    WALL_PREFILL_DOWN_FP16_C320X2_N64K128,
-    WALL_PREFILL_OPROJ_FP16_C320X2_N64K128,
-    WALL_PREFILL_ROW_FP16_M160X4N96K128,
-    WALL_ACTION_GATE_UP_FP16_M592N32K128,
-    WALL_ACTION_GATE_UP_FP16_SPM_WEIGHT_M592N32K128,
-    WALL_ACTION_GATE_UP_FP16_A16RESIDENT_SPM_WEIGHT_M20N32K1024,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_ACTION_QKV_FP16_PARTIAL_MROPE_M20N64K128,
     WALL_ACTION_QKV_FP16_OWNER_PARTIAL_MROPE_M20N64K128,
     WALL_ACTION_QKV_FP16_PARTIAL_MROPE_SPM_WEIGHT_M20N64K128,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // NVFP4 ACC16 tiles retain the ACC32 family geometry and physical ABI.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    WALL_ACTION_FP16_LINEAR_RING_POSTNORM_M20N1024K256,
-    WALL_ACTION_FP16_LINEAR_RING_POSTNORM_SPM_WEIGHT_M20N1024K256,
-    GROUPED_PARALLEL_LINEAR_ACC32,
-    GROUPED_PARALLEL_LINEAR_8BIT_ACC32,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     PL_AT_NVFP4_ACC16_M176N128,
     PL_AT_NVFP4_ACC16_M208N112,
     PL_AT_NVFP4_ACC16_M240N96,
@@ -609,17 +338,7 @@ enum class KernelId : uint16_t {
     GR00T_FF1_RESIDENT_W8A16_M512N48K128,
     GR00T_QKV_MULTIBASE_W8A16_M592N32K128,
     GR00T_ALL_REDUCE_RESIDUAL_XOR3_M41N1536,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Grouped unsigned INT4, plain FP16 group-scale/negative-zero ABI.
-#else // RHINOFORGE_QWEN4_RUNTIME
-    GROUPED_UINT4_ACC16_M288N32,
-    GROUPED_UINT4_ACC16_M256N48,
-    GROUPED_UINT4_ACC16_M224N64,
-    GROUPED_UINT4_ACC16_M192N80,
-    GROUPED_UINT4_ACC16_M160N96,
-    GROUPED_UINT4_ACC16_M144N112,
-    GROUPED_UINT4_ACC16_M128N128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     HYVLA_EXPERT_O_RING_POSTNORM_S51,
     HYVLA_EXPERT_QK_ROPE_S51,
     HYVLA_EXPERT_GATEUP_W8_S51_N48,
@@ -666,19 +385,11 @@ enum class KernelId : uint16_t {
     WALL_BASE_NVFP4_QKV_BIAS_ROPE_H32,
     WALL_BASE_NVFP4_GATE_UP_PARALLEL_SILU_H32,
     WALL_BASE_NVFP4_GATE_UP_SHARED_SILU_H32,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    WALL_BASE_PREFILL_GATE_UP_SHARED_A_M384N48K128,
-    WALL_BASE_PREFILL_GATE_UP_SHARED_SILU_M384N48K128,
-    WALL_BASE_PREFILL_GATE_UP_SHARED_SILU_NOUP_M384N48K128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     WALL_BASE_VISION_OWNER_RING_NORM_M672,
     WALL_BASE_VISION_DOWN_OWNER_RING_NORM_M672,
     WALL_BASE_VISION_QK_ROPE_2D_SPM,
     WALL_BASE_VISION_RAGGED_SDPA,
     WALL_BASE_PREFILL_O_OWNER_RING_NORM_M224,
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    WALL_BASE_PREFILL_GATE_UP_SHARED_SILU_FP16_M320N80K128,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     G05_GATEUP_RESIDENT_FP16_ACC32_M304N80K128,
     G05_KV_OWNER_FP16_ACC32_M32N256K1024,
     G05_KV_OWNER_FANOUT_M32D256,
@@ -710,20 +421,10 @@ enum class KernelId : uint16_t {
     G05_TEXT_GATE_UP_W8A16_ACC16_M256N768K2048,
     G05_QKV_GATE_OWNER_W8A16_ACC16_M32N256K1024,
     G05_SUB_GATED_RESIDUAL_H1024,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     G05_ADARMS_SPLIT_NORM_SHIFT_M32H1024,
-#else // RHINOFORGE_QWEN4_RUNTIME
-    G05_RTC_ADARMS_NORM_SHIFT_M32H1024,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     G05_O_RESIDENT_W8A16_ACC16_M32N1024K256,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     G05_ELTWISE_SPLIT_SUB_GATED_RESIDUAL_M32H1024,
     G05_RING_ALLREDUCE_SPLIT_SUB_GATED_RESIDUAL_M32H1024,
-#else // RHINOFORGE_QWEN4_RUNTIME
-    G05_RTC_SUB_GATED_RESIDUAL_M32H1024,
-    G05_O_RESIDENT_W8A16_ACC16_M32N1024K256_N128,
-    G05_RING_RTC_SUB_GATED_RESIDUAL_M32H1024,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     G05_DOWN_PARTIAL672_W8A16_ACC16_M32N1024K512,
     G05_VISION_FC2_WEIGHT_OUTER_W8A16_ACC16_M768N1024K512,
     G05_GATE_UP_PAIRED_NVFP4_ACC16_M32N512K1024_N128,
@@ -737,11 +438,7 @@ enum class KernelId : uint16_t {
     G05_OWNER_INSERT_KV_CACHE_M32D256_P0,
     G05_OWNER_INSERT_KV_CACHE_M32D256_P245,
     G05_ATTN_SIGMOID_ROUND_MUL_M32D256,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     G05_RING_ALLREDUCE_SPLIT_RESIDUAL_NORM_SHIFT_M32H1024,
-#else // RHINOFORGE_QWEN4_RUNTIME
-    G05_RING_RTC_THEN_NORM_SHIFT_M32H1024,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     G05_GATE_UP_FP16_ACC16_M32N512K1024,
     G05_TEXT_GATE_UP_FP16_ACC16_M256N768K2048,
     G05_GATE_UP_PAIRED_NVFP4_ACC32_M32N512K1024_N128,
@@ -824,7 +521,6 @@ enum class KernelId : uint16_t {
     LINGBOT2_ATTN_ALL_REDUCE_ADARMS_T51_H768,
     // Optional M224 learned-gamma V32 Q/K norms plus original partial RoPE.
     LINGBOT2_PREFILL_QK_NORM_ROPE_M224,
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Generated main Linear candidates. Marker aliases do not occupy slots.
     HYVLA_EXPERT_GATEUP_SWIGLU_FP16_V2,
     HYVLA_VLM_GATEUP_SWIGLU_FP16_V2,
@@ -1116,23 +812,6 @@ enum class KernelId : uint16_t {
     QWEN4_GROUPED_W4A16_M1_DOWN,
     R22_QWEN4_Z8_GATE_UP,
     R22_QWEN4_Z8_DOWN,
-#else // RHINOFORGE_QWEN4_RUNTIME
-    // Shared main UINT4 ABI; existing signed W4 IDs retain expansion ABI.
-    PL_AT_UINT4_PGRP_M304N128,
-    PL_AT_UINT4_PGRP_M336N112,
-    PL_AT_UINT4_PGRP_M368N96,
-    PL_AT_UINT4_PGRP_M416N80,
-    PL_AT_UINT4_PGRP_M464N64,
-    PL_AT_UINT4_PGRP_M512N48,
-    PL_AT_UINT4_PGRP_M592N32,
-    PL_AT_UINT4_PGRP_ACC32_M208N128,
-    PL_AT_UINT4_PGRP_ACC32_M224N112,
-    PL_AT_UINT4_PGRP_ACC32_M256N96,
-    PL_AT_UINT4_PGRP_ACC32_M304N80,
-    PL_AT_UINT4_PGRP_ACC32_M352N64,
-    PL_AT_UINT4_PGRP_ACC32_M400N48,
-    PL_AT_UINT4_PGRP_ACC32_M496N32,
-#endif // RHINOFORGE_QWEN4_RUNTIME
     _COUNT
 };
 static_assert(static_cast<size_t>(KernelId::_COUNT) <= UINT16_MAX,
@@ -1144,12 +823,7 @@ static_assert(static_cast<size_t>(KernelId::_COUNT) <= UINT16_MAX,
 // it cannot race clear() while Program/Kernel objects are being destroyed.
 class KernelPayloadAvailability final {
 public:
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     static constexpr size_t kExtendedBegin = 0;
-#else // RHINOFORGE_QWEN4_RUNTIME
-    static constexpr size_t kExtendedBegin = static_cast<size_t>(
-        KernelId::PI05_DENOISE_KV1_PAIR_OWNER_FP16_M50N32X2K1024);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     using ExtendedPayloads = std::bitset<static_cast<size_t>(KernelId::_COUNT) - kExtendedBegin>;
 
     void publish(bool rmsnorm_v16, bool rmsnorm_v32,
@@ -1209,10 +883,6 @@ public:
         TORCH_CHECK(state,
             "KernelCache loaded-kernel query requires initialized runtime");
         switch (id) {
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-            case KernelId::WALL_QKV_W8A16_MULTIBASE_M448N64:
-                return (state->flags & kWallPrefillQkv) != 0;
-#endif // RHINOFORGE_QWEN4_RUNTIME
             case KernelId::PARALLEL_LINEAR_NVFP4_V2_M320N64:
                 return (state->flags & kNvfp4V2M320N64) != 0;
             case KernelId::PARALLEL_LINEAR_NVFP4_V2_M384N48:
@@ -1245,19 +915,8 @@ public:
                 return (state->flags & kVisionOwnerLn) != 0;
             case KernelId::PI05_VISION_XOR3_COMPACT_RESIDUAL_RAW_FULL_M768N1152:
                 return (state->flags & kVisionCompactResidual) != 0;
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-            case KernelId::PI05_PREFILL_GATE_UP_GEGLU_ONLINE_W8A8_P544_C272:
-                return (state->flags & kPi05A8C272) != 0;
-            case KernelId::W8A16_ROW_WEIGHT_REUSE_M352N80K256:
-                return (state->flags & kW8A16RowWeightReuse) != 0;
-#endif // RHINOFORGE_QWEN4_RUNTIME
             default:
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 if (id < KernelId::_COUNT) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-                if (id >= KernelId::PI05_DENOISE_KV1_PAIR_OWNER_FP16_M50N32X2K1024 &&
-                    id < KernelId::_COUNT) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
                     return state->extended.test(static_cast<size_t>(id) - kExtendedBegin);
                 }
                 TORCH_CHECK(false,
@@ -1438,70 +1097,13 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "reduce_sum_non_last_dim_out_seg",
     "cumsum_reduceC_tileN",
     "unit_tril_inv",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-
-
-    "parallel_linear_w8a16_m288n128k128",
-    "parallel_linear_w8a16_m320n112k128",
-    "parallel_linear_w8a16_m352n96k128",
-    "parallel_linear_w8a16_m400n80k128",
-    "parallel_linear_w8a16_m448n64k128",
-    "parallel_linear_w8a16_m512n48k128",
-    "parallel_linear_w8a16_m592n32k128",
-    "parallel_linear_m320n128k128",
-    "parallel_linear_m352n112k128",
-    "parallel_linear_m384n96k128",
-    "parallel_linear_m432n80k128",
-    "parallel_linear_m480n64k128",
-    "parallel_linear_m528n48k128",
-    "parallel_linear_m608n32k128",
-
-
-    "parallel_linear_wint4a16_pgrp_m304n128k128",
-    "parallel_linear_wint4a16_pgrp_m336n112k128",
-    "parallel_linear_wint4a16_pgrp_m368n96k128",
-    "parallel_linear_wint4a16_pgrp_m416n80k128",
-    "parallel_linear_wint4a16_pgrp_m464n64k128",
-    "parallel_linear_wint4a16_pgrp_m512n48k128",
-    "parallel_linear_wint4a16_pgrp_m592n32k128",
-
-    "parallel_linear_w8a16_acc32_m192n128k128",
-    "parallel_linear_w8a16_acc32_m208n112k128",
-    "parallel_linear_w8a16_acc32_m240n96k128",
-    "parallel_linear_w8a16_acc32_m288n80k128",
-    "parallel_linear_w8a16_acc32_m336n64k128",
-    "parallel_linear_w8a16_acc32_m400n48k128",
-    "parallel_linear_w8a16_acc32_m496n32k128",
-
-    "parallel_linear_acc32_m208n128k128",
-    "parallel_linear_acc32_m240n112k128",
-    "parallel_linear_acc32_m272n96k128",
-    "parallel_linear_acc32_m304n80k128",
-    "parallel_linear_acc32_m352n64k128",
-    "parallel_linear_acc32_m416n48k128",
-    "parallel_linear_acc32_m496n32k128",
-
-    "parallel_linear_wint4a16_pgrp_acc32_m208n128k128",
-    "parallel_linear_wint4a16_pgrp_acc32_m224n112k128",
-    "parallel_linear_wint4a16_pgrp_acc32_m256n96k128",
-    "parallel_linear_wint4a16_pgrp_acc32_m304n80k128",
-    "parallel_linear_wint4a16_pgrp_acc32_m352n64k128",
-    "parallel_linear_wint4a16_pgrp_acc32_m400n48k128",
-    "parallel_linear_wint4a16_pgrp_acc32_m496n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "unary_gelu_tanh",
     "unary_gelu_erf",
     "unary_gelu_erf_ultra_precision",
     "unary_softplus",
     "llm_all_reduce_residual",
     "llm_all_reduce_residual_nopace",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Wall-OSS BF16 mixed-precision Vision kernels.
-#else // RHINOFORGE_QWEN4_RUNTIME
-
-    "parallel_linear_acc32_out_bf16_m416n48k128",
-    "parallel_linear_acc32_out_bf16_m496n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "llm_all_reduce_residual_bf16_partial_fp16_residual",
     "llm_all_reduce_residual_bf16_partial_fp16_residual_nopace",
     "llm_all_reduce_residual_fp16_partial_bf16_residual",
@@ -1517,18 +1119,8 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "llama_rms_norm_newton_v16",
     "llama_rms_norm_newton_v32",
     "llama_mrope_interleave_local_spm_tbl",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "qkv_parallel_w8a16_multibase_m448n64k128",
-    "qkv_parallel_w8a16_multibase_m400n80k128",
-    "qkv_parallel_w8a16_multibase_m592n32k128",
-    "gate_up_parallel_w8a16_multibase_m592n32k128",
-    "fused_gate_up_swiglu_w8a16_m320n112k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "wall_ring_postnorm_fp16_partial_bf16_residual_m320n2048",
     "wall_ring_postnorm_fp16_partial_bf16_residual_local_inout_m320n2048",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "fused_gate_up_swiglu_w8a16_m352n96k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "wall_down_postnorm_m576_fp16_partial_fp16_residual",
     "wall_down_postnorm_m576_bf16_partial_fp16_residual",
     "wall_down_postnorm_m576_fp16_partial_bf16_residual",
@@ -1536,18 +1128,7 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "wall_ring_postnorm_m576_fp16_partial_fp16_residual_local_inout_xor3",
     "wall_ring_postnorm_m576_bf16_partial_fp16_residual_local_inout_xor3",
     "wall_ring_postnorm_m576_fp16_partial_bf16_residual_local_inout_xor3",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "wall_action_qkv_w8_ddr_partial_mrope_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "qkv_parallel_w8a16_multibase_m320x2n64k128",
-    "wall_down_weight_outer_w8a16_c320x2_n64k128",
-    "fused_gate_up_swiglu_w8a16_m128x5n96k128",
-    "wall_oproj_weight_outer_w8a16_c320x2_n64k128",
-    "fused_gate_up_swiglu_w8a16_multibase_m192x3n96k128",
-    "qkv_parallel_w8a16_multibase_m192x3n96k128",
-    "qkv_parallel_w8a16_multibase_partial_mrope_m20n64k128",
-    "wall_action_w8a16_n128_linear_ring_postnorm_m20n1024k256",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "wall_ring_postnorm_pair_fp16_partial_bf16_residual_local_inout_m320x2n2048",
     "llm_fla_conv1d_noinplace_w16a16_acc16",
     "qwen3_5_rms_norm_gated",
@@ -1559,16 +1140,8 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "llama_insert_kv_cache_multiwarp_v16",
     "llama_insert_kv_cache_multiwarp_decode",
     "llama_rms_norm_multiwarp_n_v64",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "qwen3vl_qkv_planar_w8_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "parallel_linear_w8a16_m448n64k128_qkv_planar",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "llama_silu_mul_exact_strided",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "grouped_parallel_linear_acc16",
-    "grouped_parallel_linear_w8a16_acc16",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "topk_scalar_fp16",
     "topk_by_kvsort_fp16",
     "bincount_scalar",
@@ -1578,70 +1151,28 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "gather",
     "llm_gather_mul_v2",
     "scatternd_int16_reduction",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "qwen3vl_gateup_swiglu_w8_m1_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "w8a16_row_weight_reuse_m352n80k256",
-    "qwen3vl_gateup_swiglu_gemv",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "qwen3vl_qk_norm_mrope_d128",
     "qwen3vl_qk_norm_mrope_kv_insert_d128",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "qwen3vl_o_ring_norm_w8_m1_h2560_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "qwen3vl_o_ring_norm_m1_h2560_w8",
-    "pi05_gate_up_geglu_w8a16_m400n80k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_adarms_norm_shift_h1024",
     "pi05_gated_residual_h1024",
     "pi05_all_reduce_residual_xor3_m768n1152",
     "pi05_all_reduce_residual_xor3_m400n2048",
     "pi05_all_reduce_residual_xor3_m50n1024",
     "pi05_k_rope_insert_m50d256p64",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_denoise_gateup_resident_w8a16_m512n48k128",
-    "pi05_prefill_o_linear_xor3_rmsnorm_m400n2048k256",
-    "pi05_down_weight_outer_w8a16_c400x2_m160n80k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_owner_norm_full_residual_m400n2048",
     "pi05_owner_norm_compact_residual_m400n2048",
     "pi05_xor3_compact_residual_raw_full_m400n2048",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_qkv_weight_outer_w8a16_c400x2_m128n64k128",
-    "pi05_prefill_o_weight_outer_w8a16_c400x2_m128n80k128",
-    "pi05_vision_fc_weight_outer_w8a16_m768n80k128",
-    "pi05_denoise_q_pair16_rope_m50n256k1024",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_xor3_gated_residual_m50n1024",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "parallel_linear_w8a16_m592n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_denoise_kv1_direct_cache_m50d256p64",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_denoise_kv1_pair_owner_w8a16_m50n32x2k1024",
-    "pi05_prefill_kv1_pair_owner_w8a16_m400n32x2k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_prefill_kv1_direct_cache_m400d256p400",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c400x2_m160n80k128",
-    "pi05_denoise_gate_up_geglu_w8a16_m512n48k128",
-    "pi05_denoise_gate_up_geglu_wint4a16_pgrp_m512n48k128",
-    "pi05_denoise_gate_up_geglu_wint4a16_pgrp_m464n64k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "parallel_linear_wnvfp4a16_acc32_m320n64k128",
     "parallel_linear_wnvfp4a16_acc32_m384n48k128",
     "pi05_denoise_gate_up_geglu_nvfp4_acc32_m320n64k128",
     "pi05_owner_norm_compact_a8_m400n2048",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_gate_up_geglu_w8a8_split_m48n32k2048",
-    "pi05_prefill_gate_up_geglu_online_w8a8_p544_c272_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_vision_owner_reduce_layernorm_m768n1152",
     "pi05_vision_xor3_compact_residual_raw_full_m768n1152_epoch",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_denoise_kv1_pair_owner_fp16_m50n32x2k1024",
-    "pi05_denoise_gate_up_geglu_fp16_m608n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_vision_owner_reduce_layernorm_m512n1152",
     "pi05_vision_xor3_compact_residual_raw_full_m512n1152_epoch",
     "pi05_all_reduce_residual_xor3_m512n1152",
@@ -1651,55 +1182,18 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "pi05_xor3_compact_residual_raw_full_m272n2048",
     "pi05_owner_norm_compact_a8_m272n2048",
     "pi05_prefill_kv1_direct_cache_m272d256p272",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_o_weight_outer_fp16_c400x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_fp16_c272x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c272x2_m128n80k128",
-    "pi05_down_weight_outer_fp16_c400x2_m160n80k128",
-    "pi05_down_weight_outer_fp16_c272x2_m160n80k128",
-    "pi05_down_weight_outer_w8a16_c272x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c400x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c272x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c272x2_m160n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m400n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_fp16_m272n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m272n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c272_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_all_reduce_residual_xor3_m416n2048",
     "pi05_owner_norm_full_residual_m416n2048",
     "pi05_owner_norm_compact_residual_m416n2048",
     "pi05_xor3_compact_residual_raw_full_m416n2048",
     "pi05_owner_norm_compact_a8_m416n2048",
     "pi05_prefill_kv1_direct_cache_m416d256p416",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_o_weight_outer_fp16_c416x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c416x2_m128n80k128",
-    "pi05_down_weight_outer_fp16_c416x2_m128n80k128",
-    "pi05_down_weight_outer_w8a16_c416x2_m128n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c416x2_m128n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c416x2_m128n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m416n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m416n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c416_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_all_reduce_residual_xor3_m288n2048",
     "pi05_owner_norm_full_residual_m288n2048",
     "pi05_owner_norm_compact_residual_m288n2048",
     "pi05_xor3_compact_residual_raw_full_m288n2048",
     "pi05_owner_norm_compact_a8_m288n2048",
     "pi05_prefill_kv1_direct_cache_m288d256p288",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_o_weight_outer_fp16_c288x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c288x2_m128n80k128",
-    "pi05_down_weight_outer_fp16_c288x2_m160n80k128",
-    "pi05_down_weight_outer_w8a16_c288x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c288x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c288x2_m160n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m288n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m288n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c288_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_all_reduce_residual_xor3_m448n2048",
     "pi05_all_reduce_residual_xor3_m464n2048",
     "pi05_owner_norm_full_residual_m448n2048",
@@ -1712,26 +1206,6 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "pi05_owner_norm_compact_a8_m464n2048",
     "pi05_prefill_kv1_direct_cache_m448d256p448",
     "pi05_prefill_kv1_direct_cache_m464d256p464",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_o_weight_outer_fp16_c448x2_m96n80k128",
-    "pi05_prefill_o_weight_outer_fp16_c464x2_m80n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c448x2_m96n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c464x2_m80n80k128",
-    "pi05_down_weight_outer_fp16_c448x2_m96n80k128",
-    "pi05_down_weight_outer_fp16_c464x2_m80n80k128",
-    "pi05_down_weight_outer_w8a16_c448x2_m96n80k128",
-    "pi05_down_weight_outer_w8a16_c464x2_m80n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c448x2_m96n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c464x2_m80n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c448x2_m96n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c464x2_m80n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m448n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_fp16_m464n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m448n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m464n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c448_m48n32k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c464_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_all_reduce_residual_xor3_m320n2048",
     "pi05_all_reduce_residual_xor3_m336n2048",
     "pi05_owner_norm_full_residual_m320n2048",
@@ -1744,109 +1218,26 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "pi05_owner_norm_compact_a8_m336n2048",
     "pi05_prefill_kv1_direct_cache_m320d256p320",
     "pi05_prefill_kv1_direct_cache_m336d256p336",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_o_weight_outer_fp16_c320x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_fp16_c336x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c320x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c336x2_m128n80k128",
-    "pi05_down_weight_outer_fp16_c320x2_m160n80k128",
-    "pi05_down_weight_outer_fp16_c336x2_m160n80k128",
-    "pi05_down_weight_outer_w8a16_c320x2_m160n80k128",
-    "pi05_down_weight_outer_w8a16_c336x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c320x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c336x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c320x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c336x2_m160n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m320n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_fp16_m336n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m320n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m336n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c320_m48n32k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c336_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_all_reduce_residual_xor3_m432n2048",
     "pi05_owner_norm_full_residual_m432n2048",
     "pi05_owner_norm_compact_residual_m432n2048",
     "pi05_xor3_compact_residual_raw_full_m432n2048",
     "pi05_owner_norm_compact_a8_m432n2048",
     "pi05_prefill_kv1_direct_cache_m432d256p432",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "pi05_prefill_o_weight_outer_fp16_c432x2_m112n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c432x2_m112n80k128",
-    "pi05_down_weight_outer_fp16_c432x2_m112n80k128",
-    "pi05_down_weight_outer_w8a16_c432x2_m112n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c432x2_m112n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c432x2_m112n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m432n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m432n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c432_m48n32k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "pi05_all_reduce_residual_xor3_m304n2048",
     "pi05_owner_norm_full_residual_m304n2048",
     "pi05_owner_norm_compact_residual_m304n2048",
     "pi05_xor3_compact_residual_raw_full_m304n2048",
     "pi05_owner_norm_compact_a8_m304n2048",
     "pi05_prefill_kv1_direct_cache_m304d256p304",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "wall_action_qkv_w8_compact_partial_mrope_v2",
     "wall_action_qkv_w8_owner_partial_mrope_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "pi05_prefill_o_weight_outer_fp16_c304x2_m128n80k128",
-    "pi05_prefill_o_weight_outer_w8a16_c304x2_m128n80k128",
-    "pi05_down_weight_outer_fp16_c304x2_m160n80k128",
-    "pi05_down_weight_outer_w8a16_c304x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_fp16_c304x2_m160n80k128",
-    "pi05_prefill_gate_up_geglu_weight_outer_w8a16_c304x2_m160n80k128",
-    "pi05_prefill_kv1_pair_owner_fp16_m304n32x2k2048",
-    "pi05_prefill_kv1_pair_owner_w8a16_m304n32x2k2048",
-    "pi05_prefill_gate_up_geglu_w8a8_split_c304_m48n32k2048",
-    "qkv_parallel_w8a16_multibase_partial_mrope_m20n64k128_spm_weight",
-    "gate_up_parallel_w8a16_multibase_spm_weight_m592n32k128",
-    "wall_action_w8a16_n128_linear_ring_postnorm_spm_weight_m20n1024k256",
-    "qkv_parallel_w8a16_multibase_owner_partial_mrope_m20n64k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "kv_owner_fanout_m20",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "qkv_parallel_w8a16_multibase_tile_owner_m320x2n64k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "owner_direct_kv_m640",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "wall_vision_row_weight_outer_w8a16_m256n80k448",
-    "wall_vision_row_weight_outer_w8a16_m352n80k160",
-    "wall_action_gate_up_w8a16_a16resident_spm_weight_m20n32k1024",
-    "wall_prefill_row_w8a16_m160x4n96k128",
-    "wall_prefill_gate_up_swiglu_w8a16_m160x4n96k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "wall_ring_postnorm_pair_tile40_fp16_partial_bf16_residual_local_inout_m320x2n2048",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "wall_action_qkv_fp16_ddr_partial_mrope_v2",
     "wall_action_qkv_fp16_owner_partial_mrope_v2",
     "wall_action_qkv_fp16_compact_partial_mrope_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "wall_vision_qkv_fp16_multibase_m192x3n96k128",
-    "wall_vision_gate_up_swiglu_fp16_multibase_m192x3n96k128",
-    "wall_vision_row_weight_outer_fp16_m352n80k160",
-    "wall_vision_row_weight_outer_fp16_m256n80k448",
-    "wall_prefill_qkv_fp16_m448n64k128",
-    "wall_prefill_qkv_fp16_m320x2n64k128",
-    "wall_prefill_qkv_fp16_tile_owner_m320x2n64k128",
-    "wall_prefill_gate_up_swiglu_fp16_m320n112k128",
-    "wall_prefill_gate_up_swiglu_fp16_m160x4n96k128",
-    "wall_prefill_gate_up_swiglu_fp16_m224x3n96k128",
-    "wall_prefill_down_fp16_c320x2_n64k128",
-    "wall_prefill_oproj_fp16_c320x2_n64k128",
-    "wall_prefill_row_fp16_m160x4n96k128",
-    "wall_action_gate_up_fp16_m592n32k128",
-    "wall_action_gate_up_fp16_spm_weight_m592n32k128",
-    "wall_action_gate_up_fp16_a16resident_spm_weight_m20n32k1024",
-    "wall_action_qkv_fp16_partial_mrope_m20n64k128",
-    "wall_action_qkv_fp16_owner_partial_mrope_m20n64k128",
-    "wall_action_qkv_fp16_partial_mrope_spm_weight_m20n64k128",
-    "wall_action_fp16_linear_ring_postnorm_m20n1024k256",
-    "wall_action_fp16_linear_ring_postnorm_spm_weight_m20n1024k256",
-    "grouped_parallel_linear_acc32",
-    "grouped_parallel_linear_w8a16_acc32",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "parallel_linear_wnvfp4a16_acc16_m176n128k128",
     "parallel_linear_wnvfp4a16_acc16_m208n112k128",
     "parallel_linear_wnvfp4a16_acc16_m240n96k128",
@@ -1861,38 +1252,15 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "rhinovla_newton_norm_shift_h1024",
     "rhinovla_silu_high_mul",
     "unary_gelu_tanh_high_precision",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "gr00t_ff1_resident_w8a16_v2",
     "gr00t_qkv_multibase_w8a16_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "gr00t_ff1_resident_w8a16_m512n48k128",
-    "gr00t_qkv_multibase_w8a16_m592n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "gr00t_all_reduce_residual_xor3_m41n1536",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "hyvla_expert_o_ring_postnorm_fp16_s51_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "grouped_parallel_linear_wuint4a16_pgrp_m288n32k256",
-    "grouped_parallel_linear_wuint4a16_pgrp_m256n48k256",
-    "grouped_parallel_linear_wuint4a16_pgrp_m224n64k256",
-    "grouped_parallel_linear_wuint4a16_pgrp_m192n80k256",
-    "grouped_parallel_linear_wuint4a16_pgrp_m160n96k256",
-    "grouped_parallel_linear_wuint4a16_pgrp_m144n112k256",
-    "grouped_parallel_linear_wuint4a16_pgrp_m128n128k256",
-    "hyvla_expert_o_ring_postnorm_s51",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "hyvla_expert_qk_rope_s51",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "hyvla_expert_gateup_swiglu_w8_v2",
     "hyvla_resident_swiglu_w8_v2",
     "hyvla_expert_o_ring_postnorm_w8_s51_v2",
     "hyvla_expert_o_resident_w8_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "hyvla_expert_gateup_w8_s51_m512n48k128",
-    "hyvla_w8_resident_swiglu_s51",
-    "hyvla_expert_o_ring_postnorm_w8_s51",
-    "hyvla_expert_o_resident_w8_s51",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "hyvla_nvfp4_gateup_swiglu_s51",
     "hyvla_nvfp4_gateup_resident_s51",
     "hyvla_expert_o_ring_postnorm_nvfp4_s51",
@@ -1918,13 +1286,8 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "hyvla_nvfp4_resident_swiglu_s51_overlap",
     "hyvla_expert_sdpa_k128_s51",
     "hyvla_vlm_vision_gu176_w8",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "hyvla_expert_kv_fp16_s51_v2",
     "hyvla_expert_kv_w8_s51_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "hyvla_expert_kv_fp16_s51",
-    "hyvla_expert_kv_w8_s51",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "hyvit2_vision_owner_reduce_layernorm_m392n1152",
     "hyvit2_vision_xor3_compact_residual_raw_full_m392n1152",
     "wall_base_nvfp4_qkv_bias_barrier_n64",
@@ -1938,36 +1301,19 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "wall_base_nvfp4_qkv_bias_rope_h32",
     "wall_base_nvfp4_gate_up_parallel_silu_h32",
     "wall_base_nvfp4_gate_up_shared_silu_h32",
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    "wall_base_prefill_gate_up_shared_a_m384n48k128",
-    "wall_base_prefill_gate_up_shared_silu_m384n48k128",
-    "wall_base_prefill_gate_up_shared_silu_noup_m384n48k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "wall_base_vision_owner_ring_norm_m672_h1280",
     "wall_base_vision_down_owner_ring_norm_m672_h1280",
     "wall_base_vision_qk_rope_2d_spm_m672_m324",
     "wall_base_vision_ragged_sdpa_b1_s324_s336_h16d80",
     "wall_base_prefill_o_owner_ring_norm_m224_h2048",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_linear_fp16_acc32_spm_weight_m304n80k128_v2",
     "g05_kv_owner_fp16_acc32_m32n256k1024_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "wall_base_prefill_gate_up_shared_silu_fp16_m320n80k128",
-    "g05_linear_fp16_acc32_spm_weight_m304n80k128",
-    "g05_kv_owner_fp16_acc32_m32n256k1024",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_kv_owner_fanout_m32d256",
     "g05_vision_owner_reduce_layernorm_m256n1024",
     "g05_vision_xor3_compact_residual_raw_full_m256n1024",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_q_gate_fp16_acc32_m32n256k1024_v2",
     "g05_gate_up_fp16_acc32_m32n512k1024_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "g05_q_gate_fp16_acc32_m32n256k1024",
-    "g05_gate_up_fp16_acc32_m32n512k1024",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_silu_round_mul_m32n512",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_vision_qkv_fp16_acc32_m256n128k1024_v2",
     "g05_text_gate_up_fp16_acc32_m256n768k2048_v2",
     "g05_gateup_resident_w8a16_acc32_m240n96k128_v2",
@@ -1977,24 +1323,12 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "g05_vision_qkv_w8a16_acc32_m256n128k1024_v2",
     "g05_text_gate_up_w8a16_acc32_m256n768k2048_v2",
     "g05_qkv_gate_owner_w8a16_acc32_m32n256k1024_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "g05_vision_qkv_fp16_acc32_m256n128k1024",
-    "g05_text_gate_up_fp16_acc32_m256n768k2048",
-    "g05_gateup_resident_w8a16_acc32_m240n96k128",
-    "g05_kv_owner_w8a16_acc32_m32n256k1024",
-    "g05_q_gate_w8a16_acc32_m32n256k1024",
-    "g05_gate_up_w8a16_acc32_m32n512k1024",
-    "g05_vision_qkv_w8a16_acc32_m256n128k1024",
-    "g05_text_gate_up_w8a16_acc32_m256n768k2048",
-    "g05_qkv_gate_owner_w8a16_acc32_m32n256k1024",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_k_owner_rms_norm_m32d256",
     "g05_k_owner_partial_mrope_m32d256r64",
     "g05_owner_insert_kcache_multiwarp",
     "g05_owner_insert_kcache_multiwarp_v16",
     "g05_owner_insert_vcache_multiwarp",
     "g05_owner_insert_vcache_multiwarp_v16",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_gateup_resident_w8a16_acc16_m352n96k128_v2",
     "g05_kv_owner_w8a16_acc16_m32n256k1024_v2",
     "g05_q_gate_w8a16_acc16_m32n256k1024_v2",
@@ -2002,56 +1336,27 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "g05_vision_qkv_w8a16_acc16_m256n128k1024_v2",
     "g05_text_gate_up_w8a16_acc16_m256n768k2048_v2",
     "g05_qkv_gate_owner_w8a16_acc16_m32n256k1024_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "g05_gateup_resident_w8a16_acc16_m352n96k128",
-    "g05_kv_owner_w8a16_acc16_m32n256k1024",
-    "g05_q_gate_w8a16_acc16_m32n256k1024",
-    "g05_gate_up_w8a16_acc16_m32n512k1024",
-    "g05_vision_qkv_w8a16_acc16_m256n128k1024",
-    "g05_text_gate_up_w8a16_acc16_m256n768k2048",
-    "g05_qkv_gate_owner_w8a16_acc16_m32n256k1024",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_sub_gated_residual_h1024",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_adarms_split_norm_shift_m32h1024",
     "g05_o_resident_w8a16_acc16_m32n1024k256_v2",
     "g05_eltwise_split_sub_gated_residual_m32h1024",
     "g05_ring_allreduce_split_sub_gated_residual_m32h1024",
     "g05_down_partial672_w8a16_acc16_m32n1024k512_v2",
     "g05_vision_fc2_weight_outer_w8a16_acc16_m768n1024k512_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "g05_rtc_adarms_norm_shift_m32h1024",
-    "g05_o_resident_w8a16_acc16_m32n1024k256",
-    "g05_rtc_sub_gated_residual_m32h1024",
-    "g05_o_resident_w8a16_acc16_m32n1024k256_n128",
-    "g05_ring_rtc_sub_gated_residual_m32h1024",
-    "g05_down_partial672_w8a16_acc16_m32n1024k512",
-    "g05_vision_fc2_weight_outer_w8a16_acc16_m768n1024k512",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_gate_up_paired_nvfp4_acc16_m32n512k1024_n128",
     "g05_o_resident_nvfp4_acc16_m32n1024k256_n80",
     "g05_down_resident_nvfp4_acc16_m32n1024k512_n64",
     "g05_gate_up_swiglu_nvfp4_acc16_m32n512k1024_n128",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_gate_kv_owner_w8a16_acc16_m32n256k1024_n128_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "g05_gate_kv_owner_w8a16_acc16_m32n256k1024_n128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_q_norm_partial_rope_m32d256r64_group4",
     "g05_k_owner_norm_partial_rope_m32d256r64_group4",
     "g05_text_ring_owner_rms_m256h2048",
     "g05_owner_insert_kv_cache_m32d256_p0",
     "g05_owner_insert_kv_cache_m32d256_p245",
     "g05_attn_sigmoid_round_mul_m32d256",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "g05_ring_allreduce_split_residual_norm_shift_m32h1024",
     "g05_gate_up_fp16_acc16_m32n512k1024_v2",
     "g05_text_gate_up_fp16_acc16_m256n768k2048_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "g05_ring_rtc_then_norm_shift_m32h1024",
-    "g05_gate_up_fp16_acc16_m32n512k1024",
-    "g05_text_gate_up_fp16_acc16_m256n768k2048",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "g05_gate_up_paired_nvfp4_acc32_m32n512k1024_n128",
     "g05_o_resident_nvfp4_acc32_m32n1024k256_n80",
     "g05_down_resident_nvfp4_acc32_m32n1024k512_n64",
@@ -2060,13 +1365,8 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "grouped_parallel_linear_acc16_expert_y4",
     "lingbot2_route_compact_e32_t51_tp64",
     "topk_norm_scalar_fp16",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "lingbot2_routed_col_fp16_m64n64k512_v2",
     "lingbot2_routed_col_w8_m64n64k512_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "routed_col_parallel_linear_m608n32k128",
-    "routed_col_parallel_linear_w8a16_m592n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "lingbot2_topk_dense_route_safe",
     "llama_rms_norm_nogamma",
     "llama_rms_norm_nogamma_v16",
@@ -2085,54 +1385,27 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "lingbot2_grouped_down_w8a16_acc16_scale_shuffle",
     "lingbot2_insert_kv_t51",
     "lingbot2_shared_silu_t51_d96_vector",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "lingbot2_qkv_multibase_fp16_t51_v2",
     "lingbot2_qkv_multibase_w8_t51_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "lingbot2_qkv_multibase_fp16_t51",
-    "lingbot2_qkv_multibase_w8_t51",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "lingbot2_sdpa_t51_k275_tail",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "lingbot2_vision_fc1_gelu_fp16_v2",
     "lingbot2_vision_fc1_gelu_w8_v2",
     "lingbot2_prefill_qkv_multibase_fp16_m224_v2",
     "lingbot2_prefill_qkv_multibase_w8_m224_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "lingbot2_vision_fc1_gelu_fp16_m384n96k128",
-    "lingbot2_vision_fc1_gelu_w8_m400n80k128",
-    "lingbot2_prefill_qkv_multibase_fp16_m224",
-    "lingbot2_prefill_qkv_multibase_w8_m224",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "lingbot2_vision_sdpa_spm_b3s256h16d64_32b",
     "lingbot2_grouped_down_fp16_ordered_combine",
     "lingbot2_grouped_down_w8_ordered_combine",
     "lingbot2_topk_lane2_compact_inverse_e32_t51_tp64",
     "lingbot2_adarms_norm_shift_h768_diagonal",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "lingbot2_vision_qkv_joint_fp16_m768_v2",
     "lingbot2_vision_qkv_joint_w8_m768_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "lingbot2_vision_qkv_joint_fp16_m768",
-    "lingbot2_vision_qkv_joint_w8_m768",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "lingbot2_qk_rope_kv_t51",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "lingbot2_prefill_gateup_shared_a_w8_m224_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "lingbot2_prefill_gateup_shared_a_w8_m224",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "lingbot2_router_sigmoid_pad_t51_h768_e32",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "lingbot2_shared_gateup_resident_silu_w8_t51_h768_i96_v2",
     "lingbot2_shared_gateup_resident_silu_fp16_t51_h768_i96_v2",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "lingbot2_shared_gateup_resident_silu_w8_t51_h768_i96",
-    "lingbot2_shared_gateup_resident_silu_fp16_t51_h768_i96",
-#endif // RHINOFORGE_QWEN4_RUNTIME
     "lingbot2_ring_adarms_norm_shift_t51_h768",
     "lingbot2_prefill_qk_norm_rope_m224",
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     "hyvla_expert_gateup_swiglu_fp16_v2",
     "hyvla_vlm_gateup_swiglu_fp16_v2",
     "fused_geglu_w16a16_acc16_m80n96k512",
@@ -2310,26 +1583,9 @@ static constexpr const char* KERNEL_ID_NAMES[] = {
     "qwen4_grouped_w4a16_m1_down",
     "r22_qwen4_z8_gate_up",
     "r22_qwen4_z8_down",
-#else // RHINOFORGE_QWEN4_RUNTIME
-    "parallel_linear_w4a16_pgrp_m304n128k128",
-    "parallel_linear_w4a16_pgrp_m336n112k128",
-    "parallel_linear_w4a16_pgrp_m368n96k128",
-    "parallel_linear_w4a16_pgrp_m416n80k128",
-    "parallel_linear_w4a16_pgrp_m464n64k128",
-    "parallel_linear_w4a16_pgrp_m512n48k128",
-    "parallel_linear_w4a16_pgrp_m592n32k128",
-    "parallel_linear_w4a16_pgrp_acc32_m208n128k128",
-    "parallel_linear_w4a16_pgrp_acc32_m224n112k128",
-    "parallel_linear_w4a16_pgrp_acc32_m256n96k128",
-    "parallel_linear_w4a16_pgrp_acc32_m304n80k128",
-    "parallel_linear_w4a16_pgrp_acc32_m352n64k128",
-    "parallel_linear_w4a16_pgrp_acc32_m400n48k128",
-    "parallel_linear_w4a16_pgrp_acc32_m496n32k128",
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 static_assert(sizeof(KERNEL_ID_NAMES) / sizeof(KERNEL_ID_NAMES[0]) == static_cast<size_t>(KernelId::_COUNT),
               "KERNEL_ID_NAMES size must match KernelId::_COUNT");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 // Tile identity is generated from the same catalog as the enum/name table.
 inline KernelId parallel_linear_kernel_id(rpu_pl_tiling::WeightType type,
@@ -2351,7 +1607,6 @@ inline KernelId pi_wall_kernel_id(std::size_t ordinal) {
                 "Pi/Wall Linear candidate ordinal is out of range");
     return static_cast<KernelId>(static_cast<std::size_t>(KernelId::PI_WALL_BEGIN) + ordinal);
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 struct CachedKernel {
     std::unique_ptr<::rhino_lkn::Program_t> program;
@@ -2369,14 +1624,7 @@ public:
     // 初始化：加载所有需要的 Program 和 Kernel
     void initialize();
 
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    // Cold profile admission against the frozen public operator manifest.
-    // This does not select a fallback or load a kernel while recording a Graph.
-    void require_names(const std::vector<std::string>& names);
-
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // O(1) 快速获取 - 通过枚举 ID 直接数组索引 (推荐热点路径使用)
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // A loaded kernel is one acquire load. In lazy mode (the default) the
     // first lookup of an advertised kernel loads it; an absent one stays null.
     inline ::rhino_lkn::Kernel_t* get(KernelId id) {
@@ -2387,10 +1635,6 @@ public:
             return kernel;
         }
         return load_deferred_kernel(index);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    inline ::rhino_lkn::Kernel_t* get(KernelId id) const {
-        return fast_cache_[static_cast<size_t>(id)];
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     // Read-only payload availability for cold capability snapshots.  Callers
@@ -2423,18 +1667,13 @@ public:
     }
 
     // 检查是否已初始化
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     bool is_initialized() const {
         return initialized_.load(std::memory_order_acquire);
     }
-#else // RHINOFORGE_QWEN4_RUNTIME
-    bool is_initialized() const { return initialized_; }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Original canonical paths and immutable bytes of successful Program loads.
     std::vector<std::string> loaded_oplib_paths() const;
     std::vector<std::pair<std::string, std::string>> loaded_oplib_bytes() const;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     std::vector<std::pair<std::string, std::string>> loaded_oplib_role_digests() const;
     std::string active_oplib_sha256();
     bool has_uncertified_oplib() const;
@@ -2461,7 +1700,6 @@ public:
     // Lets a caller assert which gated routes actually have their payload
     // instead of inferring capability from whole-file op-lib identity.
     std::vector<KernelResolution> kernel_resolution() const;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Cold Graph admission from successfully loaded, audited immutable payloads.
     uint32_t graph_snapshot_program_contracts(const std::string& kernel_name) const;
@@ -2477,7 +1715,6 @@ public:
             std::shared_ptr<const std::unordered_map<std::string, uint32_t>>{},
             std::memory_order_release);
         payload_availability_.withdraw();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         std::lock_guard<std::mutex> kernels_lock(kernels_mutex_);
         // Revoke every pointer and pending load before the owners go away.
         deferred_ids_.reset();
@@ -2485,23 +1722,15 @@ public:
             fast_cache_[i].store(nullptr, std::memory_order_release);
         }
         deferred_payloads_.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
         kernels_.clear();  // unique_ptr 会自动释放 Program_t/Kernel_t
         {
             std::lock_guard<std::mutex> lock(loaded_oplib_paths_mutex_);
             loaded_oplib_paths_.clear();
             oplib_symbols_.clear();
             oplib_sha256_.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             has_uncertified_oplib_ = false;
             kernel_resolution_.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
             oplib_snapshots_.clear();  // Programs were destroyed before their files.
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-        }
-        for (size_t i = 0; i < static_cast<size_t>(KernelId::_COUNT); ++i) {
-            fast_cache_[i] = nullptr;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
         initialized_ = false;
     }
@@ -2510,11 +1739,7 @@ private:
     KernelCache() : initialized_(false) {
         // 初始化快速缓存数组为 nullptr
         for (size_t i = 0; i < static_cast<size_t>(KernelId::_COUNT); ++i) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             fast_cache_[i].store(nullptr, std::memory_order_relaxed);
-#else // RHINOFORGE_QWEN4_RUNTIME
-            fast_cache_[i] = nullptr;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
     }
     ~KernelCache() { clear(); }
@@ -2528,7 +1753,6 @@ private:
     CachedKernel load_kernel_from_oplib(
         const std::string& path, const std::string& kernel_name);
     std::shared_ptr<OplibSnapshot> oplib_snapshot(const std::string& path);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const std::unordered_set<std::string>& ref_kernel_names(const std::string& path);
     // initialize(): load now (RPU_LAZY_KERNEL_CACHE=0), or in lazy mode record where
     // the first lookup will load from. Requires kernels_mutex_.
@@ -2538,11 +1762,7 @@ private:
     // Loads a staged kernel; nullptr if the name was not staged. Requires
     // kernels_mutex_. A staged load that fails is an error, never a fallback.
     CachedKernel* load_deferred_locked(const std::string& kernel_name);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    const std::unordered_set<std::string>& kernel_manifest_names(const std::string& path);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Where a staged kernel loads from, and its audited Graph snapshot
     // contracts (a pure function of the snapshot digest and the name).
     struct DeferredPayload {
@@ -2552,39 +1772,25 @@ private:
 
     std::atomic<bool> initialized_{false};
     bool lazy_ = false;
-#else // RHINOFORGE_QWEN4_RUNTIME
-    bool initialized_;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     KernelPayloadAvailability payload_availability_;
     std::shared_ptr<const std::unordered_map<std::string, uint32_t>>
         graph_snapshot_contracts_;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     // Guards kernels_, deferred_payloads_, deferred_ids_ and the loads that fill them.
     // Lock order: kernels_mutex_ before loaded_oplib_paths_mutex_.
     mutable std::mutex kernels_mutex_;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     std::unordered_map<std::string, CachedKernel> kernels_;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     std::unordered_map<std::string, DeferredPayload> deferred_payloads_;
     // KernelIds staged for a deferred load; guarded by kernels_mutex_.
     std::bitset<static_cast<size_t>(KernelId::_COUNT)> deferred_ids_;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     mutable std::mutex loaded_oplib_paths_mutex_;
     std::set<std::string> loaded_oplib_paths_;
     std::unordered_map<std::string, std::shared_ptr<OplibSnapshot>> oplib_snapshots_;
     std::unordered_map<std::string, std::string> oplib_sha256_;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     bool has_uncertified_oplib_ = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     std::unordered_map<std::string, std::unordered_set<std::string>> oplib_symbols_;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     std::vector<KernelResolution> kernel_resolution_;
     // O(1) 访问的快速缓存数组 - 在 initialize() 时填充 (lazy: 首次使用时填充)
     std::atomic<::rhino_lkn::Kernel_t*> fast_cache_[static_cast<size_t>(KernelId::_COUNT)];
-#else // RHINOFORGE_QWEN4_RUNTIME
-    // O(1) 访问的快速缓存数组 - 在 initialize() 时填充
-    ::rhino_lkn::Kernel_t* fast_cache_[static_cast<size_t>(KernelId::_COUNT)];
-#endif // RHINOFORGE_QWEN4_RUNTIME
 };
 
 // 宏: 通过 KernelId 获取 kernel (最快，推荐使用)

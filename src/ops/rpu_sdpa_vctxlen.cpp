@@ -5,9 +5,7 @@
 // All param registers are set (including sKeyV16, sQryAcc, sKeyVx, sValVx).
 
 #include "rpu_ops.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include "rpu_sdpa_mask_address.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include "rpu_spm_allocator.h"
 #include <c10/util/Half.h>
 #include <array>
@@ -182,7 +180,6 @@ void rpu_launch_sdpa_spm_vctxlen_kernel(
     int num_cores,
     int virtual_num_cores)
 {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(num_cores >= 1 && num_cores <= 8 &&
                     virtual_num_cores >= -1 && virtual_num_cores <= 8,
                 "vctxlen SDPA requires 1..8 real cores and -1/0 or 1..8 virtual cores");
@@ -195,7 +192,6 @@ void rpu_launch_sdpa_spm_vctxlen_kernel(
     TORCH_CHECK(attn_mask_type >= 0 && attn_mask_type <= 5 &&
                     (attn_mask_type < 2 || sdpa_mask_off > 0),
                 "vctxlen SDPA requires a valid mask type and explicit mask address");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     int64_t core_num = num_cores;
     int64_t vtp = (virtual_num_cores > 0) ? virtual_num_cores : core_num;
 
@@ -255,12 +251,10 @@ void rpu_launch_sdpa_spm_vctxlen_kernel(
                               grid_dim_x, gqa_group_size,
                               head_dim_v16, head_dim_v16, head_dim_v16,
                               attn_mask_type);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
     sdpa_validate_mask_address(attn_mask_type, seq_q, seq_k, tiling.tile_m, tiling.tile_k_v16,
         {KernelId::SDPA_FLASH_ATTN_SPM_VCTXLEN, num_heads, num_kv_heads, head_dim,
          core_num, vtp, tiling.tile_n, q_off, output_off, sdpa_tmp_off, sdpa_mask_off, true});
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // KV cache addressing
     int64_t row_size = 512;
@@ -408,11 +402,7 @@ void rpu_launch_sdpa_spm_vctxlen_kernel(
 
       auto* wq = GET_QUEUE(core_num);
       wq->set_broadcast_mode(true);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       wq->set_flush_icache(true);
-#else // RHINOFORGE_QWEN4_RUNTIME
-      wq->set_flush_icache(false);
-#endif // RHINOFORGE_QWEN4_RUNTIME
       wq->enqueu_kernel(*kernel, {grid_dim_x, grid_dim_y, grid_dim_z}, core_list);
 }
 

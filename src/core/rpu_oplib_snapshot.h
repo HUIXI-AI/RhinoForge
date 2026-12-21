@@ -28,11 +28,7 @@ class OplibSnapshot {
     }
 
 public:
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     explicit OplibSnapshot(const std::string& source, std::string* initial_bytes = nullptr) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    explicit OplibSnapshot(const std::string& source) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         Fd input;
         input.value = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         require(input.value >= 0, "cannot open canonical source");
@@ -46,12 +42,10 @@ public:
             SYS_memfd_create, "rpu-oplib", MFD_CLOEXEC | MFD_ALLOW_SEALING));
         require(fd_.value >= 0, "memfd_create failed");
         size_ = static_cast<size_t>(before.st_size);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         if (initial_bytes != nullptr) {
             initial_bytes->clear();
             initial_bytes->reserve(size_);
         }
-#endif // RHINOFORGE_QWEN4_RUNTIME
         char buffer[65536];
         size_t offset = 0;
         while (offset < size_) {
@@ -66,11 +60,9 @@ public:
                 require(n > 0, "incomplete snapshot write");
                 written += static_cast<size_t>(n);
             }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             if (initial_bytes != nullptr) {
                 initial_bytes->append(buffer, static_cast<size_t>(count));
             }
-#endif // RHINOFORGE_QWEN4_RUNTIME
             offset += static_cast<size_t>(count);
         }
         require(::fstat(input.value, &after) == 0 &&
@@ -87,9 +79,7 @@ public:
     }
 
     std::string path() const { return "/proc/self/fd/" + std::to_string(fd_.value); }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     size_t size() const { return size_; }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Read only for the native payload-identity hash; the bytes remain opaque.
     // Never reopen the mutable source path, even after a successful load.

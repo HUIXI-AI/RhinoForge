@@ -6,9 +6,7 @@
 #include "rhino_launch_buffer.h"
 
 #include <torch/torch.h>  // TORCH_CHECK
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <algorithm>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 using namespace rhino_lkn;
 
@@ -63,7 +61,6 @@ SpmAllocator::AliasedPlan SpmAllocator::plan_temporary_aliased(
 {
     size_t n = requests.size();
     if (n == 0) return {};
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
     // A replay re-plans the same few request lists (residency estimate, final
     // layout check, allocation) on every forward, and first-fit below is
@@ -89,7 +86,6 @@ SpmAllocator::AliasedPlan SpmAllocator::plan_temporary_aliased(
             return memo.front().plan;
         }
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     // Per-buffer state: aligned size + computed relative offset
     struct Slot {
@@ -180,10 +176,8 @@ SpmAllocator::AliasedPlan SpmAllocator::plan_temporary_aliased(
         plan.offsets[i] = static_cast<uint32_t>(slots[i].rel_offset);
     }
     plan.peak_bytes = peak;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (memo.size() == kPlanMemoEntries) memo.pop_back();
     memo.insert(memo.begin(), PlanMemo{requests, plan});
-#endif // RHINOFORGE_QWEN4_RUNTIME
     return plan;
 }
 

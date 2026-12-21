@@ -22,7 +22,6 @@ static uint32_t float_to_u32_le(float x) {
   return u;               // On little-endian systems this matches Python "<I"
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 namespace {
 
 // CPU mappings of SPM require aligned accesses. libc memcpy may use an
@@ -62,7 +61,6 @@ void layernorm_copy_spm_to_ddr(void* ddr, const void* spm, size_t bytes) {
 
 }  // namespace
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 void rpu_launch_layernorm_kernel(const at::Tensor &input, at::Tensor &output,
                                  c10::IntArrayRef normalized_shape,
                                  const at::Tensor &weight,
@@ -75,17 +73,8 @@ void rpu_launch_layernorm_kernel(const at::Tensor &input, at::Tensor &output,
   for (auto s : input.sizes())
     n *= s;
   n /= lc;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   constexpr size_t dwidth = sizeof(c10::Half);
   size_t input_n_byte_step = lc * dwidth;
-#else // RHINOFORGE_QWEN4_RUNTIME
-  size_t lc_v16 = CeilDiv(lc, 16);
-
-  size_t dwidth = sizeof(input.options().dtype());
-  size_t lc_tail = lc;
-  size_t bank_width = SPM_BANK_SIZE / dwidth;
-  size_t input_n_byte_step = lc_tail * dwidth;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   size_t input_bytes = n * input_n_byte_step;
   size_t gamma_bytes = lc * sizeof(c10::Half);
@@ -140,15 +129,9 @@ void rpu_launch_layernorm_kernel(const at::Tensor &input, at::Tensor &output,
   c10::Half *betap = bias.data_ptr<c10::Half>();
   c10::Half *outputp = output.data_ptr<c10::Half>();
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   layernorm_copy_ddr_to_spm(spm_core0_input.get_cpu_ptr(), inputp, input_bytes);
   layernorm_copy_ddr_to_spm(spm_core0_gamma.get_cpu_ptr(), gammap, gamma_bytes);
   layernorm_copy_ddr_to_spm(spm_core0_beta.get_cpu_ptr(), betap, beta_bytes);
-#else // RHINOFORGE_QWEN4_RUNTIME
-  ddr_to_spm(spm_core0_input.get_cpu_ptr(), inputp, input_bytes);
-  ddr_to_spm(spm_core0_gamma.get_cpu_ptr(), gammap, gamma_bytes);
-  ddr_to_spm(spm_core0_beta.get_cpu_ptr(), betap, beta_bytes);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
   uint32_t one_lcth_u32 = float_to_u32_le(one_lcth);
 
@@ -178,11 +161,7 @@ void rpu_launch_layernorm_kernel(const at::Tensor &input, at::Tensor &output,
   wq->enqueu_kernel(
       *kernel, {(uint16_t)CeilDiv(n, n_per_wrp), (uint16_t)1, (uint16_t)1}, {0});
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
   layernorm_copy_spm_to_ddr(outputp, spm_core0_output.get_cpu_ptr(), output_bytes);
-#else // RHINOFORGE_QWEN4_RUNTIME
-  spm_to_ddr(outputp, spm_core0_output.get_cpu_ptr(), output_bytes);
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 // ============================================================================

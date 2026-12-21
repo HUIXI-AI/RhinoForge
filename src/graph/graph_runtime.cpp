@@ -7,10 +7,8 @@
 #include "graph/graph_runtime.h"
 #include "core/rpu_tensor_ops.h"
 #include "core/rpu_runtime_state.h"
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 #include "graph/graph_async_end.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include <ATen/record_function.h>
 #include <algorithm>
@@ -1267,7 +1265,6 @@ void validate_graph_runtime_policy(
             (!runtime_policy.qwen35_legacy_27b_sdk_budget &&
              runtime_policy.graph_arena_count == 4),
         "GraphRuntimePolicy dense 27B requires four arenas and no legacy owner");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(
         !runtime_policy.g05_compact_ar_action_sdk_budget ||
             (runtime_policy.execution_core_count == 8 &&
@@ -1275,7 +1272,6 @@ void validate_graph_runtime_policy(
              !runtime_policy.qwen35_dense_27b_sdk_budget),
         "GraphRuntimePolicy G0.5 LIBERO action budget requires TP8 and no "
         "Qwen3.5 27B owner");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     const auto defer_mode = static_cast<uint8_t>(
         runtime_policy.host_op_defer_mode);
     TORCH_CHECK(
@@ -1343,26 +1339,16 @@ bool prepare_graph_runtime_arenas(const GraphRuntimePolicy& runtime_policy) {
     return true;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 RpuKernelGraph::RpuKernelGraph(GraphRuntimePolicy runtime_policy, bool require_single_segment)
-#else // RHINOFORGE_QWEN4_RUNTIME
-RpuKernelGraph::RpuKernelGraph(GraphRuntimePolicy runtime_policy)
-#endif // RHINOFORGE_QWEN4_RUNTIME
     : lifetime_retirement_(next_graph_lifetime_id()),
       graph_lifetime_id_(lifetime_retirement_.lifetime_id),
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
       runtime_policy_(std::move(runtime_policy)),
       require_single_segment_(require_single_segment) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-      runtime_policy_(std::move(runtime_policy)) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     validate_graph_runtime_policy(runtime_policy_);
 }
 
 RpuKernelGraph::~RpuKernelGraph() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait_for_graph(this, "graph_destroy");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // Return process-wide retained-slot tokens even when a cache entry is
     // destroyed directly without a prior invalidate(). Queue destruction
     // precedes the kernels referenced by its mutable parameter bindings.
@@ -1452,9 +1438,7 @@ void RpuExecutionCoordinator::exit_graph_noexcept(
 
 RpuExecutionCoordinator::Claim RpuExecutionCoordinator::enter_physical(
         const char* operation) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("coordinator_physical");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "physical execution claim requires an operation name");
     auto& state = process_execution_state();
@@ -1521,9 +1505,7 @@ void RpuExecutionCoordinator::require_no_physical_claim(
 
 void RpuExecutionCoordinator::require_graph_quiescent(
         const char* operation) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("coordinator_quiescent");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "Graph-quiescent check requires an operation name");
     auto& state = process_execution_state();
@@ -1589,9 +1571,7 @@ RpuExecutionCoordinator::Claim RpuExecutionCoordinator::enter_cleanup(
         const char* operation,
         bool shutting_down,
         const char* owned_graph_diagnostic) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("coordinator_cleanup");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "runtime cleanup claim requires an operation name");
     auto& state = process_execution_state();
@@ -1679,9 +1659,7 @@ uint64_t RpuExecutionCoordinator::begin_reconfigure(
 
 uint64_t RpuExecutionCoordinator::begin_reconfigure(
         uint64_t attempt_token, const char* operation) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("coordinator_reconfigure");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "hot reconfigure requires an operation name");
     auto& state = process_execution_state();
@@ -1714,9 +1692,7 @@ uint64_t RpuExecutionCoordinator::begin_reconfigure_with_quiesce(
         ReconfigureCallback quiesce,
         uint64_t attempt_token,
         const char* operation) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("coordinator_reconfigure");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0' && quiesce,
                 "hot reconfigure quiesce requires a callback and operation");
     auto& state = process_execution_state();
@@ -1980,9 +1956,7 @@ RpuExecutionCoordinator::enter_graph_invalidation(
         const char* operation,
         uint64_t expected_physical_token,
         bool& physical_claim_active) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("coordinator_graph_invalidation");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "Graph invalidation admission requires an operation name");
     auto& state = process_execution_state();
@@ -2139,17 +2113,9 @@ bool rpu_execution_reconfigure_abort_attempt(int64_t attempt_token) {
 }
 
 std::shared_ptr<RpuKernelGraph> make_registered_rpu_kernel_graph(
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         GraphRuntimePolicy runtime_policy, bool require_single_segment) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        GraphRuntimePolicy runtime_policy) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     validate_graph_runtime_policy(runtime_policy);
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     auto graph = std::make_shared<RpuKernelGraph>(std::move(runtime_policy), require_single_segment);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    auto graph = std::make_shared<RpuKernelGraph>(std::move(runtime_policy));
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto& registry = registered_graph_registry();
     std::lock_guard<std::mutex> lock(registry.mutex);
     registry.graphs.emplace_back(graph);
@@ -2203,9 +2169,7 @@ bool RpuKernelGraph::has_active() {
 
 void RpuKernelGraph::check_direct_immediate_dma_allowed(
         const char* operation) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("immediate_dma");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(operation != nullptr && *operation != '\0',
                 "direct/immediate DMA admission requires an operation name");
     RpuExecutionCoordinator::check_current_thread_execution_allowed(operation);
@@ -2807,11 +2771,7 @@ void RpuKernelGraph::verify_semantic_spm_producer_yield_replay_arm(
         ": semantic SPM producer-yield Graph is stale or unarmed");
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 bool RpuKernelGraph::verify_semantic_spm_producer_yield_end_preflight() {
-#else // RHINOFORGE_QWEN4_RUNTIME
-void RpuKernelGraph::verify_semantic_spm_producer_yield_end_preflight() {
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(!semantic_spm_producer_yield_poisoned_ &&
                     !pending_semantic_spm_producer_yield_.has_value(),
                 "RpuKernelGraph: semantic SPM producer yield is poisoned or "
@@ -2820,11 +2780,7 @@ void RpuKernelGraph::verify_semantic_spm_producer_yield_end_preflight() {
     TORCH_CHECK(observed == has_semantic_spm_producer_yield_nodes_,
                 "RpuKernelGraph: semantic SPM producer yield marker state "
                 "drifted from the retained Graph");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (!observed) return false;
-#else // RHINOFORGE_QWEN4_RUNTIME
-    if (!observed) return;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
     const std::shared_ptr<const uint64_t> owner =
         semantic_spm_producer_yield_owner_generation_.lock();
@@ -2844,20 +2800,14 @@ void RpuKernelGraph::verify_semantic_spm_producer_yield_end_preflight() {
                     "RpuKernelGraph: producer-yield BUILD must remain signed "
                     "and cannot carry a replay arm");
         semantic_spm_producer_yield_id_digest_ = digest;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         return true;
-#else // RHINOFORGE_QWEN4_RUNTIME
-        return;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     TORCH_CHECK(state_ == State::REPLAYING &&
                     digest == semantic_spm_producer_yield_id_digest_,
                 "RpuKernelGraph: semantic SPM producer-yield Graph topology "
                 "drifted before REPLAY");
     verify_semantic_spm_producer_yield_replay_arm("RpuKernelGraph::end");
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     return true;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 
 void RpuKernelGraph::verify_composite_fmb_end_preflight() const {
@@ -2928,10 +2878,8 @@ void RpuKernelGraph::check_foreign_graph_execution_allowed(
         return;
     }
     const RpuKernelGraph* outer = active_stack_.back();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(!outer->require_single_segment_, operation,
                 " is forbidden inside a single-segment Graph scope");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(
         !outer->has_semantic_dma_nodes_ &&
             !outer->has_semantic_spm_producer_yield_nodes_ &&
@@ -2952,16 +2900,12 @@ void RpuKernelGraph::check_foreign_graph_execution_allowed(
 }
 
 void RpuKernelGraph::begin_impl(const std::optional<GraphSignature>& sig) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait_for_graph(this, "begin_same_graph");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     auto execution_claim = RpuExecutionCoordinator::enter_graph(
         "RpuKernelGraph::begin");
     GraphClaimRollback execution_rollback(execution_claim);
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(!rpu_graph_async_end_unconfirmed(), "RPU device has an unconfirmed async graph completion");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(!scope_open_,
                 "RpuKernelGraph: begin() called twice without end()");
     // begin_impl itself owns signed-hit versus fresh-recapture admission.
@@ -3065,10 +3009,8 @@ void RpuKernelGraph::begin_impl(const std::optional<GraphSignature>& sig) {
         for (auto& r : tier3_oneshot_transient_owners_) r.mark_released();
         tier3_oneshot_transient_owners_.clear();
         tier3_oneshot_transient_tensors_.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         safe_split_boundaries_.clear();
         preload_prologue_spans_.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
         last_stats_ = {};
         last_stats_.hwperf_evidence_failure_total = hwperf_evidence_failure_total_;
         pending_kernel_id_.reset();
@@ -3170,11 +3112,9 @@ bool RpuKernelGraph::force_oneshot_on_replay_enabled() const {
 }
 
 void RpuKernelGraph::end() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (state_ != State::REPLAYING || force_oneshot_on_replay_enabled()) {
         rpu_graph_async_end_wait("end");
     }
-#endif // RHINOFORGE_QWEN4_RUNTIME
     RpuExecutionCoordinator::check_current_thread_execution_allowed(
         "RpuKernelGraph::end");
     TORCH_CHECK(scope_open_ && execution_claim_.has_value() &&
@@ -3186,12 +3126,8 @@ void RpuKernelGraph::end() {
                 "RpuKernelGraph: end() without matching begin() or non-top of "
                 "active stack");
     verify_composite_fmb_end_preflight();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const bool semantic_spm_producer_yield_markers =
         verify_semantic_spm_producer_yield_end_preflight();
-#else // RHINOFORGE_QWEN4_RUNTIME
-    verify_semantic_spm_producer_yield_end_preflight();
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(!canonical_dma_poisoned_ &&
                     !canonical_dma_callback_active_ &&
                     !canonical_dma_burst_permit_.active,
@@ -3240,10 +3176,8 @@ void RpuKernelGraph::end() {
 
     switch (state_) {
     case State::RECORDING:
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         TORCH_CHECK(!require_single_segment_ || !nodes_.empty(),
                     "Single-segment Graph cannot be empty");
-#endif // RHINOFORGE_QWEN4_RUNTIME
         if (nodes_.empty()) {
             // 空 capture（整个 scope 没提交任何 kernel）→ 直接落回 PASSTHROUGH
             pending_signature_.reset();
@@ -3321,9 +3255,7 @@ void RpuKernelGraph::end() {
         // execute / post-flush / stats 四段,Chrome tracing / Perfetto 里直接
         // 搜 `rpu_graph::*`。无语义改变。
         RECORD_FUNCTION("rpu_graph::end_REPLAYING", {});
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         bool async_end_submitted = false;
-#endif // RHINOFORGE_QWEN4_RUNTIME
         // REPLAYING 同样需要 pre + post 双 flush。
         // 原因：虽然 data node 不会在 REPLAYING 期 eager 写 DDR，但本轮
         // forward 里仍可能有 CPU fallback / host tensor op 先产出 DDR 输入，
@@ -3346,7 +3278,6 @@ void RpuKernelGraph::end() {
                 execute_graph_oneshot();
                 segments_.clear();
             } else {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                 end_scanned_semantic_spm_producer_yield_markers_ =
                     semantic_spm_producer_yield_markers;
                 // Async replay end: a top-level Graph of an opted-in policy
@@ -3367,12 +3298,8 @@ void RpuKernelGraph::end() {
                     rpu_graph_async_end_wait_for_graph(this, "end_failure");
                     throw;
                 }
-#else // RHINOFORGE_QWEN4_RUNTIME
-                execute_graph_for_replaying();
-#endif // RHINOFORGE_QWEN4_RUNTIME
             }
         }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         bool post_flush_deferred = false;
         if (async_end_submitted) {
             // The final segment is still running: hand the post-execution
@@ -3392,9 +3319,6 @@ void RpuKernelGraph::end() {
                 tensor_refs_);
         }
         if (!post_flush_deferred) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        {
-#endif // RHINOFORGE_QWEN4_RUNTIME
             RECORD_FUNCTION("rpu_graph::flush_post", {});
             flush_boundary_ptrs();
             flush_kernel_register_outer_fast_force_post_visibility();
@@ -3479,9 +3403,7 @@ void RpuKernelGraph::end() {
 // =============================================================================
 
 void RpuKernelGraph::abort() {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("abort");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // 已经 end/abort 过或从未 begin:保持幂等 no-op。打开的 scope 则先验证
     // process claim；foreign thread 即使没有这条线程的 TLS stack 也必须拒绝，
     // 不能把 owner 的 claim 静默遗留。
@@ -3538,9 +3460,7 @@ void RpuKernelGraph::invalidate() {
 }
 
 void RpuKernelGraph::invalidate_impl(bool from_abort) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     rpu_graph_async_end_wait("invalidate");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(from_abort || !scope_open_,
                 "RpuKernelGraph: invalidate is forbidden while a Graph scope "
                 "is open; use abort for scope cleanup");
@@ -3553,10 +3473,8 @@ void RpuKernelGraph::invalidate_impl(bool from_abort) {
     kernels_.clear();
     nodes_.clear();
     segments_.clear();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     safe_split_boundaries_.clear();
     preload_prologue_spans_.clear();
-#endif // RHINOFORGE_QWEN4_RUNTIME
     // invalidate 是硬重置:录制状态没了,keep_alive 的引用也就没有持有的理由。
     // 保持三条生命周期入口(begin_impl PASSTHROUGH / end / invalidate←abort)
     // 对称,免得下一个 keep_alive 生产方继承一个静默的滞留窗口。
@@ -3641,10 +3559,8 @@ void RpuKernelGraph::invalidate_impl(bool from_abort) {
 // 多次调用时只保留第一个 reason(避免后面 op 把更早的根因覆盖掉)。
 
 void RpuKernelGraph::mark_non_replayable(std::string reason) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     TORCH_CHECK(!require_single_segment_,
                 "Single-segment Graph forbids non-replayable downgrade");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     TORCH_CHECK(!pending_semantic_spm_producer_yield_.has_value() &&
                     !has_semantic_spm_producer_yield_nodes_ &&
                     !semantic_spm_producer_yield_poisoned_,
@@ -3716,7 +3632,6 @@ void RpuKernelGraph::flush_boundary_ptrs() {
         }
     }
     last_stats_.boundary_flush_count = boundary_flush_ptrs_.size();
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }
 
 std::vector<void*> RpuKernelGraph::post_execution_flush_ptrs() {
@@ -3749,7 +3664,6 @@ std::vector<void*> RpuKernelGraph::post_execution_flush_ptrs() {
         }
     }
     return out;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }
 // S2 / G1.5 — _to_copy admission:HostCallback stable storage tracking
 // =============================================================================
@@ -3858,13 +3772,9 @@ void RpuKernelGraph::register_host_callback_persistent_stable(
     if (v.host_base == 0 || v.nbytes == 0) return;
     push_unique_owner(host_callback_persistent_owners_, v);
     if (to_copy_log_enabled()) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         std::cerr << "[STABLE-REG persist] host=0x" << std::hex << v.host_base
                   << " dev=0x" << v.dev_base << std::dec
                   << " nbytes=" << v.nbytes
-#else // RHINOFORGE_QWEN4_RUNTIME
-        std::cerr << "[STABLE-REG persist] nbytes=" << v.nbytes
-#endif // RHINOFORGE_QWEN4_RUNTIME
                   << " dtype=" << stable.scalar_type()
                   << " sizes=" << stable.sizes() << "\n";
     }
@@ -3876,13 +3786,9 @@ void RpuKernelGraph::register_host_callback_live_tier1_out(
     if (v.host_base == 0 || v.nbytes == 0) return;
     push_unique_range(host_callback_live_tier1_out_ranges_, v);
     if (to_copy_log_enabled()) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         std::cerr << "[STABLE-REG live] host=0x" << std::hex << v.host_base
                   << " dev=0x" << v.dev_base << std::dec
                   << " nbytes=" << v.nbytes
-#else // RHINOFORGE_QWEN4_RUNTIME
-        std::cerr << "[STABLE-REG live] nbytes=" << v.nbytes
-#endif // RHINOFORGE_QWEN4_RUNTIME
                   << " dtype=" << fresh_out_arg.scalar_type()
                   << " sizes=" << fresh_out_arg.sizes() << "\n";
     }
@@ -4055,7 +3961,6 @@ std::vector<int> RpuKernelGraph::resolve_recording_input_deps(
     std::sort(deps.begin(), deps.end());
     return deps;
 }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 void RpuKernelGraph::mark_safe_split_boundary() {
     if (state_ != State::RECORDING) return;
@@ -4144,4 +4049,3 @@ RpuKernelGraph& ScopedEagerAtomicBatch::graph_for(int num_cores) {
     }
     return *graph;
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME

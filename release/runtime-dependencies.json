@@ -1,23 +1,22 @@
 {
   "schema_version": 1,
-  "op_abi_epoch": 1,
+  "profile": "qwen4-r45",
+  "op_abi_epoch": 3,
+  "backend_source_base": "484f5769551cd8783b15f20211e84ee948da1083",
   "launch_kernel": {
-    "commit": "3dd1b410f5f46373997fef3dfbf9b67eecec6a84",
-    "version": "1.2.0",
-    "release_version": "1.2.0",
-    "cmake_version": "1.2.0",
-    "abi_version": 1
+    "version": "1.3.0",
+    "commit": "860a6e2a682028fbadc75226a952924645a05716",
+    "abi_version": 1,
+    "sha256": "c80a0eb51ef45750fa6848d87a257e0ef47ad6538a9e816a8b4f4f7a4ade8b7f",
+    "cmake_version": "1.3.0",
+    "release_version": "1.3.0"
   },
   "artifacts": {
     "rhino_ops_main": {
-      "path": "rhinoOpLib_current.ref",
-      "sha256": "306bd54a56bcf4106ca029adceabebb7446592c333805daf67528b77bcb46417",
-      "commit": "63ff35f902e3f34d7bac00afc04970b3115cd50b"
-    },
-    "rhino_ops_expansion": {
-      "path": "rhinoExpansionOpLib_current.ref",
-      "sha256": "192cf67ccd8ebf88f38c1bbc295a961bad21068afce77de3fcd236b3361e84e8",
-      "commit": "f8d6b94b67d1be9416e35e79b5f8f94b03e7fab2"
+      "path": "ops/rhinoOpLib_current.ref",
+      "commit": "48fcb1426077b8023183b741358a922db898ba28",
+      "sha256": "91310c4987b1e02d44cf55fd22dfea488bc373fdb87b8398a41f2560b641d096",
+      "sidecar_sha256": "b9aa610f671c22120a43500d8204a218994e6db013fcd2ad0592e5fcacb4bb2f"
     }
   }
 }

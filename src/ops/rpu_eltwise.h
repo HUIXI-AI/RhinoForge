@@ -101,7 +101,6 @@ inline const ValuOpInfo& get_valu_op_info(ValuOpType type) {
     return valu_op_array[static_cast<uint8_t>(type)];
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 // These tiled binary programs implement the basic ALU operations and six
 // comparison routines. Other custom tags have no corresponding routine.
 constexpr bool supports_binary_tile_comparison_dispatch(ValuOpType type) {
@@ -112,7 +111,6 @@ constexpr bool supports_binary_tile_comparison_dispatch(ValuOpType type) {
                          (op.custom_op >= 32 && op.custom_op <= 37));
 }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 // -----------------------------------------------------------------------------
 // 非热点函数 - 保留 unordered_map 实现
 // -----------------------------------------------------------------------------

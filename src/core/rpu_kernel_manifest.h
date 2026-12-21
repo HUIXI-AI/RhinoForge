@@ -1,30 +1,22 @@
 #pragma once
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 #include "rpu_sha256.h"
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <sstream>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <stdexcept>
 #include <string>
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 #include <string_view>
-#endif // RHINOFORGE_QWEN4_RUNTIME
 #include <system_error>
 #include <unordered_set>
 
 namespace rpu_kernel_manifest {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
 inline constexpr std::uintmax_t kMaxManifestBytes = 1024 * 1024;
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
 inline bool valid_kernel_name(const std::string& name) {
     if (name.empty() || name.size() > 255) return false;
@@ -41,7 +33,6 @@ inline bool valid_kernel_name(const std::string& name) {
     return true;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 inline bool valid_sha256_hex(std::string_view digest) {
     if (digest.size() != 64) return false;
     for (char c : digest) {
@@ -56,37 +47,18 @@ inline std::string read_regular_file_bounded(
     const std::filesystem::path& path,
     std::uintmax_t max_bytes,
     const char* kind) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-inline std::unordered_set<std::string> load(
-    const std::filesystem::path& canonical_asset) {
-    const std::filesystem::path manifest(canonical_asset.string() + ".kernels");
-#endif // RHINOFORGE_QWEN4_RUNTIME
     std::error_code error;
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     if (!std::filesystem::is_regular_file(path, error) || error) {
         throw std::runtime_error(std::string(kind) +
                                  " is missing or is not a regular file: " +
                                  path.string());
-#else // RHINOFORGE_QWEN4_RUNTIME
-    if (!std::filesystem::is_regular_file(manifest, error) || error) {
-        throw std::runtime_error("kernel manifest is missing or is not a regular file: " +
-                                 manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const auto size = std::filesystem::file_size(path, error);
     if (error || size > max_bytes) {
         throw std::runtime_error(std::string(kind) +
                                  " is unreadable or exceeds limit: " +
                                  path.string());
-#else // RHINOFORGE_QWEN4_RUNTIME
-    const auto size = std::filesystem::file_size(manifest, error);
-    if (error || size > 1024 * 1024) {
-        throw std::runtime_error("kernel manifest is unreadable or exceeds 1 MiB: " +
-                                 manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         throw std::runtime_error(std::string(kind) + " cannot be opened: " +
@@ -105,9 +77,7 @@ inline std::unordered_set<std::string> load(
     }
     return content;
 }
-#endif // RHINOFORGE_QWEN4_RUNTIME
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 struct ParsedHeader {
     bool is_v2 = false;
     std::uintmax_t declared_size = 0;
@@ -121,26 +91,17 @@ inline std::unordered_set<std::string> parse_manifest_stream(
     std::uintmax_t expected_size,
     std::string_view expected_sha256,
     bool has_expected_sha256) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-    std::ifstream input(manifest);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     std::string line;
     auto read_line = [&]() {
         if (!std::getline(input, line)) return false;
         if (!line.empty() && line.back() == '\r') line.pop_back();
         return true;
     };
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 
     if (!read_line() ||
         (line != "rhinoforge-kernels-v1" && line != "rhinoforge-kernels-v2")) {
         throw std::runtime_error("invalid kernel manifest header: " + label);
-#else // RHINOFORGE_QWEN4_RUNTIME
-    if (!read_line() || line != "rhinoforge-kernels-v1") {
-        throw std::runtime_error("invalid kernel manifest header: " + manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
     const bool is_v2 = (line == "rhinoforge-kernels-v2");
     if (has_expected_sha256 && !is_v2) {
         throw std::runtime_error(
@@ -148,32 +109,18 @@ inline std::unordered_set<std::string> parse_manifest_stream(
             label);
     }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (!read_line() || line.rfind("asset-size=", 0) != 0) {
         throw std::runtime_error("kernel manifest is missing asset-size: " +
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                  label);
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                 manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     const std::string size_text = line.substr(sizeof("asset-size=") - 1);
     std::uintmax_t declared_size = 0;
     const auto parsed = std::from_chars(
         size_text.data(), size_text.data() + size_text.size(), declared_size);
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    const auto asset_size = std::filesystem::file_size(canonical_asset, error);
-#endif // RHINOFORGE_QWEN4_RUNTIME
     if (size_text.empty() || parsed.ec != std::errc{} ||
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
         parsed.ptr != size_text.data() + size_text.size() ||
         declared_size != expected_size) {
-#else // RHINOFORGE_QWEN4_RUNTIME
-        parsed.ptr != size_text.data() + size_text.size() || error ||
-        declared_size != asset_size) {
-#endif // RHINOFORGE_QWEN4_RUNTIME
         throw std::runtime_error("kernel manifest asset-size mismatch: " +
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                  label);
     }
 
@@ -190,53 +137,32 @@ inline std::unordered_set<std::string> parse_manifest_stream(
             throw std::runtime_error(
                 "kernel manifest asset-sha256 mismatch: " + label);
         }
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                 manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
 
     std::unordered_set<std::string> names;
     std::string previous;
-#if !defined(RHINOFORGE_QWEN4_RUNTIME)
-    size_t line_number = 2;
-#endif // RHINOFORGE_QWEN4_RUNTIME
     while (read_line()) {
         ++line_number;
         if (!valid_kernel_name(line)) {
             throw std::runtime_error("invalid kernel name at line " +
                                      std::to_string(line_number) + " of " +
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                      label);
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                     manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
         if (!previous.empty() && line <= previous) {
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
             throw std::runtime_error(
                 "kernel names must be unique and sorted at line " +
                 std::to_string(line_number) + " of " + label);
-#else // RHINOFORGE_QWEN4_RUNTIME
-            throw std::runtime_error("kernel names must be unique and sorted at line " +
-                                     std::to_string(line_number) + " of " +
-                                     manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
         }
         previous = line;
         names.insert(line);
     }
     if (!input.eof() || names.empty()) {
         throw std::runtime_error("kernel manifest is empty or unreadable: " +
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
                                  label);
-#else // RHINOFORGE_QWEN4_RUNTIME
-                                 manifest.string());
-#endif // RHINOFORGE_QWEN4_RUNTIME
     }
     return names;
 }
 
-#if defined(RHINOFORGE_QWEN4_RUNTIME)
 }  // namespace detail
 
 inline std::unordered_set<std::string> load_from_text_or_path(
@@ -331,5 +257,4 @@ inline std::unordered_set<std::string> load(
                                          {}, false);
 }
 
-#endif // RHINOFORGE_QWEN4_RUNTIME
 }  // namespace rpu_kernel_manifest

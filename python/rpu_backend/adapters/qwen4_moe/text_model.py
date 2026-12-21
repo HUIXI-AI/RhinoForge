@@ -420,6 +420,8 @@ class Text:
         return self.w.linear((y * gate.sigmoid()).flatten(1), p + ".o_proj")
 
     def moe(self, x, p):
+        if getattr(self.w, "w8_expert_layers", ()):
+            raise ValueError("W8 experts require the installed target stack")
         if self.fused_decode and self._single(x) and p + ".experts" in self.w.cache:
             return self.w.decode_moe(x, p)
         if self._single(x):
@@ -492,6 +494,8 @@ class Text:
         return x + self.moe(u, p + ".mlp")[:, None] * alpha
 
     def draft_input(self, emb, hidden, *, pack=False):
+        if getattr(self.w, "w8_expert_layers", ()):
+            raise ValueError("W8 experts require greedy target execution without a draft")
         e = self.norm(emb, "mtp.pre_fc_norm_embedding")
         h = self.norm(hidden, "mtp.pre_fc_norm_hidden")
         if pack:
@@ -529,6 +533,8 @@ class Text:
 
     def draft_block(self, emb, hidden):
         """Pack a fixed-width shifted draft graph and hide all padded rows."""
+        if getattr(self.w, "w8_expert_layers", ()):
+            raise ValueError("W8 experts require greedy target execution without a draft")
         n = len(emb)
         packed = emb.new_empty(640, 2048)
         packed[:n] = self.norm(emb, "mtp.pre_fc_norm_embedding")
@@ -550,6 +556,8 @@ class Text:
         The one-layer draft has no recurrent state after its attention. Neither
         the MoE nor the output logits affect the next step's keys and values.
         """
+        if getattr(self.w, "w8_expert_layers", ()):
+            raise ValueError("W8 experts require greedy target execution without a draft")
         if self.w.graph is None:
             return self.forward(tokens, cache, draft_hidden=hidden)[2]
         state = dict(cache or {})
@@ -683,6 +691,9 @@ class Text:
         _verification=None,
         _choose=False,
     ):
+        if ((trace is not None or draft_hidden is not None or _verification is not None)
+                and (getattr(self.w, "w8_attention_layers", ()) or getattr(self.w, "w8_expert_layers", ()))):
+            raise ValueError("W8 overrides only support greedy target execution without layer tracing")
         state = dict(cache or {})
         start = state.get("position", 0)
         wide = (
@@ -762,6 +773,8 @@ class Text:
 
                 x = decode(self, x, ple, state, pos)
             else:
+                if getattr(self.w, "w8_expert_layers", ()):
+                    raise ValueError("W8 experts require the installed target stack")
                 for i in range(40):
                     p = BASE + f"layers.{i}"
                     if i == 1:

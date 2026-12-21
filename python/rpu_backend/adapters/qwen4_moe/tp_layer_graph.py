@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from .sparse_kv_cache import CompactKV, DeviceKV, prompt_alignment
+from .sparse_kv_cache import DEVICE_INDEX_START, CompactKV, DeviceKV, prompt_alignment
 from .checkpoint_weights import BASE, pack_gdn
 
 
@@ -40,6 +40,9 @@ def install(model):
         padded[:, :4] = inject.T
         return [norm.half().to("rpu"), down, up, w.prepare(padded.flatten(0, 1), "fp16")[0]]
 
+    experts = getattr(w, "w8_expert_layers", ())
+    if experts and (not w.packed_stack or getattr(w, "fused_draft", False)):
+        raise ValueError("W8 experts require the installed greedy target stack")
     layers = []
     projections = []
     for i in range(41 if getattr(w, "fused_draft", False) else 40):
@@ -53,7 +56,16 @@ def install(model):
             mixer = fn(p + ".linear_attn")
         mlp = p + ".mlp"
         key = mlp + ".experts"
-        if key not in w.cache:
+        if i in experts:
+            from ...quant.qwen4_w8_experts import pack_expert_layer
+
+            if key in w.cache:
+                raise ValueError("W8 expert layer already has cached weights")
+            w.release_sources()
+            bank = pack_expert_layer(w.expert_fp8_source, i)
+            w.cache[key] = tuple(bank[k].to("rpu") for k in ("gu", "gs", "down", "ds"))
+            del bank
+        elif key not in w.cache:
             w.release_sources()
             w.cache[key] = _prepare(w, key)
         shared = []
@@ -84,7 +96,16 @@ def install(model):
         )
     ids = torch.arange(256, dtype=torch.float16).to("rpu")
     if w.packed_stack:
-        w.graph.install_sharded_stack(layers, ids, projections)
+        # Bit zero selects layer 3 for attention and layer 0 for experts.
+        # A uniform W8 stack uses its native QKV layout and no overrides.
+        mask = sum(1 << (i // 4) for i in w.w8_attention_layers)
+        if experts:
+            expert_mask = sum(1 << i for i in experts)
+            w.graph.install_w8_experts(layers, ids, projections, mask, expert_mask)
+        elif mask:
+            w.graph.install_mixed_attention(layers, ids, projections, mask)
+        else:
+            w.graph.install_sharded_stack(layers, ids, projections)
         if getattr(w, "fused_draft", False):
             w.graph.install_draft_fc(
                 w.dense_parts("mtp.fc_embedding")[0][0], w.dense_parts("mtp.fc_hidden")[0][0]
@@ -162,6 +183,8 @@ def verification_groups(rows):
 
 
 def verify(model, x, ple, state, pos, snapshots):
+    if getattr(model.w, "w8_expert_layers", ()):
+        raise ValueError("W8 experts require greedy target execution without verification")
     install_chunk(model)
     install_selection(model)
     position = int(pos[0])
@@ -240,7 +263,9 @@ def compact_branches(w, layer):
 
 
 def projection_rows(w, i):
-    precision = "w4" if w.stack_w4 else "w8"
+    # Only QKV and O use this override. The shared-KV row order, gates,
+    # shared experts and the fast GDN path follow the base stack layout.
+    precision = "w4" if w.stack_w4 and i not in w.w8_attention_layers else "w8"
     p = layer_name(i) + "."
     if i == 40 or i % 4 == 3:
         p += "self_attn."
@@ -462,7 +487,7 @@ def prefill_tail(model, x, ple, state, start):
 def device_prompt(w, position):
     # Below this point the worker can overlap FP32 selection with the
     # preceding block. Longer prompts amortize a separate striped graph.
-    return w.sparse_kv and w.rpu_selection and position >= 32768
+    return w.sparse_kv and w.rpu_selection and position >= DEVICE_INDEX_START
 
 
 def _merge_blocks(w, start, length):

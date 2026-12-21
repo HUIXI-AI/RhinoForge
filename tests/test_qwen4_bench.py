@@ -2,9 +2,7 @@
 
 import hashlib
 import json
-import sys
 import tomllib
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -29,16 +27,31 @@ def test_short_retest_matches_1212_ledger():
     assert all("input_ids" not in c for c in inventory)
 
 
-def test_synthetic_cases_have_fixed_lengths_and_no_embedded_chat_tokens():
-    cases, eos = bench.load_cases("4k")
+@pytest.mark.parametrize("suite,length,budget", [("4k", 4096, 1024), ("8k", 8192, 384)])
+def test_synthetic_cases_have_fixed_lengths_and_no_embedded_chat_tokens(suite, length, budget):
+    cases, eos = bench.load_cases(suite)
     assert not eos
     assert [c["phase"] for c in cases] == ["warmup"] * 2 + ["test"] * 5
     assert len({c["input_ids_sha256"] for c in cases}) == len(cases)
     for case in cases:
-        assert len(case["input_ids"]) == case["input"] == 4096
-        assert case["max_new_tokens"] == 1024
+        assert len(case["input_ids"]) == case["input"] == length
+        assert case["max_new_tokens"] == budget
         assert max(case["input_ids"][16:-7]) < 248044
         assert "token_ids_sha256" not in case
+
+
+def test_guarded_8k_needs_actual_graph_emission(tmp_path, model):
+    path = tmp_path / "guarded.json"
+    args = ["--mode", "m1-optimized", "--suite", "8k", "--guarded-qsa", "--root", "model",
+            "--expert-cache", "cache", "--output", str(path)]
+    with pytest.raises(RuntimeError, match="did not reach"):
+        bench.main(args)
+    assert model.closed and not path.exists()
+    model.graph_stats = lambda: {"invariant_ok": 1, "guarded_qsa_emissions": 10}
+    assert bench.main(args) == 0
+    result = json.loads(path.read_text())
+    assert result["summary"]["decode_intervals"] == 5 * 383
+    assert result["samples"][-1]["graph_stats"]["guarded_qsa_emissions"] == 10
 
 
 def test_summary_uses_measured_tokens_and_post_first_intervals():
@@ -58,6 +71,8 @@ def test_summary_uses_measured_tokens_and_post_first_intervals():
 
 
 class FakeModel:
+    expert_scale_method = "absmax"
+
     def __init__(self):
         self.calls = 0
         self.closed = False
@@ -86,16 +101,35 @@ def model(monkeypatch):
         instance.load = (root, kwargs)
         return instance
 
-    loader = SimpleNamespace(from_pretrained=from_pretrained)
-    api = SimpleNamespace(RPUModelForConditionalGeneration=loader)
-    monkeypatch.setitem(sys.modules, "rpu_backend.api", api)
+    from rpu_backend.api import RPUModelForConditionalGeneration
+    monkeypatch.setattr(RPUModelForConditionalGeneration, "from_pretrained", staticmethod(from_pretrained))
     return instance
+
+
+@pytest.mark.parametrize("mode", [m for m in bench.MODES if m != "m1-optimized"])
+@pytest.mark.parametrize("option", ["--guarded-qsa", "--compact-top512"])
+def test_compact_options_require_optimized_greedy_mode(mode, option):
+    with pytest.raises(SystemExit):
+        bench.main(["--mode", mode, option, "--check-fixtures"])
+
+
+def test_compact_top512_without_guarded_qsa(tmp_path, model):
+    path = tmp_path / "compact.json"
+    argv = ["--mode", "m1-optimized", "--suite", "8k", "--compact-top512"]
+    with pytest.raises(SystemExit):
+        bench.main([*argv, "--draft-vocab", "unused", "--check-fixtures"])
+    assert bench.main([*argv, "--root", "model", "--expert-cache", "cache", "--output", str(path)]) == 0
+    assert model.load[1]["compact_top512"] is True and model.load[1]["guarded_qsa"] is False
+    report = json.loads(path.read_text())
+    assert report["compact_top512"] is True and report["guarded_qsa"] is False
 
 
 @pytest.mark.parametrize("mode", bench.MODES)
 def test_run_public_api_and_report_hash_mismatches(tmp_path, model, mode):
     out = tmp_path / "report.json"
     argv = ["--mode", mode, "--root", "model", "--expert-cache", "cache", "--output", str(out)]
+    if mode == "m1-optimized":
+        argv += ["--guarded-qsa", "--parallel-ple", "--w8-attention-layers", "39", "3"]
     if mode == "tuned-k256":
         ref = tmp_path / "m1.json"
         cases, eos = bench.load_cases("1212")
@@ -111,8 +145,18 @@ def test_run_public_api_and_report_hash_mismatches(tmp_path, model, mode):
         "device": "rpu", "max_seq_len": 262144, "expert_cache": "cache",
         "draft_vocab": "vocab" if mode in bench.MTP_MODES else None,
         "optimize_m1": mode == "m1-optimized", "verify_k256": mode == "tuned-k256",
+        "guarded_qsa": mode == "m1-optimized", "parallel_ple": mode == "m1-optimized",
+        "compact_top512": False,
+        "w8_attention_layers": [39, 3] if mode == "m1-optimized" else [],
     })
     report = json.loads(out.read_text())
+    assert report["w8_attention_layers"] == ([3, 39] if mode == "m1-optimized" else [])
+    assert report["w8_expert_layers"] == [] and report["expert_fp8_source"] is None
+    assert report["full_w8"] is False and report["merge_rows"] == 512
+    assert report["expert_scale_method"] == "absmax"
+    assert report["guarded_qsa"] == (mode == "m1-optimized")
+    assert report["compact_top512"] is False
+    assert report["parallel_ple"] == (mode == "m1-optimized")
     assert report["timing_scope"] == "in-process generate"
     assert report["summary"]["matches_1212"] == 0
     assert report["summary"]["output_tokens"] == 16
@@ -125,6 +169,75 @@ def test_run_public_api_and_report_hash_mismatches(tmp_path, model, mode):
     other["samples"][2]["input_ids_sha256"] = "different"
     with pytest.raises(ValueError, match="Different reference"):
         bench.compare(report["samples"], other)
+
+
+@pytest.mark.parametrize("mode,layers", [
+    ("m1-baseline", ["3"]), ("tuned", ["3"]), ("m1-optimized", ["4"]), ("m1-optimized", ["3", "3"]),
+])
+def test_invalid_attention_layers(mode, layers):
+    with pytest.raises(SystemExit):
+        bench.main(["--check-fixtures", "--mode", mode, "--w8-attention-layers", *layers])
+
+
+@pytest.mark.parametrize("layers,full", [([0, 39], False), (list(range(40)), False), ([], True)])
+def test_expert_loading_and_effective_precision(tmp_path, model, layers, full):
+    path = tmp_path / "report.json"
+    argv = ["--mode", "m1-optimized", "--root", "model",
+            "--expert-fp8-source", "fp8", "--output", str(path)]
+    if full:
+        argv.append("--full-w8")
+    else:
+        argv += ["--w8-attention-layers", "39", "3", "--w8-expert-layers", *map(str, layers)]
+    if full or len(layers) == 40:
+        model.expert_scale_method = "w8_per_output"
+    else:
+        argv += ["--expert-cache", "cache"]
+    assert bench.main(argv) == 0
+    assert model.closed
+    _, options = model.load
+    assert options["expert_cache"] == (None if full or len(layers) == 40 else "cache")
+    assert options["expert_fp8_source"] == "fp8" and options["optimize_m1"] is True
+    assert options.get("full_w8", False) is full
+    assert options.get("w8_expert_layers", []) == layers
+    assert options["w8_attention_layers"] == ([] if full else [39, 3])
+    report = json.loads(path.read_text())
+    assert report["expert_fp8_source"] == "fp8"
+    assert report["expert_scale_method"] == model.expert_scale_method
+    assert report["full_w8"] is full
+    assert report["merge_rows"] == options.get("merge_rows", 512) == (0 if full else 512)
+    assert report["w8_expert_layers"] == (list(range(40)) if full else layers)
+    assert report["w8_attention_layers"] == (list(range(3, 40, 4)) if full else [3, 39])
+
+
+@pytest.mark.parametrize("argv", [
+    ["--full-w8"], ["--expert-fp8-source", "fp8"], ["--w8-expert-layers", "0"],
+    ["--expert-fp8-source", "  ", "--full-w8"],
+    ["--expert-fp8-source", "fp8", "--full-w8", "--w8-expert-layers", "0"],
+    ["--expert-fp8-source", "fp8", "--full-w8", "--w8-attention-layers", "3"],
+    ["--expert-fp8-source", "fp8", "--full-w8", "--draft-vocab", "draft"],
+    ["--expert-fp8-source", "fp8", "--w8-expert-layers", "1", "--w8-expert-layers", "1"],
+    ["--expert-fp8-source", "fp8", "--full-w"],
+    *[["--expert-fp8-source", "fp8", "--w8-expert-layers", *layers]
+      for layers in ([], ["1", "0"], ["-1"], ["40"], ["0", "0"], ["true"], ["1.0"])],
+])
+def test_invalid_expert_options_before_loading(argv):
+    with pytest.raises(SystemExit):
+        bench.main(["--check-fixtures", "--mode", "m1-optimized", *argv])
+
+
+@pytest.mark.parametrize("mode", ["m1-baseline", *bench.MTP_MODES])
+@pytest.mark.parametrize("flags", [["--full-w8"], ["--w8-expert-layers", "0"]])
+def test_w8_experts_require_optimized_greedy(mode, flags):
+    with pytest.raises(SystemExit):
+        bench.main(["--check-fixtures", "--mode", mode, "--expert-fp8-source", "fp8", *flags])
+
+
+@pytest.mark.parametrize("flags", [[], ["--mode", "m1-optimized", "--expert-fp8-source", "fp8",
+                                        "--w8-expert-layers", *map(str, range(39))]])
+def test_remaining_w4_expert_layers_require_a_cache(flags, model):
+    with pytest.raises(SystemExit):
+        bench.main(["--root", "model", *flags])
+    assert not hasattr(model, "load")
 
 
 def test_digest_includes_final_eos_and_excludes_prompt():

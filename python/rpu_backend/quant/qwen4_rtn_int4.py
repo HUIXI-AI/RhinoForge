@@ -57,7 +57,92 @@ def dequantize(src, name):
     return tiles.reshape(rows, columns)
 
 
-def quantize(w, group):
+def _refine_scales(grouped, maximum, scales, nearest, *, importance=None):
+    """Fit per-group scales against stored FP16 values, keeping earlier candidates on ties."""
+    def error(codes, step):
+        residual = grouped - codes * step.astype(np.float32)[..., None]
+        if importance is None:
+            return np.einsum("ijk,ijk->ij", residual, residual, dtype=np.float64)
+        return np.einsum("ijk,ijk,jk->ij", residual, residual, importance, dtype=np.float64)
+
+    def offer(codes, step, valid=True):
+        take_error = error(codes, step)
+        take = valid & (take_error < best_error)
+        np.copyto(best_step, step, where=take)
+        np.copyto(best, codes, where=take[..., None])
+        np.copyto(best_error, take_error, where=take)
+
+    if importance is None:
+        best_step, best = scales.T.copy(), np.clip(nearest, -8, 7)
+        best_error = error(best, best_step)
+    else:
+        # Start with ordinary MSE, then consider the unmodified RTN encoding.
+        mse_step, best = _refine_scales(grouped, maximum, scales, nearest)
+        if (importance == 1).all():
+            return mse_step, best
+        best_step = mse_step.T.copy()
+        best_error = error(best, best_step)
+        offer(np.clip(nearest, -8, 7), scales.T)
+
+    for fraction in (1.0, 0.95, 0.85):
+        step = maximum * np.float32(fraction)
+        q = np.rint(grouped / step[..., None]).clip(-8, 7)
+        if importance is None:
+            numerator = np.einsum("ijk,ijk->ij", grouped, q)
+            denominator = np.einsum("ijk,ijk->ij", q, q)
+            scale = numerator / np.maximum(denominator, 1)
+        else:
+            numerator = np.einsum("ijk,ijk,jk->ij", grouped, q, importance)
+            denominator = np.einsum("ijk,ijk,jk->ij", q, q, importance)
+            # A positive weighted sum of squares may be smaller than one.
+            scale = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0)
+        with np.errstate(over="ignore"):
+            candidate = scale.astype(np.float16)
+        valid = (candidate > 0) & np.isfinite(candidate)
+        rounded = np.where(valid, candidate, np.float16(1))
+        codes = np.rint(grouped / rounded.astype(np.float32)[..., None]).clip(-8, 7)
+        offer(codes, rounded, valid)
+    return np.ascontiguousarray(best_step.T), best
+
+
+def quantize_activation_aware(w, activations):
+    """Fit one G128 expert matrix using that projection's calibration inputs.
+
+    Pass FP32 source weights [out, in] and floating-point calibration rows
+    [samples, in]. Use the routed inputs for gate/up and the source gated
+    hidden rows for down. An empty calibration matrix gives ordinary MSE.
+    Returns the same GPTQ-v1 quartet as quantize(), with no calibration data
+    required at inference. This diagnostic API does not publish a checkpoint.
+    """
+    if (not isinstance(w, np.ndarray) or w.ndim != 2 or w.dtype != np.float32
+            or not w.size or w.shape[0] % 8 or w.shape[1] % 128 or not np.isfinite(w).all()):
+        raise ValueError("expected finite FP32 G128 expert weights with eight-row alignment")
+    x = activations
+    if (not isinstance(x, np.ndarray) or x.ndim != 2 or x.dtype.kind != "f"
+            or x.shape[1] != w.shape[1] or not np.isfinite(x).all()):
+        raise ValueError("invalid expert calibration inputs")
+    if not len(x):
+        return quantize(w, 128, scale_method="mse")
+
+    # Normalize within each group, shrinking sparse estimates toward 16
+    # isotropic samples. All-zero groups have equal channel importance.
+    with np.errstate(over="ignore"):
+        moment = np.mean(np.square(x, dtype=np.float64), axis=0).reshape(-1, 128)
+        mean = moment.mean(axis=1, keepdims=True)
+    if not np.isfinite(mean).all():
+        raise ValueError("nonfinite calibration moments")
+    relative = np.divide(moment, mean, out=np.ones_like(moment), where=mean > 0)
+    importance = ((len(x) * relative + 16) / (len(x) + 16)).astype(np.float32)
+    return _quantize(w, 128, "mse", importance)
+
+
+def quantize(w, group, *, scale_method="absmax"):
+    if scale_method not in ("absmax", "mse"):
+        raise ValueError("unsupported RTN scale method")
+    return _quantize(w, group, scale_method)
+
+
+def _quantize(w, group, scale_method, importance=None):
     outputs, inputs = w.shape
     grouped = w.reshape(outputs, inputs // group, group)
     maximum = np.max(np.abs(grouped), axis=2)
@@ -68,6 +153,8 @@ def quantize(w, group):
         raise ValueError("nonfinite RTN scale")
 
     nearest = np.rint(np.divide(grouped, maximum[..., None]))
+    if scale_method == "mse":
+        scales, nearest = _refine_scales(grouped, maximum, scales, nearest, importance=importance)
     codes = np.clip(nearest + 8, 0, 15).astype(np.uint8).reshape(outputs, inputs)
     pairs = np.bitwise_or(codes[:, ::2], codes[:, 1::2] << 4)
     words = np.ascontiguousarray(pairs.view("<i4").T)
@@ -117,7 +204,9 @@ def layer_names(layer):
     ]
 
 
-def convert(src, dst, group, threads, reuse_ple):
+def convert(src, dst, group, threads, reuse_ple, *, scale_method="absmax"):
+    if scale_method not in ("absmax", "mse"):
+        raise ValueError("unsupported RTN scale method")
     if sys.byteorder != "little" or group not in (32, 128) or threads < 1 or threads > 16:
         raise ValueError("requires little endian, group 32 or 128 and 1..16 threads")
     if src.root.resolve() in (dst.resolve(), *dst.resolve().parents):
@@ -173,8 +262,11 @@ def convert(src, dst, group, threads, reuse_ple):
     print("dense", total, flush=True)
 
     def one(name):
-        return quantize(dequantize(src, name), group)
+        return quantize(dequantize(src, name), group, scale_method=scale_method)
 
+    metadata = {"format": "pt", "quantization_algorithm": "RTN"}
+    if scale_method != "absmax":
+        metadata["rtn_scale_method"] = scale_method
     with ThreadPoolExecutor(threads) as pool:
         for layer in range(41):
             names = layer_names(layer)
@@ -185,7 +277,7 @@ def convert(src, dst, group, threads, reuse_ple):
                     data[f"{key}.{suffix}"] = array
                     total += array.nbytes
             tmp = out.with_suffix(".partial")
-            save_file(data, tmp, metadata={"format": "pt", "quantization_algorithm": "RTN"})
+            save_file(data, tmp, metadata=metadata)
             tmp.rename(out)
             mapping.update(dict.fromkeys(data, out.name))
             del data
@@ -211,10 +303,13 @@ def main():
     ap.add_argument("--group", type=int, choices=(32, 128), default=128)
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--reuse-ple", action="store_true")
+    ap.add_argument("--scale-method", choices=("absmax", "mse"), default="absmax",
+                    help="Use original RTN or minimize per-group reconstruction error with FP16 scales")
     args = ap.parse_args()
     start = time.monotonic()
-    stats = convert(Source(args.src), args.dst, args.group, args.threads, args.reuse_ple)
-    print(json.dumps(dict(stats, seconds=time.monotonic() - start)))
+    stats = convert(Source(args.src), args.dst, args.group, args.threads, args.reuse_ple,
+                    scale_method=args.scale_method)
+    print(json.dumps(dict(stats, scale_method=args.scale_method, seconds=time.monotonic() - start)))
 
 
 if __name__ == "__main__":

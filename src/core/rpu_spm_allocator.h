@@ -133,6 +133,31 @@ public:
         if (mark <= t_end_) t_end_ = mark;
     }
 
+    // A synchronous caller may hold one ordinary persistent allocation across
+    // temporary arena resets. A reset_all invalidates this handle. Never pop
+    // another owner's allocation, even if the physical offset has been reused.
+    class ScopedPersistent {
+    public:
+        explicit ScopedPersistent(size_t bytes)
+            : owner_(SpmAllocator::instance()), generation_(owner_.persistent_generation_),
+              saved_(owner_.p_start_), offset_(owner_.alloc_persistent(bytes)) {}
+        ScopedPersistent(const ScopedPersistent&) = delete;
+        ScopedPersistent& operator=(const ScopedPersistent&) = delete;
+        bool current() const noexcept {
+            return owner_.persistent_generation_ == generation_ && owner_.p_start_ == offset_
+                && !owner_.pipeline_arena_locked_;
+        }
+        uint32_t offset() const noexcept { return offset_; }
+        ~ScopedPersistent() noexcept {
+            if (current()) owner_.p_start_ = saved_;
+        }
+    private:
+        SpmAllocator& owner_;
+        const uint64_t generation_;
+        const size_t saved_;
+        const uint32_t offset_;
+    };
+
     // RAII 版本：析构时自动回退到构造时的水位。
     class ScopedTemporary {
     public:

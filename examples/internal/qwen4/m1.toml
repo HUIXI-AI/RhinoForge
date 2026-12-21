@@ -2,11 +2,16 @@
 # python examples/run.py --config examples/internal/qwen4/m1.toml --check-config
 # Use --model /path/to/converted. Optional input.expert_cache points to an N32K32 cache.
 [qwen4]
-precision = "w4a16_rtn_g128"
+precision = "w4a16_rtn_g128"  # Converted checkpoint format, also used with W8 overrides.
 max_seq_len = 262144
+w8_attention_layers = []  # Optional QKV and O overrides for optimize_m1 = true.
+w8_expert_layers = []  # Strictly increasing indices 0..39, e.g. [0, 39].
+full_w8 = false  # Requires both layer lists empty. Disables merged prefill.
 
 [input]
 checkpoint = "qwen4-35b-a3b-rtn-g128"
+# W8 experts or full_w8 require optimize_m1 = true and the original FP8 directory.
+# expert_fp8_source = "/path/to/fp8"
 prompt = "请分四段解释为什么夏天潮湿时衣服干得慢，每段举一个生活例子，总共至少三百字。"
 max_new_tokens = 256
 
@@ -18,6 +23,26 @@ threads = 8
 
 [run]
 optimize_m1 = false
+guarded_qsa = false  # Compact TP8 decode only. Requires optimize_m1.
+compact_top512 = false  # Two-stage QSA sort at positions 8192..65535. Requires optimize_m1.
+combined_m1 = false  # Internal preview, all ten W8 attention layers and W4 experts. See README.
+kv_columns = false  # Split K rows and V columns for compact TP8 decode. Requires combined_m1.
+kv_read_four = false  # Read four K/V groups per full block. Requires kv_columns.
+top8_addr = false  # Additional addressing experiment. Requires combined_m1.
+gdn_resident = false  # Private ranges in both KV layouts, with incremental masks. Requires top8_addr and kv_columns.
+joined_stack = false  # Join the two compact stacks while the private banks are live.
+compact_index = false  # Checked tail pruning. Requires finite projected queries.
+index_prefetch = false  # Overlap compact index reads with Top512 from position 8192. Requires joined_stack.
+initial_gdn = false  # Load the prefix directly into a private graph near 32K, 64K or 128K. See README.
+short_full_index = false  # Read complete stripes for short requests near 128K. See README.
+parallel_scan = false  # Split the zero-tail check over host threads. Requires compact_index.
+compare_select = false  # Fused paged and compact Top512 from position 2051. Requires combined_m1.
+owner_sum = false  # Keep owner-local residual shards. Requires joined_stack.
+hc_send = false  # Publish HC rows and eligible GDN outputs to all ranks. Requires owner_sum.
+shared_mlp = false  # Specialized shared expert W4 projections. Requires owner_sum.
+route_network = false  # Compare FP16 probabilities and preserve ID ties. Requires owner_sum.
+direct_v = false  # Fuse V storage and tag-aware QSA exchanges. Requires joined_stack and kv_read_four.
+serial_ple = false  # Single-lane pread during native decode. Set input.ple_file explicitly.
 warmup = 2
 runs = 5
 output_dir = "./perf_results/examples/qwen4_m1"

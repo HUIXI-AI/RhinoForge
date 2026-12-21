@@ -34,7 +34,7 @@ class PleTable:
     ROWS = 160003584
     VOCAB = 248320
 
-    def __init__(self, root, budget_mb=512, *, ple_file=None):
+    def __init__(self, root, budget_mb=512, *, ple_file=None, parallel_ple=False):
         root = Path(root)
         meta = json.loads((root / "ple_ngram_meta.json").read_text())
         path = root / "ple_ngram_fp8.bin" if ple_file is None else Path(ple_file)
@@ -77,6 +77,18 @@ class PleTable:
         from rpu_backend import _cpp_ext
         self._library = getattr(_cpp_ext, "Qwen4RowReader", None)
         self._row_reader = None
+        self.parallel_ple = parallel_ple
+
+    def parallel_reader(self):
+        """Lazily share the same worker pool across prefill and native decode."""
+        if self._library and self._row_reader is None:
+            try:
+                self._row_reader = self._library(min(16, len(os.sched_getaffinity(0))))
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.ENOMEM):
+                    raise
+                self._library = None
+        return self._row_reader
 
     @property
     def prefetch_tiles(self):
@@ -122,20 +134,12 @@ class PleTable:
         with self._lock:
             if self.stream.closed:
                 raise ValueError("PLE table is closed")
-            if self._library and len(indices) >= 128:
-                if self._row_reader is None:
-                    try:
-                        self._row_reader = self._library(min(16, len(os.sched_getaffinity(0))))
-                    except OSError as error:
-                        if error.errno not in (errno.EAGAIN, errno.ENOMEM):
-                            raise
-                        self._library = None
-                if self._row_reader is not None:
-                    error = self._row_reader.read(self.stream.fileno(), indices, self.lut.view(np.uint16),
-                                                  output.view(np.uint16), self.ROWS)
-                    if error:
-                        raise OSError(error, os.strerror(error))
-                    return torch.from_numpy(output.reshape(len(indices), -1)), updated
+            if (self.parallel_ple or len(indices) >= 128) and (reader := self.parallel_reader()):
+                error = reader.read(self.stream.fileno(), indices, self.lut.view(np.uint16),
+                                    output.view(np.uint16), self.ROWS)
+                if error:
+                    raise OSError(error, os.strerror(error))
+                return torch.from_numpy(output.reshape(len(indices), -1)), updated
             hint = self.pool.submit(self._warm, indices) if len(indices) >= 128 else None
             for start in range(0, len(indices), batch_rows):
                 part = slice(start, start + batch_rows)

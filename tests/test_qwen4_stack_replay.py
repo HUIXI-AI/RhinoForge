@@ -388,11 +388,14 @@ struct Kernel {
 };
 """ + body + r"""
 int main() {
-    for (int op : {0,1,2,3}) for (int slot : {-1, 64, 65, 66}) {
+    for (int op : {0,1,2,3,4,5}) for (int slot : {-1, 64, 65, 66}) {
         Kernel kernel{};
         kernel.reject = slot;
         try {
-            if (op >= 2) set_k2048_regs(&kernel, 0x12000, 0x34000, op == 3);
+            if (op >= 2) {
+                const uint16_t width[] = {1600, 1152, 128, 256};
+                set_n64_regs(&kernel, 0x12000, 0x34000, width[op - 2], op == 5 ? 512 : 2048);
+            }
             else if (op == 1) set_hc_up_regs(&kernel, 0x12000, 0x34000);
             else set_hc_gate4_regs(&kernel, 0x12000, 0x34000);
             assert(slot == -1);
@@ -402,6 +405,15 @@ int main() {
         }
         const auto* r = kernel.slots;
         assert(r[0] == 0x2000 && r[1] == 1 && r[4] == 0x4000 && r[5] == 3);
+        if (op >= 4) {
+            const bool down = op == 5;
+            assert(r[9] == 1 && r[10] == (down ? 256 : 128) && r[12] == (down ? 512 : 2048) && r[15] == 8);
+            assert(r[16] == (down ? 1024 : 4096) && r[18] == (down ? 512 : 256));
+            assert(r[24] == (down ? 16384 : 8192) && r[25] == 0);
+            assert(r[26] == 2 && r[27] == 9 && r[28] == 32 && r[29] == (down ? 16 : 64));
+            assert(r[64] == (down ? 4 : 2) && r[65] == 1 && r[66] == 1);
+            continue;
+        }
         if (op >= 2) {
             assert(r[9] == 1 && r[10] == (op == 2 ? 1600 : 1152) && r[12] == 2048 && r[15] == 8);
             assert(r[16] == 4096 && r[18] == (op == 2 ? 3200 : 2304) && r[24] == (op == 2 ? 36864 : 8192) && r[25] == 1);
@@ -520,7 +532,7 @@ def test_m1_shared_silu_dispatch_and_fallbacks(tmp_path):
     """Check the fused TP8 peer read and both calls on the original route."""
     stack = (Path(__file__).resolve().parents[1] / "src/ops/qwen4_tp_layer_stack.inc").read_text()
     start = stack.index("const bool fused_product =", stack.index("static void moe_shared("))
-    dispatch = stack[start:stack.index("decode_projection(product,", start)]
+    dispatch = stack[start:stack.index("if (shared) shared_projection27(product,", start)]
     source = tmp_path / "shared.cpp"
     source.write_text(r"""
 #include <cassert>
@@ -588,7 +600,7 @@ def test_m1_gdn_prepare_dispatch_and_fallbacks(tmp_path):
     start = graph.index("const uint32_t convolved =", graph.index("static void emit_gdn("))
     activation = graph[start:graph.index("const auto vout =", start)]
     start = graph.index("if (qwen4::vector_enabled())", start)
-    call = graph[start:graph.index("rpu_launch_spm_scatter_ddr_dma_mutable(", start)]
+    call = graph[start:graph.index("// Qwen4 uses sigmoid(z)", start)]
     source = tmp_path / "prepare.cpp"
     source.write_text(r"""
 #include <algorithm>
@@ -601,6 +613,15 @@ constexpr int tp = 8, state_size = 4 * 128 * 128;
 bool census, conv_ok, silu_ok, prepare_ok, enabled, vector_ok;
 bool expect_conv, expect_silu, expect_prepare;
 int normalizations, tiles;
+constexpr int bank_size = state_size + 4096;
+uint64_t live[16];
+int stores;
+void rpu_launch_spm_scatter_ddr_dma_mutable(uint32_t from, uint64_t* target, int start,
+                                            int n, int pitch, int ranks) {
+    assert(n == bank_size && pitch == 2 * n && start == 0 && ranks == tp);
+    assert(from != 0 && (target == live + 2 || target == live + 10));
+    ++stores;
+}
 struct KernelCache {
     static KernelCache instance() { return {}; }
     int active_oplib_sha256() const { return 73; }
@@ -754,9 +775,12 @@ int main() {
             expect_conv = expect_silu && conv_ok && bad != 7 && addr % 256 == 0 && addr < (1ull << 40);
             expect_prepare = eligible && prepare_ok && (bad < 0 || bad >= 6);
             stage = idle;
-            normalizations = tiles = 0;
+            const bool keep_bank = rows == 1 && (bad & 1);
+            constexpr int r = 0;
+            normalizations = tiles = stores = 0;
             """ + activation + r"""
             """ + call + r"""
+            assert(stores == int(!keep_bank));
             assert(tiles == (enabled ? 0 : 2));
             assert(normalizations == (vector_ok && enabled ? 1 : 0));
             assert(stage == (!vector_ok ? generic : enabled ? recurrent : activated));
@@ -779,7 +803,7 @@ def test_m1_optional_dispatch_and_fallbacks(tmp_path):
         start = stack.index(first)
         return stack[start:stack.index(stop, start)]
 
-    norm = section("const bool direct = m1 && rows == 1", "return true;")
+    norm = section("const bool direct = m1 && rows == 1", "\n        return true;")
     route = section("const bool sorted_top8 = indexed_m1", "moe_select(")
     normalize = section("const bool fused_reduce = sorted_top8", "if (read) read->join();")
     graph = (Path(__file__).resolve().parents[1] / "src/ops/qwen4_decode_graph.cpp").read_text()
@@ -796,6 +820,13 @@ def test_m1_optional_dispatch_and_fallbacks(tmp_path):
 bool gdn_ok, gdn_enabled, gdn_launched;
 bool census, norm_ok, gather_ok, top8_ok, reduce_ok, vector_ok;
 bool copied, normalized, normalized_scores;
+int send_events;
+namespace graph_dma {
+void emit_barrier(int a, int b) {
+    assert(a == 0 && b == 0 && (send_events == 0 || send_events == 2));
+    ++send_events;
+}
+}
 int gathered_blocks;
 std::string_view gather_op;
 struct KernelCache {
@@ -828,6 +859,14 @@ void launch_local(std::string_view name, int blocks, std::initializer_list<uint3
 bool vector_enabled() { return vector_ok; }
 void launch_local(std::string_view name, int blocks, std::initializer_list<uint32_t> spm,
                   std::optional<uint32_t>, int ranks) {
+    if (name == "r27_hc_send8") {
+        assert(send_events == 1 && !copied && !normalized);
+        assert(blocks == 1 && ranks == 4 && spm.size() == 3);
+        const auto* p = spm.begin();
+        assert(p[0] == 32 && p[1] == 64 && p[2] == 96);
+        ++send_events;
+        return;
+    }
     assert(name == "qwen4_hc_norm_m1" && blocks == 1 && spm.size() == 3 && ranks == 4);
     assert(!copied && !normalized);
     normalized = true;
@@ -847,12 +886,17 @@ void peer_read(std::string_view name, int blocks, std::initializer_list<uint32_t
 void rpu_launch_moe_topk_prob_norm_fp16_spm_kernel(int, int, int, int, int, int, int) {
     normalized_scores = true;
 }
-void hc(bool m1, int rows, uint32_t x) {
+bool hc(bool m1, int rows, uint32_t x, bool send) {
+    bool was_published = false;
+    bool* published = &was_published;
     const uint32_t z=64, gamma=96, norm=128, source=x, local=160;
     const int span=rows*2048, streams=4, hidden=2048;
     """ + norm + r"""
+    return true;
 }
-bool moe(bool indexed_m1, bool single, bool identity_ids, uint32_t ids) {
+#define TORCH_CHECK(ok, message) do { if (!(ok)) throw 1; } while (false)
+bool moe(bool indexed_m1, bool single, bool identity_ids, uint32_t ids, unsigned extra = 0) {
+    const bool network = extra & 1, owner_sum = extra & 2, addr23 = extra & 4, indexed_w4 = extra & 8;
     const uint32_t probs=64, scores=96, selected=128;
     const int t=1, experts=256, routes=8, tp=8;
     """ + route + normalize + r"""
@@ -885,14 +929,30 @@ int main() {
         uint32_t addr = aligned ? 32 : 34;
         copied = normalized = normalized_scores = false;
         gather_op = {};
-        hc(m1, single ? 1 : 2, addr);
         const bool fast = aligned && m1 && single && !census;
+        send_events = 0;
+        assert(hc(m1, single ? 1 : 2, addr, true));
+        assert(send_events == (fast ? 3 : 0));
+        if (fast) assert(!copied && !normalized && gather_op.empty());
+        else assert(copied && normalized && gather_op == "qwen4_hc_gather_streams");
+        copied = normalized = false;
+        gather_op = {};
+        send_events = 0;
+        assert(hc(m1, single ? 1 : 2, addr, false));
+        assert(send_events == 0);
         assert(normalized && copied == !(fast && norm_ok));
         assert(gather_op == (fast && gather_ok ? "qwen4_hc_gather_m1" : "qwen4_hc_gather_streams"));
         assert(gathered_blocks == (fast && gather_ok ? 8 : single ? 32 : 64));
         const bool fused = moe(m1, single, identity, addr);
         assert(fused == (fast && identity && vector_ok && top8_ok && reduce_ok));
         assert(normalized_scores != fused);
+        for (unsigned extra = 1; extra < 16; extra += 2) {
+            const bool eligible = extra == 15 && fast && top8_ok && identity;
+            try {
+                const bool network_reduce = moe(m1, single, identity, addr, extra);
+                assert(eligible && network_reduce == fused);
+            } catch (int code) { assert(code == 1 && !eligible); }
+        }
     }
 }
 """)
@@ -904,7 +964,9 @@ int main() {
 
 def test_hc_silu_up_dispatch_and_peer_fences(tmp_path):
     """Compile the stack's actual TP8 selection, owner bindings and register writes."""
-    ops = Path(__file__).resolve().parents[1] / "src/ops"
+    from qwen4_native import native_root
+
+    ops = native_root() / "src/ops"
     stack = (ops / "qwen4_tp_layer_stack.inc").read_text()
     start = stack.index("    template<class Kernel>\n    static void set_hc_gate4_regs")
     launch = stack[start:stack.index("    // Each rank needs just its own", start)]
@@ -917,7 +979,7 @@ def test_hc_silu_up_dispatch_and_peer_fences(tmp_path):
 #define TORCH_CHECK(ok, message) do { if (!(ok)) throw std::runtime_error(message); } while (0)
 constexpr int tp = 8;
 namespace at {
-enum Type { kByte, kHalf, kPrivateUse1 };
+enum Type { kByte, kHalf, kChar, kPrivateUse1 };
 struct Tensor {
     Type dtype;
     int n, k;
@@ -925,7 +987,7 @@ struct Tensor {
     Tensor device() const { return *this; }
     Type type() const { return kPrivateUse1; }
     bool operator==(const Tensor&) const { return true; }
-    int dim() const { return 2; }
+    int dim() const { return k ? 2 : 1; }
     bool is_contiguous() const { return true; }
     Type scalar_type() const { return dtype; }
     int size(int axis) const { return axis ? k : n; }
@@ -958,8 +1020,10 @@ struct Kernel {
     uint32_t pair(int slot) const { return r[slot] | (uint32_t(r[slot+1]) << 16); }
 } kernel;
 enum class KernelId { PL_U_INT4_ACC32_M32N64K768, PL_U_INT4_ACC32_M112N128K256,
-                      PL_U_INT4_ACC32_M64N32K768 };
-enum class GraphDdrRegisterRole { PackedInt4ModelWeight, PerGroupScale };
+                      PL_U_INT4_ACC32_M64N32K768, PL_U_INT4_ACC32_M352N64K128,
+                      PL_U_INT8_ACC32_M176N32K384, PL_U_INT8_ACC32_M128N32K512,
+                      PL_U_INT8_ACC32_M112N64K384 };
+enum class GraphDdrRegisterRole { PackedInt4ModelWeight, PerGroupScale, Int8ModelWeight, PerChannelScale };
 enum class GraphDdrRegisterAccess { Read };
 enum class GraphDdrRegisterEncoding { DevAddrShift8LoHi };
 struct Endpoint {
@@ -980,8 +1044,20 @@ struct RpuKernelGraph {
         assert(owners.size() == 2);
         const auto &w = owners.begin()[0], &s = owners.begin()[1];
         assert(w.slot.lo == 2 && w.slot.hi == 3 && s.slot.lo == 20 && s.slot.hi == 21);
+        if (w.owner.dtype == at::kChar) {
+            assert(w.slot.role == GraphDdrRegisterRole::Int8ModelWeight);
+            assert(s.slot.role == GraphDdrRegisterRole::PerChannelScale);
+            assert(id == (w.owner.n == 384 ? KernelId::PL_U_INT8_ACC32_M176N32K384 :
+                          w.owner.n == 640 ? KernelId::PL_U_INT8_ACC32_M112N64K384 :
+                                             KernelId::PL_U_INT8_ACC32_M128N32K512));
+            return {uint32_t(w.owner.addr >> 8), uint32_t(s.owner.addr >> 8)};
+        }
         assert(w.slot.role == GraphDdrRegisterRole::PackedInt4ModelWeight);
         assert(s.slot.role == GraphDdrRegisterRole::PerGroupScale);
+        if (id == KernelId::PL_U_INT4_ACC32_M352N64K128)
+            assert(w.owner.addr == 0x7234567800 && s.owner.addr == 0x7934567000);
+        if (id == KernelId::PL_U_INT4_ACC32_M32N64K768)
+            assert(w.owner.addr == 0x6234567800 && s.owner.addr == 0x6934567000);
         if (id == KernelId::PL_U_INT4_ACC32_M112N128K256) {
             assert(w.owner.addr == 0x8234567800 && s.owner.addr == 0x8934567000);
         }
@@ -997,9 +1073,43 @@ struct Queue {
     void set_broadcast_mode(bool enabled) { assert(enabled); }
     void enqueu_kernel(const Kernel& k, std::array<uint16_t,3> grid, int ranks) {
         assert(ranks == tp && grid[1] == 1 && grid[2] == 1);
+        if (k.op == "r27_gdn_thin") {
+            assert(grid[0] == 25 && k.r[64] == 25 && k.r[10] == 1600 && k.r[12] == 2048);
+            assert(k.pair(24) == 102400 && k.pair(2) == 0x62345678 && k.pair(20) == 0x69345670);
+            events += 'T';
+            return;
+        }
+        if (k.op == "r27_gate_direct" || k.op == "r28_gate_one") {
+            assert(grid[0] == 2 && k.pair(4) == joined && k.pair(6) == 0);
+            assert(k.r[10] == 48 && k.r[12] == 8192);
+            events += k.op == "r28_gate_one" ? 'B' : 'J';
+            return;
+        }
+        if (k.op == "r27_w8_wide" || k.op == "r27_index_wide" || k.op == "r27_qkv_ahead") {
+            const int cols = k.op == "r27_w8_wide" ? 48 : k.op == "r27_index_wide" ? 80 : 1152;
+            assert(grid[0] == (cols + 31) / 32 && k.r[64] == grid[0] && k.r[65] == 1 && k.r[66] == 1);
+            assert(k.pair(0) == 0x12000 && k.pair(4) == 0x34000 && k.pair(6) == 0);
+            assert(k.pair(2) == 0x82345678 && k.pair(20) == 0x89345671);
+            assert(k.r[8] == 1 && k.r[9] == 1 && k.pair(10) == cols && k.r[12] == 2048);
+            assert(k.r[13] == 128 && !k.r[14] && k.r[15] == 8 && k.pair(16) == 4096);
+            assert(k.pair(18) == 2 * cols && k.r[26] == 2 && k.r[27] == 1);
+            events += 'W';
+            return;
+        }
         if (k.op == "qwen4_hc_w4a16_m1_gate4") {
             assert(grid[0] == 2 && k.pair(4) == joined && k.pair(6) == 0);
             events += 'G';
+            return;
+        }
+        if (k.op == "qwen4_gdn_in_m1" || k.op == "r27_down_n64") {
+            const bool down = k.op == "r27_down_n64";
+            assert(k.pair(0) == 0x12000 && k.pair(4) == 0x34000 && k.pair(6) == 0);
+            assert(k.pair(2) == (down ? 0x72345678 : 0x62345678));
+            assert(k.pair(20) == (down ? 0x79345670 : 0x69345670));
+            assert(k.pair(24) == (down ? 16384 : 8192));
+            assert(k.r[10] == (down ? 256 : 128) && k.r[12] == (down ? 512 : 2048));
+            assert(grid[0] == (down ? 4 : 2) && k.r[64] == grid[0] && k.r[65] == 1 && k.r[66] == 1);
+            events += down ? 'D' : 'K';
             return;
         }
         assert(k.op == old || k.op == fused);
@@ -1028,6 +1138,70 @@ void rpu_launch_eltwise_binary_scalar_spm_kernel(...) { assert(false); }
 void gather(...) { assert(false); }
 """ + launch + r"""
 int main() {
+    Projections shared{
+        {at::kByte, 1024, 1024, 0x6234567800}, {at::kHalf, 32, 2048, 0x6934567000},
+        {at::kByte, 2048, 256, 0x7234567800}, {at::kHalf, 32, 1024, 0x7934567000}};
+    for (bool down : {false, true}) {
+        events.clear();
+        shared_projection27(0x12000, shared, 0x34000, down);
+        assert(events == (down ? "D" : "K"));
+        for (int bad = 0; bad < 7; ++bad) {
+            auto broken = shared;
+            auto& w = broken[down ? 2 : 0];
+            auto& scale = broken[down ? 3 : 1];
+            if (bad == 0) ++w.k;
+            if (bad == 1) ++scale.n;
+            if (bad == 2) w.dtype = at::kHalf;
+            if (bad == 3) scale.dtype = at::kByte;
+            if (bad == 4) ++scale.k;
+            events.clear();
+            try {
+                shared_projection27(0x12000 + (bad == 5 ? 2 : 0), broken, 0x34000 + (bad == 6 ? 2 : 0), down);
+                assert(false);
+            } catch (const std::runtime_error&) { assert(events.empty()); }
+        }
+    }
+    Projections gdn{{at::kByte, 12800, 1024, 0x6234567800}, {at::kHalf, 32, 25600, 0x6934567000}};
+    events.clear();
+    launch_k2048(0x12000, gdn, 0x34000, 12800, true);
+    assert(events == "T");
+    gdn[0].n = 9216;
+    gdn[1].k = 18432;
+    try {
+        launch_k2048(0x12000, gdn, 0x34000, 9216, true);
+        assert(false);
+    } catch (const std::runtime_error&) { assert(events == "T"); }
+    joined = 0x4002ffe0;
+    output = 0x40061000;
+    alpha = 0x40010060;
+    Projections hc = {{}, {at::kByte, 512, 4096, 0x82000000}, {at::kHalf, 32, 4096, 0x86000000},
+                      {at::kByte, 8192, 128, 0x8234567800}, {at::kHalf, 32, 2048, 0x8934567000}};
+    launch_hc_gate4(0x4005ffe0, hc, joined, true);
+    assert(events == "TJ");
+    launch_hc_gate4(0x4005ffe0, hc, joined, true, true);
+    assert(events == "TJB");
+    events.pop_back();
+    try {
+        launch_hc_gate4(0x4005ffe0, hc, joined, false, true);
+        assert(false);
+    } catch (const std::runtime_error&) { assert(events == "TJ"); }
+    for (int n : {384, 640, 9216}) {
+        at::Tensor w{at::kChar, n, 2048, 0x8234567800}, scale{at::kHalf, n, 0, 0x8934567100};
+        assert(try_m1_w8(0x12000, w, scale, 0x34000, 1, n, 2048));
+        assert(!try_m1_w8(0x12000, w, scale, 0x34000, 2, n, 2048));
+        assert(!try_m1_w8(0x12002, w, scale, 0x34000, 1, n, 2048));
+        assert(!try_m1_w8(0x12000, w, scale, 0x34000, 1, n, 4096));
+        assert(!try_m1_w8(0x12000, w, scale, 0x34000, 1, 2048, 2048));
+        scale.k = 1;
+        assert(!try_m1_w8(0x12000, w, scale, 0x34000, 1, n, 2048));
+        scale.k = 0;
+        ++scale.addr;
+        assert(!try_m1_w8(0x12000, w, scale, 0x34000, 1, n, 2048));
+        --scale.addr;
+        w.dtype = at::kByte;
+        assert(!try_m1_w8(0x12000, w, scale, 0x34000, 1, n, 2048));
+    }
+    assert(events == "TJWWW");
     for (unsigned mask = 0; mask < 8192; ++mask) {
         const bool fast = mask & 1, single = mask & 2, full = mask & 4;
         const bool w1 = mask & 8, w3 = mask & 16;
@@ -1061,3 +1235,278 @@ int main() {
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-I", str(ops),
                     str(source), "-o", str(probe)], check=True)
     subprocess.run([str(probe)], check=True)
+
+
+def test_mixed_attention_graph_keys(tmp_path):
+    """An indexed block can visit layers of both precisions at the same shape."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    graph = (src / "ops/qwen4_decode_graph.cpp").read_text()
+    stack = (src / "ops/qwen4_tp_layer_stack.inc").read_text()
+    indexed = (src / "ops/qwen4_indexed_attention.inc").read_text()
+    infra = (src / "graph/graph_infra.h").read_text()
+    signature = infra[infra.index("struct GraphSignature {"):]
+    signature = signature[:signature.index("\n};") + 3]
+    helpers = graph[graph.index("    static bool shared_kv("):graph.index("    static void exchange_kv(")]
+    expert_key = graph[graph.index("    int64_t expert_w8_mask_"):graph.index("    at::Tensor draft_embedding_")]
+    helpers += expert_key.replace("int count) const {", "int count) {")
+    pages = (src / "ops/qwen4_sparse_kv_pages.inc").read_text()
+    helpers += "constexpr int picked_rows = 2064; bool guarded_qsa_ = false;\n"
+    helpers += pages[pages.index("    bool use_guarded_qsa("):pages.index("    static void guarded_product(")].replace(
+        ") const {", ") {")
+    prefill = indexed[indexed.index("        GraphSignature sig;"):indexed.index("        key_boundaries(sig,i);")]
+    decode = stack[stack.index("        GraphSignature sig;"):stack.index("        if (indexed_m1_ && !verify && !draft)")]
+    source = tmp_path / "attention_key.cpp"
+    source.write_text(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <vector>
+""" + signature + r"""
+namespace at { enum { kByte, kChar }; }
+constexpr int tp = 8;
+struct Matrix {
+    int dtype = at::kByte;
+    int scalar_type() const { return dtype; }
+    int dim() const { return 2; }
+    int size(int d) const { return d ? 2048 : 9216; }
+    Matrix device() const { return *this; }
+    bool is_cpu() const { return false; }
+};
+using Projections = std::vector<Matrix>;
+std::vector<Projections> stack_w8_(40, Projections(16));
+bool full_attention(int i) { return i % 4 == 3; }
+""" + helpers + r"""
+GraphSignature prefill(int i, int n, bool state = false, bool compact = false) {
+    Matrix x;
+    const int cap = 2048;
+    const int* raw = nullptr;
+    struct { std::vector<int> shared{1}; } layer;
+    const bool grouped_mask = false;
+""" + prefill + r"""
+    return sig;
+}
+#define TORCH_CHECK(x, ...) assert(x)
+struct RpuKernelGraph {
+    static RpuKernelGraph active() { return {}; }
+    bool kernel_register_census_active() const { return false; }
+};
+GraphSignature decode(int first, int count = 1, bool fast = true,
+                      bool zero22_ = false, bool addr23_ = false, bool cache_only = false) {
+    const bool allow22_ = true, indexed_m1_ = true, mtp_ = false, verify_k256_ = false;
+    const int bound22_ = 40;
+    const bool verify = count > 1, sparse = true, draft = false;
+    const int rows = verify ? 2 : 1;
+    struct { bool enabled; } fast_replay_{fast};
+""" + decode + r"""
+    return sig;
+}
+int main() {
+    for (int rows : {1, 64, 128}) {
+        for (bool compact : {false, true}) {
+            guarded_qsa_ = false;
+            const auto baseline = prefill(3, rows, false, compact);
+            guarded_qsa_ = true;
+            assert((baseline != prefill(3, rows, false, compact)) == (compact && rows == 1));
+        }
+    }
+    assert(use_guarded_qsa(1, 8) && !use_guarded_qsa(1, 4));
+    assert(!use_guarded_qsa(2, 8) && !use_guarded_qsa(4, 8));
+    guarded_qsa_ = false;
+    const auto base = decode(3);
+    const auto fixed = decode(3, 1, true, true);
+    const auto top8 = decode(3, 1, true, true, true);
+    assert(base != fixed && base != top8 && fixed != top8);
+    assert(base == decode(3, 1, true, false, true));
+    assert(base == decode(3, 1, true, true, true, true));
+    assert(decode(3, 2) == decode(3, 2, true, true, true));
+    // Equal layouts share a key. Distinguish the selected expert even
+    // in the three GDN layers appended to indexed attention.
+    for (int bit = 0; bit < 4; ++bit) {
+        expert_w8_mask_ = int64_t{1} << (3 + bit);
+        assert((prefill(3, 128) == prefill(7, 128)) == (bit != 0));
+        assert(prefill(3, 128, true) != prefill(7, 128, true));
+        assert((decode(3) == decode(7)) == (bit != 0));
+        expert_w8_mask_ |= int64_t{1} << (7 + bit);
+        assert(prefill(3, 128, true) == prefill(7, 128, true));
+    }
+    expert_w8_mask_ = int64_t{1} << 39;
+    assert(prefill(39, 64) != prefill(3, 64));
+    assert(decode(39) != decode(3));
+    expert_w8_mask_ = 0;
+    for (int mask = 0; mask < 1024; ++mask) {
+        for (int i = 3; i < 40; i += 4)
+            stack_w8_[i][0].dtype = (mask & (1 << (i / 4))) ? at::kChar : at::kByte;
+        for (int i = 3; i < 40; i += 4) {
+            const bool same = stack_w8_[i][0].dtype == stack_w8_[3][0].dtype;
+            for (int rows : {1, 64, 128})
+                assert((prefill(i, rows) == prefill(3, rows)) == same);
+            assert((decode(i) == decode(3)) == same);
+        }
+        for (bool fast : {false, true})
+            assert(decode(8, 8, fast) != decode(16, 8, fast));
+    }
+}
+""")
+    probe = tmp_path / "attention_key"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", str(source), "-o", str(probe)], check=True)
+    subprocess.run([str(probe)], check=True)
+
+
+def test_guarded_qsa_admission_and_spm_registers(tmp_path):
+    """Exercise the native profile gate and per-rank address ABI with a mock launch queue."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    graph = (src / "ops/qwen4_decode_graph.cpp").read_text()
+    pages = (src / "ops/qwen4_sparse_kv_pages.inc").read_text()
+    launch = pages[pages.index("    static constexpr const char* guarded_qk"):pages.index("    static constexpr int kv_heads")]
+    select = graph[graph.index("    void set_guarded_qsa("):graph.index("    void set_verify_k256(")]
+    source = tmp_path / "guarded.cpp"
+    source.write_text(r"""
+#include <array>
+#include <cassert>
+#include <mutex>
+#include <string>
+#include <vector>
+#include "core/rpu_graph_program_contracts.h"
+#define TORCH_CHECK(cond, ...) do { if (!(cond)) throw 1; } while (false)
+constexpr int tp = 8;
+namespace RpuKernelGraph { bool active = false; bool has_active() { return active; } }
+namespace KernelId { const char* SOFTMAX_C16_GAUTO = "base"; }
+namespace qwen4 { int ranks(int n) { return n; } }
+struct KernelCache {
+    std::string invalid;
+    int mask = 3;
+    static KernelCache& instance() { static KernelCache cache; return cache; }
+    bool get_kernel(const char* op) { return op != invalid || mask != -2; }
+    bool get_program(const char* op) { return op != invalid || mask != -1; }
+    int graph_snapshot_program_contracts(const char* op) { return op != invalid ? 3 : mask; }
+};
+struct {
+    uint32_t addr(int i, uint32_t offset) { return 0x4000000 + i * 0x400000 + offset; }
+} SPM_ALLOC;
+struct Kernel {
+    std::array<uint32_t, 4160> regs{};
+    std::string name;
+    void reset_regs() { regs.fill(0); }
+    void set_regs(int reg, uint32_t val) { regs.at(reg) = val; }
+} current;
+Kernel* GET_KERNEL(const char* name) { current = {}; current.name = name; return &current; }
+void rpu_set_scm_u32_checked(Kernel* k, int r, uint32_t val, const char*) { k->set_regs(r, val); }
+struct Queue {
+    bool broadcast = false, flush = false;
+    void set_broadcast_mode(bool b) { broadcast = b; }
+    void set_flush_icache(bool b) { flush = b; }
+    void enqueu_kernel(Kernel& k, std::array<int,3> grid, int active) {
+        assert(broadcast && active == tp && grid[0] == 1 && grid[1] == 1 && grid[2] == 1);
+        for (int j = 64; j <= 66; ++j) assert(k.regs[j] == 1);
+    }
+} queue;
+Queue* GET_QUEUE(int n) { assert(n == tp); queue = {}; return &queue; }
+struct Graph {
+    static constexpr int picked_rows = 2064;
+    std::mutex mu_;
+    std::vector<int> slots_;
+    bool indexed_m1_ = false, mtp_ = false, verify_k256_ = false, guarded_qsa_ = false;
+    bool zero22_ = false;
+    int64_t long23_ = 0, guarded_qsa_count_ = 0;
+""" + launch + select + r"""
+};
+template<class F> void rejects(F run) { try { run(); assert(false); } catch (int) {} }
+int main() {
+    Graph g;
+    auto enable = [&]{ g.set_guarded_qsa(true); };
+    rejects(enable);
+    g.indexed_m1_ = true;
+    g.long23_ = 3;
+    rejects(enable);
+    g.long23_ = 0;
+    for (bool* conflict : {&g.zero22_, &g.mtp_, &g.verify_k256_, &RpuKernelGraph::active}) {
+        *conflict = true;
+        rejects(enable);
+        *conflict = false;
+    }
+    auto& cache = KernelCache::instance();
+    for (auto name : {g.guarded_qk, g.guarded_softmax, g.guarded_pv}) {
+        cache.invalid = name;
+        for (int mask : {-2, -1, 0, 1, 2}) {
+            cache.mask = mask;
+            rejects(enable);
+            assert(!g.use_guarded_qsa(1));
+        }
+    }
+    cache.mask = 3;
+    enable();
+    g.slots_.push_back(1);
+    rejects([&]{ g.set_guarded_qsa(false); });
+    assert(g.use_guarded_qsa(1));
+    const auto a = SPM_ALLOC.addr(0, 32), b = a + 4096, y = b + 8192;
+    rejects([&]{ g.guarded_product(g.guarded_qk, a - 64, b, y); });
+    rejects([&]{ g.guarded_product(g.guarded_pv, a, b, y + 2); });
+    for (auto op : {g.guarded_qk, g.guarded_pv}) {
+        g.guarded_product(op, a, b, y);
+        assert(queue.flush && current.name == op);
+        for (int i = 0; i < tp; ++i) {
+            const auto base = i * 0x400000;
+            const auto r = 4096 + i * 8;
+            assert(current.regs[r] == (a + base) / 32);
+            assert(current.regs[r+2] == (b + base) / 32);
+            assert(current.regs[r+6] == (y + base) / 32);
+        }
+    }
+    rejects([&]{ g.compact_softmax(a + 1, b, tp, true); });
+    for (bool guarded : {false, true}) {
+        g.compact_softmax(a, b, tp, guarded);
+        assert(current.name == (guarded ? g.guarded_softmax : KernelId::SOFTMAX_C16_GAUTO));
+        assert(current.regs[0] == a / 32 && current.regs[2] == b / 32);
+        const unsigned dims[] = {16,2064,129,9,129,2064,1};
+        for (int j = 0; j < 7; ++j) assert(current.regs[4+j] == dims[j]);
+    }
+}
+""")
+    probe = tmp_path / "guarded"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-I", str(src),
+                    str(source), "-o", str(probe)], check=True)
+    subprocess.run([str(probe)], check=True)
+
+
+def test_hc_gate_shard_equality(tmp_path):
+    """Exercise physical stripes, metadata planes and unused lanes."""
+    graph = (Path(__file__).resolve().parents[1] / "src/ops/qwen4_decode_graph.cpp").read_text()
+    a = graph.index("    static bool same_gate_rows(")
+    b = graph.index("    bool replicated_gates() const", a)
+    path = tmp_path / "gates.cpp"
+    path.write_text(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+""" + graph[a:b] + r"""
+int main() {
+    std::vector<uint8_t> w(512 * 4096);
+    std::vector<int16_t> s(32 * 4096);
+    auto same = [&] { return same_gate_rows(w.data(), s.data()); };
+    assert(same());
+    // [2,256,8,16,2,16] and [64,8,4,64]
+    for (int k : {0, 1, 2, 3, 4, 127, 255}) {
+        for (int rank = 0; rank < 8; ++rank) {
+            for (int lane = 0; lane < 4; ++lane) {
+                int weight = (((256 + k) * 8 + rank) * 16 + lane) * 32;
+                for (int byte : {0, 15}) {
+                    ++w[weight + byte]; assert(!same()); --w[weight + byte];
+                    ++w[weight + 16 + byte]; assert(same());
+                }
+                int scale = (((k / 4) * 8 + rank) * 4 + k % 4) * 64 + 32 + lane;
+                ++s[scale]; assert(!same()); --s[scale];
+                ++s[scale - 32]; assert(same());
+            }
+        }
+    }
+    w[0] = 1; w[256 * 4096 + 4 * 32] = 0xff;
+    s[36] = -1;
+    assert(same());
+}
+""")
+    binary = tmp_path / "gates"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", str(path), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

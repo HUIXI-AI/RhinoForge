@@ -18,6 +18,11 @@ void rpu_launch_qwen4_verify_pair_uint4_spm_kernel(
 void rpu_launch_qwen4_qsa_top512_m1_spm_kernel(
     uint32_t scores, uint32_t ids, uint32_t top, uint32_t selected);
 
+// TP8 greedy decode only. Both passes require the original per-rank
+// stripe width, which bounds the raw IDs before the FP16 blend.
+void rpu_launch_qwen4_qsa_raw_top512_spm_kernel(
+    uint32_t scores, uint32_t ids, uint32_t top, uint32_t selected, int stripe, bool merge);
+
 void rpu_launch_qwen4_sdpa_m1_tp2(
     const at::Tensor& key, const at::Tensor& value,
     uint32_t q_off, uint32_t output_off, uint32_t tmp_off, uint32_t mask_off,

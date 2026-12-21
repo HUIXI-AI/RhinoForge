@@ -457,6 +457,7 @@ class LogicalLayer:
     grouped = False
     packed_stack = True
     stack_w4 = True
+    w8_attention_layers = ()
     branch_w4 = True
 
     def __init__(self, device):

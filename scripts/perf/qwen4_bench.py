@@ -49,15 +49,17 @@ def load_cases(suite):
     # of the common 16-token header and 7-token assistant transition.
     bodies = [token for c in short[2:] for token in c["input_ids"][16:-7]]
     header, trailer = short[0]["input_ids"][:16], short[0]["input_ids"][-7:]
+    length, budget = {"4k": (4096, 1024), "8k": (8192, 384)}[suite]
     cases = []
     for i in range(7):
         offset = (i * 173) % len(bodies)
         body = bodies[offset:] + bodies[:offset]
-        ids = header + (body * math.ceil(4096 / len(body)))[:4096 - len(header) - len(trailer)] + trailer
+        body_length = length - len(header) - len(trailer)
+        ids = header + (body * math.ceil(body_length / len(body)))[:body_length] + trailer
         cases.append({
-            "id": f"synthetic-4k-{i}", "phase": "warmup" if i < 2 else "test",
+            "id": f"synthetic-{suite}-{i}", "phase": "warmup" if i < 2 else "test",
             "input": len(ids), "input_ids_sha256": digest(ids), "input_ids": ids,
-            "max_new_tokens": 1024,
+            "max_new_tokens": budget,
         })
     return cases, []  # Disable EOS for this fixed-length test.
 
@@ -154,16 +156,27 @@ def run(args, cases, eos):
     from rpu_backend.adapters.qwen4_moe.ngram_embedding import PLE_SHA256, verify_ple
 
     local_table = {"ple_file": str(args.ple_file)} if args.ple_file else {}
+    expert_options = {}
+    if args.full_w8:
+        expert_options.update(full_w8=True, merge_rows=0)
+    elif args.w8_expert_layers:
+        expert_options["w8_expert_layers"] = args.w8_expert_layers
+    if args.expert_fp8_source is not None:
+        expert_options["expert_fp8_source"] = args.expert_fp8_source
 
     start = time.perf_counter()
     model = RPUModelForConditionalGeneration.from_pretrained(
-        str(args.root), device="rpu", max_seq_len=CONTEXT, expert_cache=str(args.expert_cache),
+        str(args.root), device="rpu", max_seq_len=CONTEXT,
+        expert_cache=str(args.expert_cache) if args.expert_cache is not None else None,
         draft_vocab=str(args.draft_vocab) if args.mode in MTP_MODES else None,
         optimize_m1=args.mode == "m1-optimized", verify_k256=args.mode == "tuned-k256",
-        **local_table,
+        parallel_ple=args.parallel_ple, guarded_qsa=args.guarded_qsa, compact_top512=args.compact_top512,
+        w8_attention_layers=args.w8_attention_layers,
+        **expert_options, **local_table,
     )
     try:
         load_s = time.perf_counter() - start
+        expert_scale_method = model.expert_scale_method
         verify_s = None
         if args.verify_ple:
             start = time.perf_counter()
@@ -176,6 +189,9 @@ def run(args, cases, eos):
         with torch.inference_mode():
             for case in cases:
                 row = measure(model, case, eos, save_tokens=args.save_tokens)
+                if (args.guarded_qsa and args.suite == "8k"
+                        and not row["graph_stats"].get("guarded_qsa_emissions")):
+                    raise RuntimeError("8k benchmark did not reach guarded compact QSA")
                 samples.append(row)
                 if args.output:
                     progress = {k: v for k, v in row.items() if k != "output_ids"}
@@ -183,9 +199,15 @@ def run(args, cases, eos):
     finally:
         model.close()
     return {
-        "mode": args.mode, "suite": args.suite, "max_seq_len": CONTEXT,
+        "mode": args.mode, "guarded_qsa": args.guarded_qsa, "compact_top512": args.compact_top512,
+        "suite": args.suite, "max_seq_len": CONTEXT,
+        "full_w8": args.full_w8, "merge_rows": 0 if args.full_w8 else 512,
+        "w8_attention_layers": list(range(3, 40, 4)) if args.full_w8 else sorted(args.w8_attention_layers),
+        "w8_expert_layers": list(range(40)) if args.full_w8 else args.w8_expert_layers,
+        "expert_fp8_source": args.expert_fp8_source,
+        "expert_scale_method": expert_scale_method,
         "torch_version": str(torch.__version__), "threads": torch.get_num_threads(),
-        "verify_ple_s": verify_s, "external_ple": bool(local_table),
+        "verify_ple_s": verify_s, "external_ple": bool(local_table), "parallel_ple": args.parallel_ple,
         "verified_ple_sha256": PLE_SHA256 if args.verify_ple or local_table else None,
         "oplib_sha256": digests, "warmup_runs": sum(c["phase"] == "warmup" for c in cases),
         "decode_intervals_per_request": "output_tokens - 1",
@@ -195,15 +217,29 @@ def run(args, cases, eos):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, help="Converted Qwen4 checkpoint directory")
-    parser.add_argument("--expert-cache", type=Path)
+    parser.add_argument("--expert-cache", type=Path, help="Required when any routed expert layer uses W4")
     parser.add_argument("--mode", choices=MODES, default="m1-baseline")
     parser.add_argument("--draft-vocab", type=Path, help="Required only for tuned MTP")
-    parser.add_argument("--suite", choices=("1212", "4k"), default="1212",
-                        help="1212 short retest (2+8), or synthetic 4096+1024 (2+5)")
+    parser.add_argument("--suite", choices=("1212", "4k", "8k"), default="1212",
+                        help="1212 short retest (2+8), or synthetic 4096+1024 or 8192+384 (2+5)")
     parser.add_argument("--compare", type=Path, help="Check measured output IDs against an earlier report")
     parser.add_argument("--output", type=Path, help="Save per-request timings and hashes to a new JSON file")
+    parser.add_argument("--guarded-qsa", action="store_true",
+                        help="Use centered QK, split softmax and FP32 PV for compact TP8 m1-optimized decode")
+    parser.add_argument("--compact-top512", action="store_true",
+                        help="Use two-stage Top512 in compact TP8 m1-optimized decode at positions 8192..65535")
+    parser.add_argument("--parallel-ple", action="store_true",
+                        help="Share a pool of up to 16 PLE readers for network-backed checkpoints.")
+    parser.add_argument("--w8-attention-layers", nargs="+", type=int, action="extend", default=[],
+                        help="Use W8 QKV/O at these zero-based full-attention layers in m1-optimized")
+    parser.add_argument("--w8-expert-layers", nargs="+", type=int, action="extend", default=[],
+                        help="Use W8 routed experts at strictly increasing layers 0..39 in m1-optimized")
+    parser.add_argument("--expert-fp8-source", metavar="DIR",
+                        help="Original FP8 directory required with --w8-expert-layers or --full-w8")
+    parser.add_argument("--full-w8", action="store_true",
+                        help="Use the W8 stack, experts and head in m1-optimized with unmerged prefill")
     ple = parser.add_mutually_exclusive_group()
     ple.add_argument("--ple-file", type=Path,
                      help="Use a byte-identical local PLE copy. Its mandatory checksum is included in loading.")
@@ -213,13 +249,33 @@ def main(argv=None):
                         help="Include generated token IDs in the JSON for answer checks and divergence analysis")
     parser.add_argument("--check-fixtures", action="store_true", help="Check inputs without loading a model")
     args = parser.parse_args(argv)
+    for option, enabled in (("--guarded-qsa", args.guarded_qsa), ("--compact-top512", args.compact_top512)):
+        if enabled and (args.mode != "m1-optimized" or args.draft_vocab is not None):
+            parser.error(f"{option} requires m1-optimized without --draft-vocab")
+    layers = args.w8_attention_layers
+    if layers and (args.mode != "m1-optimized" or len(set(layers)) != len(layers)
+                   or any(i not in range(3, 40, 4) for i in layers)):
+        parser.error("--w8-attention-layers needs distinct indices 3, 7, ..., 39 with m1-optimized")
+    experts = args.w8_expert_layers
+    if any(not 0 <= i < 40 for i in experts) or experts != sorted(set(experts)):
+        parser.error("--w8-expert-layers needs strictly increasing indices 0..39")
+    if args.full_w8 and (layers or experts):
+        parser.error("--full-w8 cannot be combined with either layer override")
+    if (args.full_w8 or experts) and (args.mode != "m1-optimized" or args.draft_vocab is not None):
+        parser.error("--full-w8 and --w8-expert-layers require m1-optimized without --draft-vocab")
+    if args.expert_fp8_source is not None and not args.expert_fp8_source.strip():
+        parser.error("--expert-fp8-source must be a nonempty directory path")
+    if (args.full_w8 or bool(experts)) != (args.expert_fp8_source is not None):
+        parser.error("supply --expert-fp8-source together with --w8-expert-layers or --full-w8")
     cases, eos = load_cases(args.suite)
     if args.check_fixtures:
         print(json.dumps({"suite": args.suite, "warmups": sum(c["phase"] == "warmup" for c in cases),
                           "test_input_lengths": [c["input"] for c in cases if c["phase"] == "test"]}))
         return 0
-    if not args.root or not args.expert_cache:
-        parser.error("--root and --expert-cache are required")
+    if not args.root:
+        parser.error("--root is required")
+    if not args.expert_cache and not args.full_w8 and len(experts) < 40:
+        parser.error("--expert-cache is required when any routed expert layer uses W4")
     if bool(args.draft_vocab) != (args.mode in MTP_MODES):
         parser.error("--draft-vocab is required only for tuned and tuned-k256")
     if args.mode == "tuned-k256" and not args.compare:

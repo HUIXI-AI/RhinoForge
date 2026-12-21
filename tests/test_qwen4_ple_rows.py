@@ -174,3 +174,28 @@ def test_local_table_checks_identity_and_keeps_readers_in_sync(lexical_table, tm
     local.write_bytes(data[::-1])
     with pytest.raises(ValueError, match="PLE table"):
         PleTable(tmp_path, ple_file=local)
+
+
+def test_parallel_reader_handles_one_token_and_reuses_pool(lexical_table, tmp_path, monkeypatch):
+    class Reader:
+        def __init__(self, lanes):
+            self.calls = 0
+            assert 1 <= lanes <= 16
+
+        def read(self, fd, indices, lut, output, rows):
+            import os
+            self.calls += 1
+            data = np.frombuffer(os.pread(fd, rows * 128, 0), dtype=np.uint8).reshape(rows, 128)
+            output[:] = lut[data[indices]]
+            return 0
+
+    with lexical_table(None) as reference:
+        expected = [reference.lookup(ids, reference.initial) for ids in ([4], [4, 7], range(128))]
+    monkeypatch.setattr(_cpp_ext, "Qwen4RowReader", Reader, raising=False)
+    with PleTable(tmp_path, parallel_ple=True) as table:
+        pool = table.parallel_reader()
+        for ids, (values, past) in zip(([4], [4, 7], range(128)), expected):
+            actual, history = table.lookup(ids, table.initial)
+            assert history == past
+            np.testing.assert_array_equal(actual.numpy(), values.numpy())
+        assert table.parallel_reader() is pool and pool.calls == 3

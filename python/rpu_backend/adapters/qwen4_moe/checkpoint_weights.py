@@ -13,6 +13,28 @@ BASE = "model.language_model."
 INDEX_SHA = "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28"
 
 
+def attention_layers_w8(layers):
+    """Freeze zero-based target indices before loading any weight shards."""
+    if (not isinstance(layers, (list, tuple))
+            or any(type(i) is not int or i not in range(3, 40, 4) for i in layers)
+            or len(set(layers)) != len(layers)):
+        raise ValueError("w8_attention_layers requires distinct full-attention layers 3, 7, ..., 39")
+    return tuple(sorted(layers))
+
+
+def expert_layers_w8(layers, source):
+    """Keep a sorted, unique, immutable set of target layers paired with its source."""
+    if (not isinstance(layers, (list, tuple))
+            or any(type(i) is not int or not 0 <= i < 40 for i in layers)
+            or list(layers) != sorted(set(layers))):
+        raise ValueError("w8_expert_layers requires strictly increasing unique target layers 0..39")
+    if bool(layers) != (source is not None):
+        raise ValueError("W8 expert layers and expert_fp8_source must be supplied together")
+    if layers and (not isinstance(source, (str, Path)) or not str(source).strip()):
+        raise ValueError("expert_fp8_source must be an FP8 checkpoint directory")
+    return tuple(layers)
+
+
 def graph_counters(graph):
     """Cumulative for this instance. Peak bytes cover native graph scratch, excluding FMB."""
     keys = ("entries", "replays", "recaptures", "segments", "invariant_ok",
@@ -68,6 +90,20 @@ def validate(root):
         }
     ):
         raise ValueError("requires the Qwen4-35B-A3B FP8-derived G128 text checkpoint")
+
+
+def _check_shards(root, filenames):
+    """Check tensor boundaries and avoid mixing independently converted expert shards."""
+    methods = set()
+    for filename in filenames:
+        with safe_open(root / filename, framework="pt") as shard:
+            if not shard.keys():
+                raise ValueError(f"empty Qwen4 shard: {filename}")
+            if filename.startswith("experts-"):
+                methods.add((shard.metadata() or {}).get("rtn_scale_method", "absmax"))
+    if len(methods) != 1 or not methods <= {"absmax", "mse"}:
+        raise ValueError("missing, mixed or unknown Qwen4 expert RTN scale methods")
+    return methods.pop()
 
 
 def codes_and_scales(f, name):
@@ -168,6 +204,9 @@ class Weights:
         device_qsa=False,
         stack_w8=False,
         stack_w4=False,
+        w8_attention_layers=(),
+        w8_expert_layers=(),
+        expert_fp8_source=None,
         packed_stack=False,
         branch_w4=False,
         compact_gates=False,
@@ -205,6 +244,26 @@ class Weights:
         stack_w8 = stack_w8 or (packed_stack and not stack_w4)
         self.stack_w8 = stack_w8
         self.stack_w4 = stack_w4
+        self.w8_attention_layers = attention_layers_w8(w8_attention_layers)
+        if self.w8_attention_layers and not (
+            stack_w4 and compact_gates and branch_w4 and fast_stack and rpu_selection
+            and self.grouped and decode_graph and not fused_draft
+            and wide_prefill and sparse_kv and not qsa_decode_only
+        ):
+            raise ValueError("W8 attention overrides require the optimized W4 greedy stack")
+        self.w8_expert_layers = expert_layers_w8(w8_expert_layers, expert_fp8_source)
+        self.expert_fp8_source = None
+        if self.w8_expert_layers:
+            mixed = stack_w4 and branch_w4 and head_precision == "w4"
+            full = (stack_w8 and not branch_w4 and head_precision == "w8"
+                    and self.w8_expert_layers == tuple(range(40)))
+            if not ((mixed or full) and projection_precision == "fp16" and compact_gates
+                    and fast_stack and rpu_selection and self.grouped and decode_graph
+                    and wide_prefill and sparse_kv and not qsa_decode_only and not fused_draft):
+                raise ValueError("W8 experts require a packed greedy target stack")
+            from ...quant.qwen4_rtn_int4 import Source
+
+            self.expert_fp8_source = Source(expert_fp8_source)
         self.w8_ready = False
         self.qsa_decode_only = qsa_decode_only
         if wide_prefill and qsa_decode_only:
@@ -268,11 +327,10 @@ class Weights:
             raise ValueError("unexpected converted Qwen4 index")
         self.index = json.loads(raw_index)["weight_map"]
         # Check boundaries before transferring the first device tensor.
-        for filename in set(self.index.values()):
-            with safe_open(self.root / filename, framework="pt") as shard:
-                if not shard.keys():
-                    raise ValueError(f"empty Qwen4 shard: {filename}")
-        if expert_cache is not None:
+        self.expert_scale_method = _check_shards(self.root, set(self.index.values()))
+        if len(self.w8_expert_layers) == 40:
+            self.expert_scale_method = "w8_per_output"
+        elif expert_cache is not None:
             from .expert_cache import open_cache
 
             self.expert_paths = open_cache(self, expert_cache)
@@ -591,6 +649,8 @@ class Weights:
         return self.run(v, output), (hist, state)
 
     def decode_moe(self, x, p):
+        if self.w8_expert_layers:
+            raise ValueError("W8 experts require the installed target stack")
         key = ("step_moe_tiled" if self.rpu_decode else "step_moe", p)
         if key not in self.cache:
             shared = p + ".shared_expert."
@@ -611,6 +671,8 @@ class Weights:
         return fn(x, *self.cache[key])
 
     def expert(self, x, name):
+        if self.w8_expert_layers:
+            raise ValueError("W8 experts require the installed target stack")
         if self.device and name in self.cache:
             gu, down = self.cache[name]
         else:

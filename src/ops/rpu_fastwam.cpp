@@ -32,10 +32,27 @@ void clear(uint32_t address, int64_t elements) {
     rpu_launch_fill_spm_kernel(address, elements, c10::Half(0.f), 1);
 }
 
+// Normalize each spatial position before the convolution and add its
+// residual afterwards. Reuse the other activation buffer at both ends.
+void norm_silu(uint32_t input, uint32_t tmp, uint32_t gamma, int64_t pixels, int64_t pitch, int cores) {
+    const auto route = rpu_snapshot_rmsnorm_spm_contract().resolve(pixels, pitch);
+    rpu_launch_rmsnorm_spm_kernel(input, tmp, gamma, pixels, pitch, 1e-10, route, cores);
+    rpu_launch_eltwise_unary_spm_kernel(tmp, input, pixels * pitch, ValuOpType::SILU, GeluMode::NONE, cores);
+}
+
+void finish_conv(uint32_t out, uint32_t tmp, at::Tensor& output, const std::optional<at::Tensor>& skip,
+                 int64_t begin, int64_t count, int cores) {
+    if (skip) {
+        rpu_launch_ddr_scatter_spm_dma(*skip, begin, count, count * kBytes, tmp, cores);
+        rpu_launch_eltwise_binary_spm_kernel(out, tmp, out, count, ValuOpType::ADD, c10::Half(1), cores);
+    }
+    rpu_launch_spm_scatter_ddr_dma(out, output, begin, count, count * kBytes, cores);
+}
+
 // Shard large filters by output channels. Tile the input with one row of
 // overlap on each interior edge. Gather channel shards before NHWC padding.
 void channel_convolution(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
-                         at::Tensor& output) {
+                         at::Tensor& output, uint32_t gamma, const std::optional<at::Tensor>& skip) {
     constexpr int64_t tile = 128;
     const int64_t h = output.size(0), w = output.size(1), channels = weight.size(0);
     const int cores = channels / tile;
@@ -52,17 +69,17 @@ void channel_convolution(const at::Tensor& x, const at::Tensor& weight, const at
             height = rows + (y > 0) + (y + rows < h);
             writers = std::min(cores, 4);
             while (rows * w % writers) --writers;
-            const auto footprint = height * in_row + rows * w *
-                (2 * tile + 16 + channels + channels / writers);
+            const auto footprint = 2 * height * in_row + rows * w * (2 * tile + 16 + channels / writers);
             if (footprint <= room) break;
         }
         TORCH_CHECK(rows > 0, "FastWAM channel tile exceeds available SPM");
         const auto pixels = rows * w, per_writer = pixels / writers;
         const auto in = alloc(height * in_row), out = alloc(pixels * (tile + 16));
-        const auto dense = alloc(pixels * tile), gathered = alloc(pixels * channels);
+        const auto dense = alloc(pixels * tile), gathered = alloc(height * in_row);
         const auto block = alloc(per_writer * channels);
         const auto base = SPM_ALLOC.addr(0, 0);
         rpu_launch_ddr_broadcast_spm_dma(x, (y + (y == 0)) * in_row, height * in_row, in, cores);
+        if (gamma) norm_silu(in, gathered, gamma, height * w, x.size(2), cores);
         rpu_launch_conv2d_spm_kernel(in / 32, filters / 32, out / 32, biases / 32,
             1, channels, height, w, tile, 3, 3, y == 0, y + rows == h, 1, 1, 1, 1, 1, 1, 1, true, cores);
         rpu_launch_slice_spm_kernel(out, dense, {pixels, tile + 16}, {pixels, tile}, {0, 0}, cores, true);
@@ -71,15 +88,15 @@ void channel_convolution(const at::Tensor& x, const at::Tensor& weight, const at
         rpu_launch_spm_local_shard_copy_kernel(gathered, per_writer * channels,
                                                per_writer * channels * kBytes, block, writers);
         rpu_launch_pad_channel_spm(block - base, in - base, per_writer, channels, 0, 16, writers);
-        rpu_launch_spm_scatter_ddr_dma(in, output, y * in_row, per_writer * (channels + 16),
-                                      per_writer * (channels + 16) * kBytes, writers);
+        finish_conv(in, gathered, output, skip, y * in_row, per_writer * (channels + 16), writers);
         y += rows;
     }
 }
 
 void convolution_into(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
                       at::Tensor& output, int64_t stride, int64_t top, int64_t bottom,
-                      int64_t left, int64_t right) {
+                      int64_t left, int64_t right, const std::optional<at::Tensor>& gamma,
+                      const std::optional<at::Tensor>& skip) {
     for (const auto* t : {&x, &weight, &bias, static_cast<const at::Tensor*>(&output)}) require_device(*t);
     TORCH_CHECK(graph_dma::active() && x.dim() == 3 && weight.dim() == 4 && output.dim() == 3 &&
                 x.size(2) == weight.size(3) && weight.size(0) + 16 == output.size(2) &&
@@ -99,16 +116,30 @@ void convolution_into(const at::Tensor& x, const at::Tensor& weight, const at::T
                 "Invalid FastWAM VAE activation or channel alignment");
     if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
     SpmAllocator::ScopedTemporary scope;
+    if (skip) {
+        require_device(*skip);
+        TORCH_CHECK(skip->sizes() == output.sizes(), "Invalid FastWAM convolution residual");
+    }
+    uint32_t affine = 0;
+    if (gamma) {
+        require_device(*gamma);
+        TORCH_CHECK(gamma->numel() == x.size(2), "Invalid FastWAM convolution gamma");
+        affine = alloc(x.size(2));
+        rpu_launch_ddr_broadcast_spm_dma(*gamma, 0, x.size(2), affine, kCores);
+    }
     if (cin == 640 && cout == cin && kh == 3 && stride == 1 &&
         top == 1 && bottom == 1 && left == 1 && right == 1) {
-        return channel_convolution(x, weight, bias, output);
+        return channel_convolution(x, weight, bias, output, affine, skip);
     }
 
     const auto weights = alloc(weight.numel()), biases = alloc(bias.numel());
     const int64_t in_row = w * x.size(2), out_row = ow * output.size(2);
-    const int64_t room = static_cast<int64_t>(SPM_ALLOC.free_space()) / kBytes -
-                         std::max<int64_t>(0, kh - stride) * in_row - 512;
-    const auto limit = room / (stride * in_row + out_row);
+    const auto input_step = stride * in_row;
+    const auto data_step = skip ? std::max(input_step, out_row) : input_step;
+    const auto temp_step = gamma ? std::max(input_step, out_row) : out_row;
+    const auto halo = std::max<int64_t>(0, kh - stride) * in_row;
+    const int64_t room = static_cast<int64_t>(SPM_ALLOC.free_space()) / kBytes - 512;
+    const auto limit = (room - halo * (gamma ? 2 : 1)) / (data_step + temp_step);
     TORCH_CHECK(limit > 0, "FastWAM convolution needs more SPM for ", x.sizes(), " -> ", output.sizes());
     // Prefer one uniform launch. Otherwise process full stripes on all
     // cores, then issue a smaller launch for the remaining output rows.
@@ -125,9 +156,11 @@ void convolution_into(const at::Tensor& x, const at::Tensor& weight, const at::T
         const auto begin = y * stride - top;
         const auto end = begin + (cores * rows - 1) * stride + kh;
         TORCH_CHECK(begin >= -1 && end <= h + 1, "FastWAM convolution halo exceeds storage");
-        const auto in = alloc(height * in_row), out = alloc(rows * out_row);
+        const auto in = alloc(rows * data_step + halo);
+        const auto out = alloc(rows * temp_step + (gamma ? halo : 0));
         rpu_launch_ddr_scatter_spm_dma(x, (1 + begin) * in_row, height * in_row,
                                       rows * stride * in_row * kBytes, in, cores);
+        if (gamma) norm_silu(in, out, affine, height * w, x.size(2), cores);
         if (begin < 0) clear(in, in_row);
         if (end > h)
             rpu_launch_fill_spm_kernel(in + (height - 1) * in_row * kBytes, in_row,
@@ -135,8 +168,7 @@ void convolution_into(const at::Tensor& x, const at::Tensor& weight, const at::T
         rpu_launch_fill_spm_kernel(out, rows * out_row, c10::Half(0), cores);
         rpu_launch_conv2d_spm_kernel(in / 32, weights / 32, out / 32, biases / 32,
             1, cin, height, w, cout, kh, kh, 0, 0, left, right, stride, stride, 1, 1, 1, true, cores);
-        rpu_launch_spm_scatter_ddr_dma(out, output, y * out_row, rows * out_row,
-                                       rows * out_row * kBytes, cores);
+        finish_conv(out, in, output, skip, y * out_row, rows * out_row, cores);
         y += cores * rows;
     }
 }
@@ -152,70 +184,101 @@ void middle_attention_into(const at::Tensor& qkv, const at::Tensor& mask, at::Te
                 mask.numel() == physical, "Invalid VAE attention channel or mask size");
     if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
     SpmAllocator::ScopedTemporary scope;
-    const auto q = alloc(physical * width), v = alloc(physical * width), kt = alloc(physical * width);
+    // Keep K/V and their reduction order identical on each core. Only the
+    // independent query rows are split. Never publish a padded query row.
+    int cores = kCores;
+    while (visible % cores) --cores;
+    const auto valid = visible / cores, rows = align16(valid);
+    const auto q = alloc(rows * width), v = alloc(physical * width), kt = alloc(physical * width);
     {
         SpmAllocator::ScopedTemporary ingress_scope;
-        const auto k = alloc(physical * width);
-        // Limit interleaved QKV staging to available SPM. Padded keys are
-        // always masked, including the last partial query tile.
+        const auto all_q = alloc(visible * width), k = alloc(physical * width);
         const auto room = static_cast<int64_t>(SPM_ALLOC.free_space()) / kBytes - 128;
         const auto chunk = std::min(visible, room / qkv_pitch);
         TORCH_CHECK(chunk > 0, "Insufficient FastWAM SPM for VAE attention");
         const auto ingress = alloc(chunk * qkv_pitch);
         if (visible < physical) {
-            for (auto address : {q, k, v})
-                clear(address + visible * width * kBytes, (physical - visible) * width);
+            for (auto address : {k, v})
+                rpu_launch_fill_spm_kernel(address + visible * width * kBytes, (physical - visible) * width,
+                                           c10::Half(0), cores);
         }
         for (int64_t first = 0; first < visible; first += chunk) {
-            const auto rows = std::min(chunk, visible - first);
-            load(qkv, ingress, first * qkv_pitch, rows * qkv_pitch);
-            for (const auto& region : {std::pair<uint32_t, int64_t>{q, 0}, {k, width}, {v, 2 * width}}) {
+            const auto n = std::min(chunk, visible - first);
+            rpu_launch_ddr_broadcast_spm_dma(qkv, first * qkv_pitch, n * qkv_pitch, ingress, cores);
+            for (const auto& region : {std::pair<uint32_t, int64_t>{all_q, 0}, {k, width}, {v, 2 * width}}) {
                 rpu_launch_slice_spm_kernel(ingress, region.first + first * width * kBytes,
-                    {rows, qkv_pitch}, {rows, width}, {0, region.second}, 1);
+                    {n, qkv_pitch}, {n, width}, {0, region.second}, cores, true);
             }
         }
-        rpu_launch_permute3d_spm_kernel(k, kt, 1, physical, width, {0, 2, 1}, 1);
+        rpu_launch_spm_local_shard_copy_kernel(all_q, valid * width, valid * width * kBytes, q, cores);
+        if (valid < rows)
+            rpu_launch_fill_spm_kernel(q + valid * width * kBytes, (rows - valid) * width, c10::Half(0), cores);
+        rpu_launch_permute3d_spm_kernel(k, kt, 1, physical, width, {0, 2, 1}, cores);
     }
     const auto mask_addr = alloc(physical);
-    load(mask, mask_addr);
-    const auto room = static_cast<int64_t>(SPM_ALLOC.free_space()) / kBytes - 512;
-    const auto tile = std::min(physical, room / (2 * physical + 2 * width + 16) / 16 * 16);
-    TORCH_CHECK(tile > 0, "Insufficient FastWAM SPM for VAE attention scores");
-    const auto y = alloc(tile * width), result = alloc(tile * (width + 16));
-    const auto logits = alloc(tile * physical), work = alloc(tile * physical);
-    for (int64_t first = 0; first < physical; first += tile) {
-        const auto rows = std::min(tile, physical - first), valid = std::min(rows, visible - first);
-        rpu_launch_bmm_spm_kernel(q + first * width * kBytes, kt, logits, rows, physical, width, 1, 1);
-        rpu_launch_eltwise_binary_scalar_spm_kernel(logits, c10::Half(1.0 / std::sqrt(width)),
-                                                  work, rows * physical, ValuOpType::MUL, 1);
-        rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(mask_addr, work, logits, rows, physical,
-                                                   c10::Half(1.f), ValuOpType::ADD, false, 1);
-        rpu_launch_softmax_c16_spm_kernel(logits, work, rows, physical);
-        rpu_launch_bmm_spm_kernel(work, v, y, rows, width, physical, 1, 1);
-        const auto base = SPM_ALLOC.addr(0, 0);
-        rpu_launch_pad_channel_spm(y - base, result - base, valid, width, 0, 16);
-        rpu_launch_spm_copy_ddr_dma(result, out, first * (width + 16), valid * (width + 16));
-    }
+    rpu_launch_ddr_broadcast_spm_dma(mask, 0, physical, mask_addr, cores);
+    const auto y = alloc(rows * width), result = alloc(rows * (width + 16));
+    const auto logits = alloc(rows * physical), work = alloc(rows * physical);
+    rpu_launch_bmm_spm_kernel(q, kt, logits, rows, physical, width, 1, cores);
+    rpu_launch_eltwise_binary_scalar_spm_kernel(logits, c10::Half(1.0 / std::sqrt(width)),
+                                               work, rows * physical, ValuOpType::MUL, cores);
+    rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(mask_addr, work, logits, rows, physical,
+                                                c10::Half(1.f), ValuOpType::ADD, false, cores);
+    rpu_launch_softmax_c16_spm_kernel(logits, work, rows, physical, cores);
+    rpu_launch_bmm_spm_kernel(work, v, y, rows, width, physical, 1, cores);
+    const auto base = SPM_ALLOC.addr(0, 0);
+    rpu_launch_pad_channel_spm(y - base, result - base, valid, width, 0, 16, cores);
+    rpu_launch_spm_scatter_ddr_dma(result, out, 0, valid * (width + 16), valid * (width + 16) * kBytes, cores);
 }
 
-void latent_patch_layout_into(const at::Tensor& input, at::Tensor& output) {
-    require_device(input);
-    require_device(output);
+void latent_patch_layout_into(const at::Tensor& input, const at::Tensor& shift, const at::Tensor& scale,
+                              at::Tensor& latents, at::Tensor& output) {
+    for (const auto* t : std::array<const at::Tensor*, 5>{&input, &shift, &scale, &latents, &output})
+        require_device(*t);
     TORCH_CHECK(graph_dma::active() && input.dim() == 3 && output.dim() == 2 &&
                 input.size(0) % 2 == 0 && input.size(1) % 2 == 0 && output.size(1) % 64 == 0,
                 "Invalid FastWAM latent layout");
     const auto h = input.size(0), w = input.size(1), tokens = h * w / 4, channels = output.size(1) / 4;
-    TORCH_CHECK(input.size(2) == channels * 2 + 16 && output.size(0) == align16(tokens),
+    const auto pitch = input.size(2);
+    TORCH_CHECK(pitch == channels * 2 + 16 && output.size(0) == align16(tokens) &&
+                input.sizes() == latents.sizes() && shift.numel() == pitch && scale.numel() == pitch,
                 "FastWAM latent patch dimensions do not match output");
     if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
     SpmAllocator::ScopedTemporary scope;
-    const auto in = alloc(input.numel()), out = alloc(output.numel()), packed = alloc(h * w * channels);
-    load(input, in);
-    rpu_launch_slice_spm_kernel(in, packed, {h * w, input.size(2)}, {h * w, channels}, {0, 0});
-    rpu_launch_permute4d_0213_spm_kernel(packed, out, h / 2, 2, w / 2, 2 * channels);
-    const auto count = tokens * output.size(1);
-    if (output.numel() > count) clear(out + count * kBytes, output.numel() - count);
-    rpu_launch_spm_copy_ddr_dma(out, output, 0, output.numel());
+    // A pair of input rows is independent. Prefer a uniform partition
+    // and submit a shorter stripe when the patch grid has a prime height.
+    int active = std::min<int64_t>(kCores, h / 2);
+    while (active > 1 && h / 2 % active) --active;
+    if (active == 1) active = std::min<int64_t>(kCores, h / 2);
+    const auto offset = alloc(pitch), factor = alloc(pitch);
+    rpu_launch_ddr_broadcast_spm_dma(shift, 0, pitch, offset, active);
+    rpu_launch_ddr_broadcast_spm_dma(scale, 0, pitch, factor, active);
+    for (int64_t y = 0; y < h / 2;) {
+        SpmAllocator::ScopedTemporary stripe;
+        const int cores = std::min<int64_t>(active, h / 2 - y);
+        const auto rows = (h / 2 - y) / cores;
+        const auto pixels = rows * 2 * w, source = pixels * pitch, count = pixels * channels;
+        const auto in = alloc(source), centered = alloc(source), packed = alloc(count), out = alloc(count);
+        const auto begin = y * 2 * w * pitch;
+        rpu_launch_ddr_scatter_spm_dma(input, begin, source, source * kBytes, in, cores);
+        // Preserve the two FP16 roundings while keeping centered and
+        // normalized latents local through patch construction.
+        rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(offset, in, centered, pixels, pitch, c10::Half(1),
+                                                   ValuOpType::ADD, false, cores);
+        rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(factor, centered, in, pixels, pitch, c10::Half(1),
+                                                   ValuOpType::MUL, false, cores);
+        rpu_launch_spm_scatter_ddr_dma(in, latents, begin, source, source * kBytes, cores);
+        rpu_launch_slice_spm_kernel(in, packed, {pixels, pitch}, {pixels, channels}, {0, 0}, cores, true);
+        rpu_launch_permute4d_0213_spm_kernel(packed, out, rows, 2, w / 2, 2 * channels, cores);
+        rpu_launch_spm_scatter_ddr_dma(out, output, y * 2 * w * channels, count, count * kBytes, cores);
+        y += rows * cores;
+    }
+    const auto live = tokens * output.size(1), pad = output.numel() - live;
+    if (pad) {
+        const auto zeros = alloc(pad);
+        clear(zeros, pad);
+        rpu_launch_spm_copy_ddr_dma(zeros, output, live, pad);
+    }
 }
 
 void install_state_token(const at::Tensor& state, at::Tensor& context, int64_t row) {
@@ -465,9 +528,11 @@ void replay_fixed_graph() {
 
 void register_fastwam_ops(torch::Library& m) {
     m.def("fastwam_vae_conv(Tensor input, Tensor weight, Tensor bias, Tensor(a!) out, int stride, "
-          "int top, int bottom, int left, int right) -> ()", TORCH_FN(convolution_into));
+          "int top, int bottom, int left, int right, Tensor? gamma=None, Tensor? skip=None) -> ()",
+          TORCH_FN(convolution_into));
     m.def("fastwam_vae_attention(Tensor qkv, Tensor mask, Tensor(a!) out) -> ()", TORCH_FN(middle_attention_into));
-    m.def("fastwam_latent_patches(Tensor input, Tensor(a!) output) -> ()", TORCH_FN(latent_patch_layout_into));
+    m.def("fastwam_latent_patches(Tensor input, Tensor shift, Tensor scale, Tensor(a!) latents, "
+          "Tensor(b!) output) -> ()", TORCH_FN(latent_patch_layout_into));
     m.def("fastwam_state_token(Tensor state, Tensor(a!) context, int row) -> ()", TORCH_FN(install_state_token));
     m.def("fastwam_math(Tensor input, Tensor? rhs, Tensor(a!) output, str op, "
           "float scalar=0.0, bool shard_rows=False) -> ()", TORCH_FN(math_into));

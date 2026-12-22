@@ -569,6 +569,11 @@ void rpu_launch_spm_local_shard_copy_kernel(
     uint32_t spm_dst_unified,
     int num_cores);
 
+// Core j extracts [:, j, :] from a replicated FP16 [rows, num_cores, local]
+// matrix into its own packed [rows, local] SPM buffer without a ring transfer.
+void rpu_launch_spm_local_columns_kernel(
+    uint32_t source, uint32_t dest, int64_t rows, int64_t local, int num_cores);
+
 // Qwen3.5 GDN: row-wise L2 norm (kernel "l2norm", in default ref (be627ce5+)).
 void rpu_launch_l2norm_spm_kernel(uint32_t in_spm_addr, uint32_t out_spm_addr,
                                   int64_t M, int64_t D, double eps,
@@ -2064,7 +2069,9 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
     // contract/payload mismatch; false retains existing dispatch unchanged.
     bool prefer_row_weight_reuse = false,
     // Packed W4 only: empty selects signed INT4; FP16 -z selects UINT4.
-    const at::Tensor& negative_zero = {});
+    const at::Tensor& negative_zero = {},
+    // Optional column TP8 W8A16 ACC16 tile. Zero keeps the generated choice.
+    int w8a16_n_tile = 0);
 
 // Production W4 launcher probe with replay-stable caller-owned DMA tensors.
 void rpu_parallel_linear_w4_test_out(

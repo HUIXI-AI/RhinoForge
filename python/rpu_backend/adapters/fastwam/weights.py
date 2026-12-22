@@ -135,7 +135,7 @@ def quantized(weight, bias):
 
 def self_qkv(tensors):
     # A swizzled matrix has core as its inner shard index. Concatenating
-    # swizzled planes is equivalent to a single per-core Q,K,V swizzle.
+    # swizzled planes is equivalent to a single per-core Q,K,V or K,V swizzle.
     weights, scales, biases = zip(*tensors)
 
     def by_core(vectors):
@@ -165,7 +165,7 @@ class ExpertGroup:
 
 
 class ExpertWeights:
-    def __init__(self, mot, config, video):
+    def __init__(self, mot, config, video, groups):
         self.groups = []
         self.video = video
         prefix = "mixtures.video." if video else "mixtures.action."
@@ -188,12 +188,15 @@ class ExpertWeights:
         tables = [table.to("rpu") for table in rotary(config, video)]
         affine = [torch.ones(self.width, dtype=torch.float16), torch.zeros(self.width, dtype=torch.float16)]
         try:
-            for first, end in config.layer_ranges(LAYERS, video):
+            for first, end in groups:
                 params, gammas, norms = [], [], list(affine)
+                kv_params, key_norms = [], []
                 for i in range(first, end):
-                    self._block(tensors, i, order, params, gammas, norms)
-                weights, scales, biases = zip(*params)
-                local, broadcast = group_vectors(biases, gammas, norms)
+                    self._block(tensors, i, order, params, gammas, norms, kv_params, key_norms)
+                # Keep the condition-only vectors in a separate suffix so
+                # the denoising loop never transfers them into SPM.
+                weights, scales, biases = zip(*params, *kv_params)
+                local, broadcast = group_vectors(biases, gammas, [*norms, *key_norms])
                 handle = torch.ops.rpu.fastwam_create(
                     video, video and end == LAYERS, end - first, config.video_tokens, config.horizon,
                     config.context_length, list(weights), list(scales), local.to("rpu"), broadcast.to("rpu"), *tables,
@@ -203,7 +206,7 @@ class ExpertWeights:
             self.close()
             raise
 
-    def _block(self, tensors, i, order, params, gammas, norms):
+    def _block(self, tensors, i, order, params, gammas, norms, kv_params, key_norms):
         prefix = f"blocks.{i}."
 
         def get(name):
@@ -215,9 +218,9 @@ class ExpertWeights:
                 weight, bias = weight[order], bias[order]
             return quantized(weight, bias)
 
-        def install(values):
+        def install(values, target=params):
             weight, scale, bias = values
-            params.append((weight.to("rpu"), scale.to("rpu"), bias))
+            target.append((weight.to("rpu"), scale.to("rpu"), bias))
 
         if self.video and i == LAYERS - 1:
             for tag in "kv":
@@ -226,12 +229,13 @@ class ExpertWeights:
             return
 
         install(self_qkv([pack("self_attn." + tag) for tag in "qkv"]))
-        for name in ("self_attn.o", "cross_attn.q", "cross_attn.o", "ffn.0", "ffn.2", "cross_attn.k", "cross_attn.v"):
+        for name in ("self_attn.o", "cross_attn.q", "cross_attn.o", "ffn.0", "ffn.2"):
             install(pack(name))
-        for kind in ("self_attn", "cross_attn"):
-            for tag in "qk":
-                gamma = get(f"{kind}.norm_{tag}.weight")
-                gammas.append((gamma[order] if kind == "self_attn" else gamma).half())
+        install(self_qkv([pack("cross_attn." + tag) for tag in "kv"]), kv_params)
+        for tag in "qk":
+            gammas.append(get(f"self_attn.norm_{tag}.weight")[order].half())
+        gammas.append(get("cross_attn.norm_q.weight").half())
+        key_norms.append(get("cross_attn.norm_k.weight").half())
         norms.extend(get("norm3." + name).half() for name in ("weight", "bias"))
 
     def close(self):

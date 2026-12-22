@@ -114,9 +114,9 @@ def run_example_config(config):
     env, assets = libraries.current_libraries(ROOT)
     os.environ.update(env)
     # Selected before torch loads the Launch library. Keep explicit user
-    # settings and reserve a small arena for each reusable graph segment.
-    os.environ.setdefault("LKN_KD_BUF_MB", "1")
-    os.environ.setdefault("LKN_INSTR_BUF_MB", "4")
+    # settings. A prepared queue can cover two action steps.
+    os.environ.setdefault("LKN_KD_BUF_MB", "8")
+    os.environ.setdefault("LKN_INSTR_BUF_MB", "32")
     cpu_settings = cpu.configure_cpu_threads(cpu.resolve_cpu_threads(config, default=4))
     import torch
     from rpu_backend.api import FastWAMConfig, FastWAMPolicy

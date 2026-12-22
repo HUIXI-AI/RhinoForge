@@ -88,7 +88,7 @@ class FastWAMConfig:
         return (self.height, self.width, *self.padded_size, self.video_tokens, self.context_length,
                 self.horizon, self.action_dim, self.state_dim, self.steps, *self.camera_rows)
 
-    def layer_ranges(self, layers: int, video: bool) -> tuple[tuple[int, int], ...]:
+    def layer_ranges(self, layers: int, video: bool, *, wide: bool = False) -> tuple[tuple[int, int], ...]:
         # A 1 MiB KD / 4 MiB instruction segment covers five video blocks
         # (including context K/V) or ten action blocks with one query tile.
         # Larger projections and short cross-attention windows need extra
@@ -98,7 +98,9 @@ class FastWAMConfig:
         if rows > window and window >= 16:
             window -= window % 16
         tiles = (rows + window - 1) // window
-        group = max(1, (10 if video else 20) // (1 + tiles))
+        # The large queue holds a full untiled pass. Keep the smaller
+        # groups when activation storage or additional launches dominate.
+        group = layers if wide and rows <= 128 and tiles == 1 else max(1, (10 if video else 20) // (1 + tiles))
         return tuple((i, min(i + group, layers)) for i in range(0, layers, group))
 
 

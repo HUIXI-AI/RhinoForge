@@ -51,27 +51,40 @@ class DatasetStats:
         return commands
 
 
-def assemble_cameras(config: FastWAMConfig, images):
+def assemble_cameras(config: FastWAMConfig, images, *, executor=None):
     """Compose row-major RGB cameras using the upstream PIL bilinear resize."""
     import numpy as np
     from PIL import Image
 
     if len(images) != config.cameras:
         raise ValueError(f"Expected {config.cameras} FastWAM camera views, got {len(images)}")
-    rows = []
+    raster = np.empty((config.height, config.width, 3), dtype=np.uint8)
+    resizes = []
     iterator = iter(images)
+    y = 0
     for count, height in zip(config.camera_rows, config.row_heights):
-        columns = []
         for i in range(count):
             frame = np.asarray(next(iterator))
             if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
                 raise ValueError("FastWAM cameras must contain uint8 RGB images in HWC order")
-            width = (i + 1) * config.width // count - i * config.width // count
-            if frame.shape[:2] != (height, width):
-                frame = np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.BILINEAR))
-            columns.append(frame)
-        rows.append(np.concatenate(columns, axis=1))
-    rgb = torch.from_numpy(np.concatenate(rows, axis=0)).permute(2, 0, 1).unsqueeze(0)
+            cell = raster[y:y + height, i * config.width // count:(i + 1) * config.width // count]
+            if frame.shape == cell.shape:
+                cell[:] = frame
+            else:
+                resizes.append((frame, cell))
+        y += height
+
+    def resize(job):
+        frame, cell = job
+        height, width = cell.shape[:2]
+        cell[:] = np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.BILINEAR))
+
+    if executor is not None and len(resizes) > 1:
+        list(executor.map(resize, resizes))
+    else:
+        for job in resizes:
+            resize(job)
+    rgb = torch.from_numpy(raster).permute(2, 0, 1).unsqueeze(0)
     return rgb.half() * (2.0 / 255.0) - 1.0
 
 
@@ -100,8 +113,11 @@ def pack_image(config, image):
     if (config.height, config.width) != (h, w):
         image = F.pad(image, (0, w - config.width, 0, h - config.height))
     # Wan2.2 patchify folds (channel, horizontal offset, vertical offset).
-    x = image.reshape(3, h // 2, 2, w // 2, 2).permute(1, 3, 0, 4, 2)
-    return F.pad(x.reshape(h // 2, w // 2, 12), (0, align(12) + 16 - 12))
+    packed = image.new_zeros(h // 2, w // 2, align(12) + 16)
+    for dx in range(2):
+        for dy in range(2):
+            packed[..., 2 * dx + dy:12:4].copy_(image[:, dy::2, dx::2].permute(1, 2, 0))
+    return packed
 
 
 def pack_state(config, stats, state, normalized):

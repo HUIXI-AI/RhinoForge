@@ -1,6 +1,7 @@
 """Policy-owned graph segments with fixed RPU bindings."""
 from __future__ import annotations
 
+from dataclasses import replace
 import struct
 
 import torch
@@ -16,22 +17,33 @@ def device_empty(*shape):
 
 class GraphBank:
     def __init__(self, config, text_groups=0, runtime_policy=None):
-
-        # One state update, seven VAE stages, two timestep initializers,
-        # one action condition, and the expert groups for each pass.
-        capacity = (1 + 7 + 2 + 1 + len(config.layer_ranges(LAYERS, True))
-                    + config.steps * len(config.layer_ranges(LAYERS, False)) + text_groups)
-        # Launch fixes the arena pool for the process, even after a policy
-        # closes. The same 64 slots cover both shipped profiles, optional
-        # UMT5 and tiled video with a ten-step action pass. Unusual plans
-        # can explicitly share a larger GraphRuntimePolicy across owners.
-        required = capacity + 2
-        if runtime_policy is None:
+        automatic = runtime_policy is None
+        if automatic:
             runtime_policy = GraphRuntimePolicy.from_environment(
-                execution_core_count=8, graph_arena_count=max(64, required), batch_snapshot_mode="off"
+                execution_core_count=8, batch_snapshot_mode="off"
             )
         elif not isinstance(runtime_policy, GraphRuntimePolicy):
             raise TypeError("graph_runtime_policy must be a GraphRuntimePolicy")
+        # A replayed graph must fit a single prepared queue. Respect the
+        # process-wide limits selected before loading the backend.
+        kd, instr = runtime_policy.lkn_kd_buf_mb, runtime_policy.lkn_instr_buf_mb
+        self.wide = kd >= 4 and instr >= 16 and runtime_policy.lkn_max_batch_entries >= 16384
+        self.groups = {video: config.layer_ranges(LAYERS, video, wide=self.wide) for video in (True, False)}
+        # Pair consecutive steps only if the complete action expert fits
+        # in one group and both passes fit one prepared queue.
+        pair = kd >= 8 and instr >= 32 and len(self.groups[False]) == 1 and config.horizon <= 64
+        self.step_span = 2 if pair else 1
+        action_graphs = (config.steps + self.step_span - 1) // self.step_span * len(self.groups[False])
+        # Two timestep initializers. Larger queues can also group the VAE
+        # and share each of the two condition variants across experts.
+        capacity = (2 + (1 if self.wide else 7) + (2 if self.wide else 4) + len(self.groups[True])
+                    + action_graphs + text_groups)
+        required = capacity + 2
+        if automatic:
+            # The Launch reservation persists across sequential owners.
+            arenas = max(32 if self.wide else 64, required)
+            runtime_policy = replace(runtime_policy, graph_arena_count=arenas,
+                                     provenance=(*runtime_policy.provenance, f"owner:graph_arena_count={arenas}"))
         if runtime_policy.execution_core_count != 8 or runtime_policy.graph_arena_count < required:
             raise ValueError(f"FastWAM requires eight cores and at least {required} graph arenas")
         if not runtime_policy.prepare_arenas():

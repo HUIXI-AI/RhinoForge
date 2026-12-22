@@ -170,18 +170,20 @@ void rpu_launch_all_gather_spm_kernel(
     wq->enqueu_kernel(*k, {(uint16_t)kWarpNum, 1, 1}, cores);
 }
 
-void rpu_launch_spm_local_shard_copy_kernel(
+static void local_shard_copy(
     uint32_t spm_src_unified,
     int64_t elements_per_core,
     int64_t core_stride_bytes,
     uint32_t spm_dst_unified,
-    int num_cores)
+    int num_cores,
+    int64_t rows)
 {
     constexpr const char* caller = "spm_local_shard_copy_kernel";
     TORCH_CHECK(num_cores >= 1 && num_cores <= 8,
                 caller, ": num_cores must be in [1,8], got ", num_cores);
-    TORCH_CHECK(elements_per_core > 0 && core_stride_bytes >= 0,
-                caller, ": element count must be positive and stride non-negative");
+    TORCH_CHECK(elements_per_core > 0 && elements_per_core <= SpmAllocator::SPM_USABLE / 2 &&
+                core_stride_bytes >= 0 && (num_cores == 1 || core_stride_bytes <= SpmAllocator::SPM_USABLE) &&
+                rows >= 1 && rows <= 65535, caller, ": invalid row or column span");
     const size_t bytes =
         static_cast<size_t>(elements_per_core) * sizeof(c10::Half);
     TORCH_CHECK((bytes % 16) == 0 && (core_stride_bytes % 16) == 0,
@@ -195,16 +197,22 @@ void rpu_launch_spm_local_shard_copy_kernel(
                 caller, ": source and destination must be core-0 unified SPM addresses");
     const uint64_t src_off = spm_src_unified - spm_base;
     const uint64_t dst_off = spm_dst_unified - spm_base;
+    const bool columns = rows > 1;
+    TORCH_CHECK(!columns || (bytes <= kLittleChunkMaxBytes && bytes == static_cast<size_t>(core_stride_bytes)),
+                caller, ": expected packed columns of at most 1024 bytes");
+    const auto row_bytes = columns ? num_cores * bytes : bytes;
+    const auto src_span = (rows - 1) * row_bytes + bytes;
+    const auto dst_span = rows * bytes;
     const uint64_t last_src_end = src_off
-        + static_cast<uint64_t>(num_cores - 1) * core_stride_bytes + bytes;
+        + static_cast<uint64_t>(num_cores - 1) * core_stride_bytes + src_span;
     TORCH_CHECK(last_src_end <= SpmAllocator::SPM_USABLE
-                    && dst_off + bytes <= SpmAllocator::SPM_USABLE,
+                    && dst_off + dst_span <= SpmAllocator::SPM_USABLE,
                 caller, ": source or destination exceeds per-core SPM");
     for (int c = 0; c < num_cores; ++c) {
         const uint64_t src_begin =
             src_off + static_cast<uint64_t>(c) * core_stride_bytes;
-        TORCH_CHECK(src_begin + bytes <= dst_off
-                        || dst_off + bytes <= src_begin,
+        TORCH_CHECK(src_begin + src_span <= dst_off
+                        || dst_off + dst_span <= src_begin,
                     caller, ": overlapping same-core copy is unsupported");
     }
 
@@ -213,11 +221,11 @@ void rpu_launch_spm_local_shard_copy_kernel(
     const uint16_t blocks = static_cast<uint16_t>(
         (chunk_bytes + kBlockByteSize - 1) / kBlockByteSize);
 
+    const auto id = columns ? KernelId::ALL_GATHER_MULTI_CORE_LITTLE_CHUNK
+                            : KernelId::ALL_GATHER_MULTI_CORE;
     auto& graph = RpuKernelGraph::active();
-    graph.stage_kernel_no_ddr(
-        KernelId::ALL_GATHER_MULTI_CORE,
-        GraphKernelNoDdrProof::AllGatherSpm);
-    Kernel_t* kernel = GET_KERNEL(KernelId::ALL_GATHER_MULTI_CORE);
+    graph.stage_kernel_no_ddr(id, GraphKernelNoDdrProof::AllGatherSpm);
+    Kernel_t* kernel = GET_KERNEL(id);
     TORCH_CHECK(kernel != nullptr,
                 caller, ": failed to get all_gather_multi_core kernel");
     kernel->reset_regs();
@@ -225,13 +233,13 @@ void rpu_launch_spm_local_shard_copy_kernel(
     // core_num=1 skips the ring. Broadcast still dispatches every physical
     // core, so each core performs only its diagonal local copy.
     kernel->set_regs(0, static_cast<uint16_t>(1));
-    kernel->set_regs(1, static_cast<uint16_t>(1));
+    kernel->set_regs(1, static_cast<uint16_t>(rows));
     kernel->set_regs(2, static_cast<uint16_t>(chunk_bytes & 0xFFFF));
     kernel->set_regs(3, static_cast<uint16_t>(chunk_bytes >> 16));
     kernel->set_regs(4, static_cast<uint16_t>(kLineByteSize));
     kernel->set_regs(5, static_cast<uint16_t>(kBlockByteSize));
     kernel->set_regs(6, static_cast<uint16_t>(max_chunk_size_v16));
-    kernel->set_regs(7, static_cast<uint16_t>(0));
+    kernel->set_regs(7, static_cast<uint16_t>(columns ? 64 / max_chunk_size_v16 : 0));
     kernel->set_regs(64, static_cast<uint16_t>(kWarpNum));
     kernel->set_regs(65, static_cast<uint16_t>(1));
     kernel->set_regs(66, static_cast<uint16_t>(1));
@@ -246,10 +254,10 @@ void rpu_launch_spm_local_shard_copy_kernel(
         rpu_set_legacy_scm_u16_checked(kernel, S + 16 + j, blocks, caller);
         rpu_set_legacy_scm_u16_checked(
             kernel, S + 24 + j,
-            static_cast<uint16_t>(chunk_bytes & 0xFFFF), caller);
+            static_cast<uint16_t>(row_bytes & 0xFFFF), caller);
         rpu_set_legacy_scm_u16_checked(
             kernel, S + 32 + j,
-            static_cast<uint16_t>(chunk_bytes >> 16), caller);
+            static_cast<uint16_t>(row_bytes >> 16), caller);
 
         const uint32_t src = SPM_ALLOC.addr(
             j, static_cast<uint32_t>(
@@ -278,6 +286,21 @@ void rpu_launch_spm_local_shard_copy_kernel(
     }
     queue->enqueu_kernel(
         *kernel, {static_cast<uint16_t>(kWarpNum), 1, 1}, cores);
+}
+
+void rpu_launch_spm_local_shard_copy_kernel(
+    uint32_t source, int64_t elements, int64_t core_stride_bytes,
+    uint32_t dest, int num_cores)
+{
+    local_shard_copy(source, elements, core_stride_bytes, dest, num_cores, 1);
+}
+
+void rpu_launch_spm_local_columns_kernel(
+    uint32_t source, uint32_t dest, int64_t rows, int64_t local, int num_cores)
+{
+    TORCH_CHECK(local > 0 && local <= static_cast<int64_t>(kLittleChunkMaxBytes / sizeof(c10::Half)),
+                "Invalid FP16 local column width");
+    local_shard_copy(source, local, local * sizeof(c10::Half), dest, num_cores, rows);
 }
 
 // =============================================================================

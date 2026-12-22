@@ -164,6 +164,23 @@ def test_camera_layout_and_count():
         pack_image(cfg, torch.zeros(3, 384, 384))
 
 
+def test_camera_resize_and_packed_pixels_are_exact():
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = FastWAMConfig(101, 147, (1, 2), 14, 14)
+    views = [torch.randint(0, 256, (h, w, 3), dtype=torch.uint8)
+             for h, w in [(cfg.row_heights[0], cfg.width), (33, 71), (83, 132)]]
+    expected = assemble_cameras(cfg, views)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        actual = assemble_cameras(cfg, views, executor=executor)
+    assert torch.equal(expected, actual)
+    h, w = cfg.padded_size
+    image = torch.nn.functional.pad(expected[0], (0, w - cfg.width, 0, h - cfg.height))
+    dense = image.reshape(3, h // 2, 2, w // 2, 2).permute(1, 3, 0, 4, 2).flatten(2)
+    packed = pack_image(cfg, actual)
+    assert torch.equal(dense, packed[..., :12]) and not packed[..., 12:].any()
+
+
 @pytest.mark.parametrize("kwargs", [
     {"height": 0}, {"width": 0}, {"camera_rows": []}, {"camera_rows": (0, 1)}, {"action_dim": True},
     {"horizon": 0}, {"gripper_index": 14}, {"steps": 0}, {"shift": float("nan")}, {"text_length": 129},
@@ -248,17 +265,18 @@ def test_named_checkpoint_and_preflight(monkeypatch):
         load_checkpoint("missing.pt", cfg)
 
 
-def test_swizzled_qkv_interleaving():
+@pytest.mark.parametrize("projections", [2, 3])
+def test_swizzled_qkv_interleaving(projections):
     from rpu_backend.runtime.weights import swizzle_linear
 
-    matrices = [torch.randint(-127, 128, (256, 64), dtype=torch.int8) for _ in range(3)]
-    scales = [torch.randn(256).half() for _ in range(3)]
-    biases = [torch.randn(256).half() for _ in range(3)]
+    matrices = [torch.randint(-127, 128, (256, 64), dtype=torch.int8) for _ in range(projections)]
+    scales = [torch.randn(256).half() for _ in range(projections)]
+    biases = [torch.randn(256).half() for _ in range(projections)]
     actual = self_qkv([(swizzle_linear(m, 1), s, b) for m, s, b in zip(matrices, scales, biases)])
     raw = torch.cat([w.view(8, 32, 64) for w in matrices], dim=1).reshape(-1, 64)
     assert torch.equal(actual[0], swizzle_linear(raw, 1))
     for packed, vectors in zip(actual[1:], (scales, biases)):
-        assert torch.equal(packed.view(8, 3, 32), torch.stack([v.view(8, 32) for v in vectors], dim=1))
+        assert torch.equal(packed.view(8, projections, 32), torch.stack([v.view(8, 32) for v in vectors], dim=1))
 
 
 def test_prompt_output_rejects_silent_overflow_and_padding_leaks():
@@ -341,7 +359,7 @@ def test_action_result_survives_next_denoise(horizon, channels):
     slot = torch.ones(align(horizon), cfg.action_pitch, dtype=torch.float16)
     runtime = SimpleNamespace(
         config=cfg, context=torch.empty(align(cfg.context_length), 4), state=torch.empty(16, 16),
-        graphs=SimpleNamespace(run=lambda *args: None), _build_state=None,
+        _condition=lambda *args: None,
         vae=SimpleNamespace(encode=lambda x: x), video=SimpleNamespace(prefill=lambda *args: None),
         action=SimpleNamespace(denoise=lambda *args: slot),
     )
@@ -352,13 +370,82 @@ def test_action_result_survives_next_denoise(horizon, channels):
     assert result.data_ptr() != slot.data_ptr() and (result == 1).all()
 
 
-def test_graph_capacity_and_process_plan(monkeypatch):
+@pytest.mark.parametrize("length", [15, 16, 63, 128])
+@torch.inference_mode()
+def test_condition_reuse_and_invalidation(length):
+    from rpu_backend.adapters.fastwam.runtime import FastWAMRuntime
+
+    cfg = FastWAMConfig(32, 32, (1,), 7, 8, text_length=length)
+    owner = FastWAMRuntime.__new__(FastWAMRuntime)
+    owner.config, owner.stats, owner.bucket, owner.prompt = cfg, None, 0, None
+    owner.graphs = SimpleNamespace(cache=SimpleNamespace(is_frozen=lambda: False))
+    owner.state = torch.empty(16, 16, dtype=torch.float16)
+    owner.context = torch.zeros(align(length + 1), 16, dtype=torch.float16)
+    owner.tail_rows = length % 16
+    owner.tail_context = torch.zeros(16, 16, dtype=torch.float16)
+    visits = []
+    owner._project = lambda bucket, tail: visits.append((bucket, tail))
+    owner._forward = lambda image, state, embedding, noise, bucket: owner._condition(embedding, state, bucket)
+
+    text = torch.zeros(length, 16, dtype=torch.float16)
+    text[0, 0] = 1
+
+    def frame(value):
+        owner.run(None, torch.full((8,), float(value)), text, None, 42, True)
+
+    frame(0)
+    assert visits == [(16, True), (16, False)]
+    text = text.clone()
+    frame(1)
+    assert visits[-1] == (16, True)
+    assert len(visits) == 3 and (owner.state[0, :8] == 1).all()
+    text[0, 1] = -0.0
+    frame(2)
+    assert visits[-1] == (16, False)
+    text[-1, 0] = 2
+    owner.graphs.cache.is_frozen = lambda: True
+    if length >= 16:
+        with pytest.raises(ValueError, match="exceeds the prepared"):
+            frame(3)
+        assert owner.prompt[-1, 0] == 0
+    owner.graphs.cache.is_frozen = lambda: False
+    frame(3)
+    assert visits[-1] == (align(length + 1), False)
+    if owner.tail_rows:
+        assert torch.equal(owner.tail_context[:owner.tail_rows], text[-owner.tail_rows:])
+
+    project = owner._project
+    owner._project = lambda *args: pytest.fail("invalid prompt was projected")
+    text[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        frame(4)
+
+    def fail(*args):
+        raise RuntimeError("incomplete condition update")
+
+    owner._project = fail
+    text[0, 0] = 2
+    with pytest.raises(RuntimeError, match="incomplete condition"):
+        frame(4)
+    assert owner.prompt is None
+    owner._project = project
+    text[0, 0] = 1
+    frame(5)
+    assert visits[-1] == (align(length + 1), False)
+    frame(6)
+    assert visits[-1] == (16, True)
+
+
+@pytest.mark.parametrize("kd,instr,wide,span", [(1, 4, False, 1), (4, 16, True, 1), (8, 32, True, 2)])
+def test_graph_capacity_and_process_plan(monkeypatch, kd, instr, wide, span):
     from rpu_backend.adapters.fastwam import graph
 
     def cache(max_entries, runtime_policy):
         return SimpleNamespace(max_entries=max_entries, runtime_policy=runtime_policy)
 
     monkeypatch.setattr(graph, "GraphCache", cache)
+    monkeypatch.setattr(graph.GraphRuntimePolicy, "from_environment", classmethod(
+        lambda cls, **kw: cls(lkn_kd_buf_mb=kd, lkn_instr_buf_mb=instr, **kw)))
     monkeypatch.setattr(graph.GraphRuntimePolicy, "prepare_arenas", lambda self: True)
     configs = [
         FastWAMConfig(224, 448, (2,), 7, 8),
@@ -369,12 +456,38 @@ def test_graph_capacity_and_process_plan(monkeypatch):
     banks = [GraphBank(cfg, text_groups=TextAssets.groups) for cfg in configs]
     reserved = {bank.cache.runtime_policy.graph_arena_count for bank in banks}
     assert len(reserved) == 1
+    for bank in banks[:2]:
+        assert bank.wide == wide and bank.step_span == span
+        assert len(bank.groups[True]) == (1 if wide else 6)
+        assert len(bank.groups[False]) == (1 if wide else 3)
     for bank in banks:
         assert bank.cache.max_entries + 2 <= bank.cache.runtime_policy.graph_arena_count
     for cores, slots in ((4, 64), (8, 2)):
         with pytest.raises(ValueError, match="eight cores"):
             GraphBank(configs[0], runtime_policy=graph.GraphRuntimePolicy(
                 execution_core_count=cores, graph_arena_count=slots))
+
+
+@pytest.mark.parametrize("span,starts", [(2, (0,)), (1, (0, 10, 20))])
+def test_denoise_graph_order_and_last_step(span, starts):
+    from rpu_backend.adapters.fastwam.runtime import Expert
+
+    order, segments = [], []
+
+    def run(name, emit, group, first, end, *, geometry):
+        segments.append(name)
+        assert geometry == (first, end, group.first, group.end)
+        emit(group, first, end)
+
+    owner = Expert.__new__(Expert)
+    owner.sample = torch.empty(1)
+    owner.deltas = [0] * 5
+    owner.graphs = SimpleNamespace(run=run, step_span=span)
+    owner.weights = SimpleNamespace(groups=[SimpleNamespace(first=i, end=i + 30 // len(starts)) for i in starts])
+    owner._group = lambda group, step: order.append((step, group.first))
+    owner.denoise(torch.ones(1))
+    assert order == [(step, i) for step in range(5) for i in starts]
+    assert len(segments) == len(set(segments)) == ((5 + span - 1) // span) * len(starts)
 
 
 def test_group_vectors_preserve_unequal_shards_and_norm_order():

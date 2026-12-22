@@ -84,6 +84,7 @@ class FirstFrameEncoder:
         self.gammas = {}
         h, w = config.padded_size
         self.image = self.slot("image", (h // 2, w // 2, align(12) + 16))
+        self.patches = device_empty(align(config.video_tokens), len(MEAN) * 4)
         pixels = (h // 16) * (w // 16)
         self.mask = F.pad(torch.zeros(pixels, dtype=torch.float16), (0, align(pixels) - pixels),
                           value=torch.finfo(torch.float16).min).to("rpu")
@@ -128,13 +129,14 @@ class FirstFrameEncoder:
         packed = F.pad(weight.permute(0, 2, 3, 1), (0, align(cin) + 16 - cin)).contiguous()
         self.weights[name] = (packed.to("rpu"), F.pad(bias, (0, 16)).to("rpu"), stride, pad)
 
-    def conv(self, name, x):
+    def conv(self, name, x, *, norm=None, skip=None):
         weight, bias, stride, pad = self.weights[name]
         n, kernel, _, _ = weight.shape
         h = (x.size(0) + pad[0] + pad[1] - kernel) // stride + 1
         w = (x.size(1) + pad[2] + pad[3] - kernel) // stride + 1
         out = self.slot(name, (h, w, n + 16))
-        torch.ops.rpu.fastwam_vae_conv(self.padded[id(x)], weight, bias, out, stride, *pad)
+        gamma = self.gammas[norm + ".gamma"] if norm is not None else None
+        torch.ops.rpu.fastwam_vae_conv(self.padded[id(x)], weight, bias, out, stride, *pad, gamma, skip)
         return out
 
     def pointwise(self, name, x, op, rhs, scalar=0.0):
@@ -160,9 +162,9 @@ class FirstFrameEncoder:
         shortcut = name + ".shortcut"
         skip = self.conv(shortcut, x) if shortcut in self.weights else x
         sub = name + ".residual."
-        x = self.conv(sub + "2", self.norm(sub + "0", x))
-        x = self.conv(sub + "6", self.norm(sub + "3", x))
-        return self.pointwise(name, x, "add", skip)
+        x = self.conv(sub + "2", x, norm=sub + "0")
+        self.buffers[name] = self.conv(sub + "6", x, norm=sub + "3", skip=skip)
+        return self.buffers[name]
 
     def down(self, i):
         name = f"encoder.downsamples.{i}"
@@ -171,8 +173,9 @@ class FirstFrameEncoder:
         sub = name + ".downsamples."
         x = self.residual(sub + "1", self.residual(sub + "0", x))
         if STAGES[i][2] != 1:
-            x = self.conv(sub + "2.resample.1", x)
-        self.pointwise(name, x, "add", skip)
+            self.buffers[name] = self.conv(sub + "2.resample.1", x, skip=skip)
+        else:
+            self.pointwise(name, x, "add", skip)
 
     def middle(self):
         x = self.residual("encoder.middle.0", self.buffers["encoder.downsamples.3"])
@@ -180,20 +183,29 @@ class FirstFrameEncoder:
         qkv = self.conv(name + ".to_qkv", self.norm(name + ".norm", x, "rms"))
         attn = self.slot(name + ".attn", x.shape)
         torch.ops.rpu.fastwam_vae_attention(qkv, self.mask, attn)
-        x = self.pointwise(name, x, "add", self.conv(name + ".proj", attn))
+        x = self.conv(name + ".proj", attn, skip=x)
         self.residual("encoder.middle.2", x)
 
     def head(self):
-        x = self.norm("encoder.head.0", self.buffers["encoder.middle.2"])
-        x = self.conv("conv1", self.conv("encoder.head.2", x))
-        x = self.pointwise("mean", x, "add", self.shift)
-        self.pointwise("latents", x, "mul", self.scale)
+        x = self.conv("encoder.head.2", self.buffers["encoder.middle.2"], norm="encoder.head.0")
+        x = self.conv("conv1", x)
+        torch.ops.rpu.fastwam_latent_patches(x, self.shift, self.scale, self.slot("latents", x.shape), self.patches)
+
+    def _encode_frame(self):
+        self.conv("encoder.conv1", self.image)
+        for i in range(len(STAGES)):
+            self.down(i)
+        self.middle()
+        self.head()
 
     def encode(self, packed):
         self.image.copy_(packed)
+        if self.graphs.wide:
+            self.graphs.run("vae", self._encode_frame)
+            return self.patches
         self.graphs.run("vae_ingress", self.conv, "encoder.conv1", self.image)
         for i in range(len(STAGES)):
             self.graphs.run(f"vae_down_{i}", self.down, i)
         self.graphs.run("vae_middle", self.middle)
         self.graphs.run("vae_head", self.head)
-        return self.buffers["latents"]
+        return self.patches

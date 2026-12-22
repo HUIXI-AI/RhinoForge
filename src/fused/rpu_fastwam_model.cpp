@@ -14,8 +14,9 @@
 namespace v3 {
 namespace {
 
-constexpr int64_t kHeads = 24, kHeadSize = 128, kCores = 8;
+constexpr int64_t kLayers = 30, kHeads = 24, kHeadSize = 128, kCores = 8;
 constexpr int64_t kWidth = kHeads * kHeadSize, kLocal = kWidth / kCores;
+constexpr int64_t kVideoFFN = 14336, kActionWidth = 1024, kActionFFN = 4096;
 constexpr int64_t kBytes = sizeof(c10::Half);
 constexpr int64_t kPitch = kBytes * kLocal;
 constexpr int64_t align16(int64_t n) { return (n + 15) / 16 * 16; }
@@ -48,15 +49,31 @@ struct Projection {
         check_tensor(scale, {out});
     }
 
+    // Measured TP8 column tiles for short action and mid-size vision
+    // projections. Keep the library selector for every other geometry.
+    int column_tile(int64_t rows) const {
+        const auto in = weight.size(1), out = weight.size(0);
+        if (rows == 32 && in == kActionWidth) {
+            if (out == 3 * kWidth) return 64;
+            if (out == kActionFFN) return 128;
+        }
+        if (rows >= 96 && rows <= 128 && (in == kWidth || in == kVideoFFN)) {
+            if (out == kWidth) return 32;
+            if (out == 3 * kWidth || out == kVideoFFN) return 64;
+        }
+        return 0;
+    }
+
     void launch(uint32_t x, uint32_t y, int64_t rows, Constants constants) const {
-        rpu_launch_linear_spm_to_spm_acc16_kernel(x, weight, y, rows, weight.size(0), weight.size(1),
-                                                 1, kCores, constants.biases + bias, scale);
+        rpu_launch_linear_spm_to_spm_acc16_kernel(
+            x, weight, y, rows, weight.size(0), weight.size(1), 1, kCores, constants.biases + bias, scale,
+            0, 0, false, false, false, false, {}, column_tile(rows));
     }
 };
 
 struct Block {
     // The last video block only projects its K and V.
-    Projection self_in, self_out, cross_q, cross_out, up, down, cross_k, cross_v;
+    Projection self_in, self_out, cross_q, cross_out, up, down, cross_kv;
     uint32_t self_q_norm, self_k_norm, cross_q_norm, cross_k_norm, weight, bias;
 };
 
@@ -85,18 +102,18 @@ struct AttentionLayout : Layout {
     bool joint, compact;
 
     AttentionLayout(Stage stage, bool video, int64_t tokens, int64_t prefix, int64_t context,
-                    int64_t hidden, int64_t chunk, int64_t context_rows) {
+                    int64_t hidden, int64_t chunk, int64_t context_rows, int64_t context_start = 0) {
         const bool condition = stage == Stage::Condition;
         const bool with_output = stage == Stage::Self || stage == Stage::Cross;
         joint = stage == Stage::Self;
         const bool append = joint && !video;
         tail = prefix % 16;
-        position = append ? prefix - tail : 0;
+        position = condition ? context_start : (append ? prefix - tail : 0);
         rows = condition ? context_rows : tokens;
         tile = std::min(rows, chunk);
-        compact = condition && rows < context;
+        compact = condition && rows < context - position;
         length = condition || stage == Stage::Cross ? context : tokens + (append ? prefix : 0);
-        physical = align16(condition ? context : tokens + (append ? tail : 0));
+        physical = align16(condition ? context - position : tokens + (append ? tail : 0));
         const auto projected = (joint ? 2 : 1) * tile;
         int64_t sdpa_tmp = 0;
         if (with_output) {
@@ -116,19 +133,22 @@ struct AttentionLayout : Layout {
         }
 
         x = condition ? reserve(rows * hidden) : 0;
-        shard = reserve(((joint ? 2 * tile : 0) + physical) * kLocal);
+        shard = reserve(((joint ? 2 * tile : condition ? rows : 0) + physical) * kLocal);
         gathered = reserve(std::max(projected, rows) * kWidth);
         normalized = reserve(std::max<int64_t>(projected * kWidth, sdpa_tmp));
         q = with_output ? reserve((joint ? tokens + align16(tokens) : tokens) * kLocal) : 0;
-        k = joint && !(append && tail) ? q + tokens * kPitch : reserve(physical * kLocal);
-        // V follows Q,K in the local QKV shard. After normalization those
-        // two inputs are dead. Their last rows can hold an unaligned prefix.
-        if (joint && tile == rows && 2 * rows >= (append ? tail : 0)) {
-            const auto start = 2 * rows - (append ? tail : 0);
-            v = shard + start * kPitch;
-        } else {
-            v = joint ? reserve(physical * kLocal) : shard;
+        if (append && tail) {
+            // K and V are appended directly in the group's tail buffers.
+            k = v = 0;
+            return;
         }
+        k = joint ? q + tokens * kPitch : reserve(physical * kLocal);
+        // V already follows Q,K in an untiled QKV shard. Tiled projections
+        // need a separate destination while the next shard overwrites it.
+        if (joint)
+            v = tile == rows ? shard + 2 * rows * kPitch : reserve(physical * kLocal);
+        else
+            v = condition ? shard + rows * kPitch : shard;
     }
 };
 
@@ -143,6 +163,8 @@ struct FfnLayout : Layout {
 
 struct SharedKV {
     at::Tensor key, value, tail;
+    int64_t slot = 0;
+    uint32_t append_k = 0, append_v = 0;
 
     void insert(uint32_t k, uint32_t v, const AttentionLayout& a, int64_t logical,
                 bool rotary, bool append) {
@@ -160,14 +182,11 @@ struct SharedKV {
                                            data + (a.rows - 1) * kPitch,
                                            1, kLocal / 16, 16, logical - a.rows, 1, 1, kCores);
             }
-            if (rotary && tail_words) {
-                const int64_t start = i * kCores * tail_words;
-                if (append) {
-                    rpu_launch_ddr_scatter_spm_dma(tail, start, tail_words, tail_words * kBytes, data, kCores);
-                } else {
-                    rpu_launch_spm_scatter_ddr_dma(data + (logical - a.tail) * kPitch, tail, start,
-                                                  tail_words, tail_words * kBytes, kCores);
-                }
+            if (rotary && !append && tail_words) {
+                const auto stride = tail.size(2) * tail_words;
+                const auto start = i * kCores * stride + slot * tail_words;
+                rpu_launch_spm_scatter_ddr_dma(data + (logical - a.tail) * kPitch, tail, start,
+                                              tail_words, stride * kBytes, kCores);
             }
             if (logical < a.physical)
                 rpu_launch_fill_spm_kernel(data + logical * kPitch, (a.physical - logical) * kLocal,
@@ -185,25 +204,19 @@ struct Attention {
     const AttentionLayout& plan;
     uint32_t scratch;
     Constants constants;
+    const RpuRmsNormSpmContract& rms;
 
     void run(Stage stage, const Block& block, uint32_t input, int64_t hidden, SharedKV& kv,
-             const at::Tensor& cosine, const at::Tensor& sine, bool video,
-             const at::Tensor& context = {}) const {
+             const at::Tensor& cosine, const at::Tensor& sine, bool video) const {
         const auto& a = plan;
         const bool condition = stage == Stage::Condition, prefix = stage == Stage::Prefix;
         const bool rotary = a.joint || prefix, append = a.joint && !video;
         const auto x = condition ? scratch + a.x : input;
         const auto shard = scratch + a.shard, gathered = scratch + a.gathered;
         const auto normalized = scratch + a.normalized;
-        const auto q = scratch + a.q, k = scratch + a.k, v = scratch + a.v;
-        if (a.compact) {
-            const auto count = (a.rows - 1) * hidden;
-            rpu_launch_ddr_broadcast_spm_dma(context, 0, count, x, kCores);
-            rpu_launch_ddr_broadcast_spm_dma(context, (a.length - 1) * hidden, hidden, x + count * kBytes, kCores);
-        } else if (condition) {
-            rpu_launch_ddr_broadcast_spm_dma(context, 0, a.rows * hidden, x, kCores);
-        }
-
+        const auto q = scratch + a.q;
+        const auto k = append && a.tail ? kv.append_k : scratch + a.k;
+        const auto v = append && a.tail ? kv.append_v : scratch + a.v;
         const int64_t batches = a.joint ? 2 : 1;
         for (int64_t first = 0; first < a.rows; first += a.tile) {
             const auto rows = std::min(a.tile, a.rows - first), projected = batches * rows;
@@ -211,9 +224,22 @@ struct Attention {
             if (a.joint) {
                 block.self_in.launch(source, gathered, rows, constants);
                 rpu_launch_permute3d_spm_kernel(gathered, shard, rows, 3, kLocal, {1, 0, 2}, kCores);
+            } else if (condition) {
+                block.cross_kv.launch(source, rows == 1 ? shard : gathered, rows, constants);
+                if (rows > 1)
+                    rpu_launch_permute3d_spm_kernel(gathered, shard, rows, 2, kLocal, {1, 0, 2}, kCores);
             } else {
-                const auto& projection = condition ? block.cross_k : prefix ? block.self_in : block.cross_q;
-                projection.launch(source, shard, rows, constants);
+                (prefix ? block.self_in : block.cross_q).launch(source, shard, rows, constants);
+            }
+            if (condition && projected == 1) {
+                // A lone state row is already in head order. Only core 0
+                // needs the full RMS input. Return each normalized shard
+                // to its owner while V stays local.
+                rpu_launch_spm_gather_spm_dma(shard, kLocal, gathered, kCores);
+                rpu_launch_rmsnorm_spm_kernel(gathered, normalized, constants.vectors + block.cross_k_norm,
+                                             1, kWidth, 1e-6, RpuRmsNormSpmRoute::BASE, 1);
+                rpu_launch_spm_scatter_spm_dma(normalized, kLocal, kPitch, k, kCores);
+                continue;
             }
             gather(shard, gathered, projected, kLocal);
             // Q and K share communication and RoPE, but have distinct RMS
@@ -223,17 +249,17 @@ struct Attention {
                 const auto norm = rotary ? (i || prefix ? block.self_k_norm : block.self_q_norm)
                                          : (condition ? block.cross_k_norm : block.cross_q_norm);
                 rpu_launch_rmsnorm_spm_kernel(gathered + offset, normalized + offset, constants.vectors + norm,
-                                             rows, kWidth, 1e-6, RpuRmsNormSpmRoute::BASE, kCores);
+                                             rows, kWidth, 1e-6, rms.resolve(rows, kWidth), kCores);
             }
-            rpu_launch_permute3d_spm_kernel(normalized, gathered, projected, kCores, kLocal, {1, 0, 2}, kCores);
             const auto target = (condition || prefix) ? k : q;
+            // Each core consumes only its own heads after full-width RMS.
+            // Read those columns directly with the local SPM row stride.
             if (a.tile == a.rows) {
-                rpu_launch_spm_local_shard_copy_kernel(gathered, projected * kLocal,
-                                                       projected * kPitch, target, kCores);
+                rpu_launch_spm_local_columns_kernel(normalized, target, projected, kLocal, kCores);
             } else {
                 for (int i = 0; i < batches; ++i)
-                    rpu_launch_spm_local_shard_copy_kernel(gathered + i * rows * kPitch, rows * kLocal,
-                        projected * kPitch, target + (i * a.rows + first) * kPitch, kCores);
+                    rpu_launch_spm_local_columns_kernel(normalized + i * rows * kWidth * kBytes,
+                        target + (i * a.rows + first) * kPitch, rows, kLocal, kCores);
             }
             if (a.joint) {
                 const auto src = shard + projected * kPitch;
@@ -249,8 +275,7 @@ struct Attention {
                 rpu_launch_spm_local_shard_copy_kernel(q + a.rows * kPitch, a.rows * kLocal, 0,
                                                        k + a.tail * kPitch, kCores);
         }
-        if (condition || prefix)
-            (prefix ? block.self_out : block.cross_v).launch(x, v, a.rows, constants);
+        if (prefix) block.self_out.launch(x, v, a.rows, constants);
         if (rotary || condition) kv.insert(k, v, a, a.length - a.position, rotary, append);
         if (prefix || condition) return;
 
@@ -276,18 +301,20 @@ public:
                   int64_t context, at::TensorList weights, at::TensorList scales, const at::Tensor& biases,
                   const at::Tensor& vectors, const at::Tensor& cos, const at::Tensor& sin)
         : video_(video), last_(last), prefix_(prefix), horizon_(horizon), context_(context),
-          rows_(video ? prefix : horizon), width_(video ? kWidth : 1024), ffn_(video ? 14336 : 4096),
+          rows_(video ? prefix : horizon), width_(video ? kWidth : kActionWidth),
+          ffn_(video ? kVideoFFN : kActionFFN),
           cos_(cos), sin_(sin), biases_(biases), vectors_(vectors) {
-        TORCH_CHECK(count > 0 && count <= 30 && (!last || video) && prefix > 0 && prefix <= 256 &&
+        TORCH_CHECK(count > 0 && count <= kLayers && (!last || video) && prefix > 0 && prefix <= 256 &&
                     horizon > 0 && horizon <= 256 && context > 1 && context <= 129,
                     "Unsupported FastWAM expert geometry");
         const auto full = count - last;
-        TORCH_CHECK(static_cast<int64_t>(weights.size()) == 8 * full + 2 * last &&
+        TORCH_CHECK(static_cast<int64_t>(weights.size()) == 7 * full + 2 * last &&
                     scales.size() == weights.size(), "Invalid FastWAM block count");
         check_tensor(cos_, {2 * rows_, kHeadSize / 2});
         check_tensor(sin_, cos_.sizes());
-        const auto gammas = (4 * full + last) * kWidth;
-        check_tensor(vectors_, {gammas + (2 + 2 * full) * width_});
+        const auto gammas = (3 * full + last) * kWidth;
+        vector_count_ = gammas + (2 + 2 * full) * width_;
+        check_tensor(vectors_, {vector_count_ + full * kWidth});
         const auto gamma = [](int64_t i) { return static_cast<uint32_t>(i * kWidth * kBytes); };
         const auto norm = [&](int64_t i) { return static_cast<uint32_t>((gammas + i * width_) * kBytes); };
         one_ = norm(0);
@@ -307,7 +334,7 @@ public:
             if (i == full) {
                 b.self_in = take(kWidth, width_);
                 b.self_out = take(kWidth, width_);
-                b.self_k_norm = gamma(4 * i);
+                b.self_k_norm = gamma(3 * i);
                 continue;
             }
             b.self_in = take(3 * kWidth, width_);
@@ -316,60 +343,80 @@ public:
             b.cross_out = take(width_, kWidth);
             b.up = take(ffn_, width_);
             b.down = take(width_, ffn_);
-            b.cross_k = take(kWidth, width_);
-            b.cross_v = take(kWidth, width_);
-            b.self_q_norm = gamma(4 * i);
-            b.self_k_norm = gamma(4 * i + 1);
-            b.cross_q_norm = gamma(4 * i + 2);
-            b.cross_k_norm = gamma(4 * i + 3);
+            b.self_q_norm = gamma(3 * i);
+            b.self_k_norm = gamma(3 * i + 1);
+            b.cross_q_norm = gamma(3 * i + 2);
             b.weight = norm(2 + 2 * i);
             b.bias = norm(3 + 2 * i);
         }
-        check_tensor(biases_, {kCores, bias_elements});
+        // Condition projections use a separate, compact SPM layout.
+        bias_count_ = bias_elements;
+        bias_elements = 0;
+        for (int64_t i = 0; i < full; ++i) {
+            blocks_[i].cross_kv = take(2 * kWidth, width_);
+            blocks_[i].cross_k_norm = gamma(i);
+        }
+        check_tensor(biases_, {kCores, bias_count_ + bias_elements});
         set_model_params(kHeads, kHeads, kHeadSize, width_, ffn_);
         set_num_layers(count);
         plan_tiles();
         invalidate_model_state();
     }
 
-    void prepare_condition(const at::Tensor& context, int64_t rows, at::TensorList condition) {
-        TORCH_CHECK(!video_ && graph_dma::active(), "Action conditioning requires an active graph");
-        bind_condition(context, rows, condition);
+    // Both experts keep a packed cross-attention cache per active layer.
+    // The terminal video block emits self K/V only and has no cross-attention.
+    void prepare_condition(const at::Tensor& context, int64_t rows, at::TensorList condition, bool tail) {
+        TORCH_CHECK(graph_dma::active(), "FastWAM conditioning requires an active graph");
+        const int64_t start = tail ? (context_ - 1) / 16 * 16 : 0;
+        const auto physical = align16(context_ - start);
+        check_tensor(context, {physical, width_});
+        TORCH_CHECK(rows >= 16 && rows % 16 == 0 && rows <= physical, "Invalid FastWAM projection bucket");
+        // The cache insertion still owns a complete 16-row block. There
+        // is no work after the logical end of the state row.
+        if (tail) rows = context_ - start;
+        bind_caches(condition);
         if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
         SpmAllocator::ScopedTemporary scope;
-        const auto layout = condition_layout(rows);
-        const Constants constants{SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(biases_.size(1) * kBytes)),
-                                  SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(vectors_.numel() * kBytes))};
-        load_constants(constants);
+        const AttentionLayout layout(Stage::Condition, video_, rows_, prefix_, context_, width_, rows, rows, start);
+        const auto biases = biases_.size(1) - bias_count_, vectors = vectors_.numel() - vector_count_;
+        const Constants constants{SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(biases * kBytes)),
+                                  SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(vectors * kBytes))};
+        rpu_launch_ddr_scatter_spm_dma(biases_, bias_count_, biases, biases_.size(1) * kBytes,
+                                        constants.biases, kCores);
+        rpu_launch_ddr_broadcast_spm_dma(vectors_, vector_count_, vectors, constants.vectors, kCores);
         const auto scratch = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(layout.bytes));
-        for (size_t i = 0; i < blocks_.size(); ++i)
-            Attention{layout, scratch, constants}.run(Stage::Condition, blocks_[i], 0, width_, condition_[i],
-                                           cos_, sin_, false, context);
+        // All layers in this group read the same projected text/state rows.
+        const auto x = scratch + layout.x;
+        if (layout.compact) {
+            const auto count = (rows - 1) * width_;
+            rpu_launch_ddr_broadcast_spm_dma(context, 0, count, x, kCores);
+            rpu_launch_ddr_broadcast_spm_dma(context, (context_ - 1) * width_, width_, x + count * kBytes, kCores);
+        } else {
+            rpu_launch_ddr_broadcast_spm_dma(context, 0, rows * width_, x, kCores);
+        }
+        for (size_t i = 0; i < condition_.size(); ++i)
+            Attention{layout, scratch, constants, rms_}.run(Stage::Condition, blocks_[i], 0, width_, condition_[i],
+                                                            cos_, sin_, video_);
     }
 
-    at::Tensor forward(const at::Tensor& input, at::TensorList modulation, at::TensorList prefix,
-                       at::TensorList condition, const std::optional<at::Tensor>& context, int64_t context_rows) {
+    at::Tensor forward(const at::Tensor& input, const at::Tensor& modulation, at::TensorList prefix,
+                       const at::Tensor& tails, int64_t first, at::TensorList condition) {
         const auto physical = align16(rows_);
         check_tensor(input, {physical, width_});
-        TORCH_CHECK(graph_dma::active() && modulation.size() == blocks_.size() &&
-                    prefix.size() == 3 * blocks_.size() && context.has_value() == video_,
-                    "Invalid FastWAM group operands or capture state");
-        if (video_) {
-            bind_condition(*context, context_rows, condition);
-        } else {
-            bind_caches(condition);
-        }
+        check_tensor(modulation, {num_layers(), 6, width_});
+        check_tensor(tails, {2, kCores, kLayers, std::max<int64_t>(1, prefix_ % 16), kLocal});
+        TORCH_CHECK(graph_dma::active() && first >= 0 && first <= tails.size(2) - num_layers() &&
+                    prefix.size() == 2 * blocks_.size(), "Invalid FastWAM group operands or capture state");
+        bind_caches(condition);
         input_ = input;
-        modulation_ = modulation.vec();
+        modulation_ = modulation;
         prefix_cache_.clear();
         std::vector<at::Tensor> keys, values;
         for (size_t i = 0; i < blocks_.size(); ++i) {
-            check_tensor(modulation_[i], {6, 1, width_});
-            auto k = prefix[3 * i], v = prefix[3 * i + 1], tail = prefix[3 * i + 2];
+            auto k = prefix[2 * i], v = prefix[2 * i + 1];
             check_cache(k, prefix_ + horizon_);
             check_cache(v, prefix_ + horizon_);
-            check_tensor(tail, {2, kCores, std::max<int64_t>(1, prefix_ % 16), kLocal});
-            prefix_cache_.push_back({k, v, tail});
+            prefix_cache_.push_back({k, v, tails, tails.size(2) - first - 1 - static_cast<int64_t>(i)});
             keys.push_back(k);
             values.push_back(v);
         }
@@ -385,7 +432,7 @@ public:
 
 private:
     void bind_caches(at::TensorList condition) {
-        const size_t caches = video_ ? 1 : blocks_.size();
+        const size_t caches = blocks_.size() - last_;
         TORCH_CHECK(condition.size() == 2 * caches, "Invalid FastWAM context cache count");
         condition_.clear();
         for (size_t i = 0; i < caches; ++i) {
@@ -395,33 +442,50 @@ private:
         }
     }
 
-    void bind_condition(const at::Tensor& context, int64_t rows, at::TensorList condition) {
-        check_tensor(context, {align16(context_), width_});
-        TORCH_CHECK(rows >= 16 && rows % 16 == 0 && rows <= align16(context_),
-                    "Invalid FastWAM text projection bucket");
-        context_input_ = context;
-        context_rows_ = rows;
-        bind_caches(condition);
-    }
-
-    AttentionLayout condition_layout(int64_t rows) const {
-        return {Stage::Condition, video_, rows_, prefix_, context_, width_, rows, rows};
-    }
-
     AttentionLayout attention_layout(Stage stage, int64_t tile) const {
         return {stage, video_, rows_, prefix_, context_, width_, tile, 0};
     }
 
     void load_constants(Constants dest) const {
-        const auto local = biases_.size(1);
-        rpu_launch_ddr_scatter_spm_dma(biases_, 0, local, local * kBytes, dest.biases, kCores);
-        rpu_launch_ddr_broadcast_spm_dma(vectors_, 0, vectors_.numel(), dest.vectors, kCores);
+        rpu_launch_ddr_scatter_spm_dma(biases_, 0, bias_count_, biases_.size(1) * kBytes, dest.biases, kCores);
+        rpu_launch_ddr_broadcast_spm_dma(vectors_, 0, vector_count_, dest.vectors, kCores);
+    }
+
+    void load_tails() {
+        if (!plane_bytes_) return;
+        // Reverse layer order leaves only consumed rows above each
+        // live tail. The aligned action suffix can overwrite them, so
+        // one pair of staging buffers serves the whole group.
+        const auto& tails = prefix_cache_.back().tail;
+        const auto words = prefix_ % 16 * kLocal;
+        const auto stride = tails.size(2) * words;
+        const auto start = prefix_cache_.back().slot * words;
+        const auto keys = addr(0, "tails");
+        for (int i = 0; i < 2; ++i)
+            rpu_launch_ddr_scatter_spm_dma(tails, start + i * kCores * stride, num_layers() * words,
+                                         stride * kBytes, keys + i * plane_bytes_, kCores);
+        for (int i = 0; i < num_layers(); ++i) {
+            auto& entry = prefix_cache_[i];
+            entry.append_k = keys + (num_layers() - i - 1) * words * kBytes;
+            entry.append_v = entry.append_k + plane_bytes_;
+        }
     }
 
     void plan_tiles() {
-        const auto resident = ((3 * align16(rows_) + 6) * width_ + biases_.size(1) + vectors_.numel()) * kBytes;
+        // Stage a complete group when it fits alongside an untiled pass.
+        // Larger video grids retain the single-layer staging buffer.
+        const auto tail = prefix_ % 16;
+        if (!video_ && tail)
+            plane_bytes_ = ((num_layers() - 1) * tail + align16(rows_ + tail)) * kPitch;
+        const auto fixed = (3 * align16(rows_) * width_ + bias_count_ + vector_count_) * kBytes + 2 * plane_bytes_;
+        const auto peak = std::max({attention_layout(Stage::Self, rows_).bytes,
+                                    attention_layout(Stage::Cross, rows_).bytes,
+                                    FfnLayout(rows_, ffn_).bytes});
+        const auto available = static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET) - fixed - peak;
+        mod_layers_ = std::clamp<int64_t>(available / (6 * width_ * kBytes), 1, num_layers());
+        const auto resident = fixed + mod_layers_ * 6 * width_ * kBytes;
         const int64_t budget = static_cast<int64_t>(SpmAllocator::SPM_PLANNING_BUDGET) - resident;
-        scratch_bytes_ = video_ ? condition_layout(align16(context_)).bytes : 0;
+        scratch_bytes_ = 0;
         for (attn_tile_ = rows_; attn_tile_ > 0; attn_tile_ = (attn_tile_ - 1) / 16 * 16) {
             const auto peak = std::max({attention_layout(Stage::Self, attn_tile_).bytes,
                                         attention_layout(Stage::Cross, attn_tile_).bytes,
@@ -444,9 +508,12 @@ private:
 
     std::vector<BufferDecl> declare_buffers(const LayoutContext&) override {
         const auto vector = width_ * kBytes, matrix = align16(rows_) * vector;
-        return {{"residual", matrix, 0, 1}, {"x", matrix, 0, 1}, {"tmp", matrix, 0, 1},
-                {"biases", biases_.size(1) * kBytes, 0, 1}, {"vectors", vectors_.numel() * kBytes, 0, 1},
-                {"modulation", 6 * vector, 0, 1}, {"scratch", scratch_bytes_, 0, 1}};
+        std::vector<BufferDecl> buffers{
+            {"residual", matrix, 0, 1}, {"x", matrix, 0, 1}, {"tmp", matrix, 0, 1},
+            {"biases", bias_count_ * kBytes, 0, 1}, {"vectors", vector_count_ * kBytes, 0, 1},
+            {"modulation", mod_layers_ * 6 * vector, 0, 1}, {"scratch", scratch_bytes_, 0, 1}};
+        if (plane_bytes_) buffers.push_back({"tails", 2 * plane_bytes_, 0, 1});
+        return buffers;
     }
 
     ModelStaticConfig static_config() override {
@@ -468,7 +535,7 @@ private:
 
     int64_t subclass_layout_hash() const override {
         auto h = detail::layout_mix(prefix_, horizon_);
-        for (auto value : {context_, rows_, attn_tile_, ffn_tile_, scratch_bytes_})
+        for (auto value : {context_, rows_, mod_layers_, attn_tile_, ffn_tile_, scratch_bytes_})
             h = detail::layout_mix(h, value);
         return h;
     }
@@ -492,9 +559,9 @@ private:
         TORCH_CHECK(chunk.offset == 0 && chunk.len == align16(rows_), "Invalid FastWAM group traversal");
         const auto& block = blocks_[i];
         auto& kv = prefix_cache_[i];
-        auto& ck = condition_[video_ ? 0 : i];
         const Constants constants{addr(0, "biases"), addr(0, "vectors")};
-        const auto mod = addr(0, "modulation"), scratch = addr(0, "scratch");
+        const auto scratch = addr(0, "scratch");
+        const auto mod = addr(0, "modulation") + (i % mod_layers_) * 6 * width_ * kBytes;
         const auto rows = rows_, width = width_, elements = rows * width;
         auto& residual = residual_;
         auto& x = x_;
@@ -508,10 +575,20 @@ private:
             rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(row(pos), src, dest, rows, width, c10::Half(1),
                                                        op, false, kCores);
         };
+        const bool gated = !video_ && rows <= 64 &&
+            KernelCache::instance().has_loaded(KernelId::PI05_GATED_RESIDUAL_H1024);
         const auto modulate = [&](int pos) {
             normalize(one_, zero_);
-            affine(pos + 1, x, tmp, ValuOpType::MUL);
-            affine(pos, tmp, x, ValuOpType::ADD);
+            if (gated) {
+                // Keep both FP16 roundings. Folding the scale into
+                // LayerNorm changes small, but observable, residuals.
+                rpu_launch_tile_spm_kernel(row(pos), scratch, 1, width / 16, 16, rows, 1, 1, kCores);
+                rpu_launch_pi05_gated_residual_spm_kernel(x, scratch, row(pos + 1), tmp, rows, kCores);
+                std::swap(x, tmp);
+            } else {
+                affine(pos + 1, x, tmp, ValuOpType::MUL);
+                affine(pos, tmp, x, ValuOpType::ADD);
+            }
         };
         const auto add = [&](uint32_t src, uint32_t& dest) {
             rpu_launch_eltwise_binary_spm_kernel(residual, src, dest, elements, ValuOpType::ADD,
@@ -519,7 +596,7 @@ private:
             std::swap(residual, dest);
         };
         const auto gated_add = [&](int pos) {
-            if (!video_ && rows <= 64 && KernelCache::instance().has_loaded(KernelId::PI05_GATED_RESIDUAL_H1024)) {
+            if (gated) {
                 rpu_launch_pi05_gated_residual_spm_kernel(x, residual, row(pos), tmp, rows, kCores);
                 std::swap(residual, tmp);
             } else {
@@ -534,23 +611,23 @@ private:
             tmp = addr(0, "tmp");
             rpu_launch_ddr_broadcast_spm_dma(input_, 0, elements, residual, kCores);
             load_constants(constants);
+            load_tails();
         }
         const bool end = i + 1 == num_layers();
         const bool prefix_only = last_ && end;
-        rpu_launch_ddr_broadcast_spm_dma(modulation_[i], 0, 6 * width, mod, kCores);
+        if (i % mod_layers_ == 0) {
+            const auto count = std::min<int64_t>(mod_layers_, num_layers() - i);
+            rpu_launch_ddr_broadcast_spm_dma(modulation_, i * 6 * width, count * 6 * width, mod, kCores);
+        }
         modulate(0);
         const auto stage = prefix_only ? Stage::Prefix : Stage::Self;
-        Attention{attention_layout(stage, attn_tile_), scratch, constants}.run(
+        Attention{attention_layout(stage, attn_tile_), scratch, constants, rms_}.run(
             stage, block, x, width, kv, cos_, sin_, video_);
         if (!prefix_only) {
             gated_add(2);
-            if (video_) {
-                Attention{condition_layout(context_rows_), scratch, constants}.run(
-                    Stage::Condition, block, 0, width, ck, cos_, sin_, true, context_input_);
-            }
             normalize(block.weight, block.bias);
-            Attention{attention_layout(Stage::Cross, attn_tile_), scratch, constants}.run(
-                Stage::Cross, block, x, width, ck, cos_, sin_, video_);
+            Attention{attention_layout(Stage::Cross, attn_tile_), scratch, constants, rms_}.run(
+                Stage::Cross, block, x, width, condition_[i], cos_, sin_, video_);
             add(x, tmp);
             modulate(3);
             feed_forward(block, x, scratch, constants);
@@ -566,11 +643,13 @@ private:
 
     bool video_, last_;
     int64_t prefix_, horizon_, context_, rows_, width_, ffn_;
-    int64_t scratch_bytes_ = 0, attn_tile_ = 0, ffn_tile_ = 0, context_rows_ = 0;
-    at::Tensor cos_, sin_, biases_, vectors_, input_, context_input_;
+    int64_t bias_count_, vector_count_, plane_bytes_ = 0;
+    int64_t mod_layers_ = 1, scratch_bytes_ = 0, attn_tile_ = 0, ffn_tile_ = 0;
+    const RpuRmsNormSpmContract rms_ = rpu_snapshot_rmsnorm_spm_contract();
+    at::Tensor cos_, sin_, biases_, vectors_, input_;
     uint32_t one_, zero_;
     std::vector<Block> blocks_;
-    std::vector<at::Tensor> modulation_;
+    at::Tensor modulation_;
     std::vector<SharedKV> prefix_cache_, condition_;
     uint32_t residual_ = 0, x_ = 0, tmp_ = 0;
 };
@@ -588,13 +667,14 @@ void destroy_expert(int64_t handle) {
     Experts::destroy(handle, "fastwam_destroy");
 }
 
-void prepare_condition(int64_t handle, const at::Tensor& context, int64_t rows, at::TensorList condition) {
-    Experts::get(handle, "fastwam_condition")->prepare_condition(context, rows, condition);
+void prepare_condition(int64_t handle, const at::Tensor& context, int64_t rows,
+                       at::TensorList condition, bool tail) {
+    Experts::get(handle, "fastwam_condition")->prepare_condition(context, rows, condition, tail);
 }
 
-at::Tensor forward_expert(int64_t handle, const at::Tensor& input, at::TensorList modulation, at::TensorList prefix,
-                          at::TensorList condition, const std::optional<at::Tensor>& context, int64_t context_rows) {
-    return Experts::get(handle, "fastwam_forward")->forward(input, modulation, prefix, condition, context, context_rows);
+at::Tensor forward_expert(int64_t handle, const at::Tensor& input, const at::Tensor& modulation,
+                          at::TensorList prefix, const at::Tensor& tails, int64_t first, at::TensorList condition) {
+    return Experts::get(handle, "fastwam_forward")->forward(input, modulation, prefix, tails, first, condition);
 }
 }  // namespace
 }  // namespace v3
@@ -602,8 +682,8 @@ at::Tensor forward_expert(int64_t handle, const at::Tensor& input, at::TensorLis
 void register_fastwam_model(torch::Library& m) {
     m.def("fastwam_create", TORCH_FN(v3::create_expert));
     m.def("fastwam_destroy", TORCH_FN(v3::destroy_expert));
-    m.def("fastwam_condition(int handle, Tensor context, int rows, Tensor(a!)[] condition) -> ()",
+    m.def("fastwam_condition(int handle, Tensor context, int rows, Tensor(a!)[] condition, bool tail) -> ()",
           TORCH_FN(v3::prepare_condition));
-    m.def("fastwam_forward(int handle, Tensor input, Tensor[] modulation, Tensor(a!)[] prefix, "
-          "Tensor(b!)[] condition, Tensor? context, int context_rows) -> Tensor", TORCH_FN(v3::forward_expert));
+    m.def("fastwam_forward(int handle, Tensor input, Tensor modulation, Tensor(a!)[] prefix, "
+          "Tensor(b!) tails, int first, Tensor[] condition) -> Tensor", TORCH_FN(v3::forward_expert));
 }

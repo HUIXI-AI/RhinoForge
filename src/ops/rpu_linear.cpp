@@ -5189,9 +5189,15 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
     bool prefer_gemv,
     bool qkv_planar_direct,
     bool prefer_row_weight_reuse,
-    const at::Tensor& negative_zero)
+    const at::Tensor& negative_zero,
+    int w8a16_n_tile)
 {
   validate_parallel_linear_geometry(M, N, K, partition, num_cores);
+  TORCH_CHECK(w8a16_n_tile == 0 ||
+                  (w8a16_n_tile >= 32 && w8a16_n_tile <= 128 && w8a16_n_tile % 16 == 0 &&
+                   weight.scalar_type() == at::kChar && partition == 1 && num_cores == 8 &&
+                   !force_acc32 && !prefer_gemv && !qkv_planar_direct && !prefer_row_weight_reuse),
+              "Explicit N tile requires W8A16 ACC16 column TP8 and a supported tile width");
   const bool is_uint4 = negative_zero.defined() && negative_zero.numel() != 0;
   const bool packed_w4 = weight.scalar_type() == at::kByte &&
       weight.dim() == 2 && weight.size(0) == N && weight.size(1) == K / 2 &&
@@ -5356,9 +5362,10 @@ void rpu_launch_linear_spm_to_spm_acc16_kernel(
     uint32_t b_addr8 = bias_spm_addr;
     uint16_t has_bias8 = (bias_spm_addr != 0) ? 1 : 0;
 
-    // Kernel + grid m/n-tiling come from the accumulator-specific rhino-ops
-    // table. Fixed base kernels were retired; the current ref requires auto-tile.
-    const auto tp8 = use_acc32
+    // The payload and grid always use the same accumulator-specific tile.
+    const auto tp8 = w8a16_n_tile
+        ? rpu_pl_tiling::TilePick{w8a16_n_tile, rpu_pl_tiling::mtile_w8a16(w8a16_n_tile)}
+        : use_acc32
         ? rpu_pl_tiling::select_tile_acc32(
               static_cast<int>(local_m), static_cast<int>(local_n),
               static_cast<int>(local_k), /*is_fp16=*/false)

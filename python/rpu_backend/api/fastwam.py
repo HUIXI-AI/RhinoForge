@@ -89,7 +89,7 @@ class FastWAMPolicy:
         with self._execution_session.execute():
             runtime = self._runtime()
             if images is not None:
-                image = assemble_cameras(self.config, images)
+                image = assemble_cameras(self.config, images, executor=runtime.camera_pool)
             if prompt is not None:
                 embedding = self.encode_prompt(prompt)
             embedding = checked_tensor(embedding, "embedding", (self.config.text_length, TEXT_DIM),

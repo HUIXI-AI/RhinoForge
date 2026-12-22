@@ -529,6 +529,12 @@ def set_lightnav_constrained_lm_head(model, enabled: bool = True):
         text, text._rpu_decoder_handle,
         graph_cache=text._rpu_text_graph_cache,
     )
+    from rpu_backend.quant.convert_qwen3_vl import LIGHTNAV_ACTIVATION_VISION_PROFILE
+
+    quant = getattr(model.config, "quant_config", None) or {}
+    text._rpu_qwen3vl_lightnav_prefill_rope = (
+        enabled and quant.get("profile") == LIGHTNAV_ACTIVATION_VISION_PROFILE
+    )
     state["_rpu_lightnav_constrained_head_enabled"] = enabled
     return token_ids
 
@@ -2670,6 +2676,13 @@ def _qwen3_vl_text_graph_signature(
     )
 
 
+def _use_partial_mrope(text_model, logical_len, position):
+    if getattr(text_model, "_qwen3_vl_delivery_profile", None) == _QWEN3_VL_DELIVERY_PROFILE:
+        return True
+    return (position == 0 and logical_len > 1
+            and getattr(text_model, "_rpu_qwen3vl_lightnav_prefill_rope", False))
+
+
 def _qwen3_vl_prefill_plan(text_model, cache, logical_len, position):
     """Plan initial or continuing M-RoPE prefill without advancing the cache."""
     stage = getattr(text_model, "_rpu_execution", {}).get("prefill", {})
@@ -2681,8 +2694,7 @@ def _qwen3_vl_prefill_plan(text_model, cache, logical_len, position):
         65535 * 16 - int(position),
     )
     handle = text_model._rpu_decoder_handle
-    rope_mode = int(getattr(text_model, "_qwen3_vl_delivery_profile", None)
-                    == _QWEN3_VL_DELIVERY_PROFILE)
+    rope_mode = int(_use_partial_mrope(text_model, logical_len, position))
     plan_box = {}
     execution_len, chunk = _plan_causal_prefill_execution(
         logical_len, physical_limit,
@@ -3386,7 +3398,7 @@ def _rpu_qwen3vl_forward(
             _mrope_position_ids_cpu_il(position_ids)
             if position_ids is not None else None
         )
-    partial_mrope_enabled = getattr(text_model, "_qwen3_vl_delivery_profile", None) == _QWEN3_VL_DELIVERY_PROFILE
+    partial_mrope_enabled = _use_partial_mrope(text_model, logical_seq_len, start_position)
     if position_ids_cpu_il is None:
         pos_rpu = None
     elif not partial_mrope_enabled:
@@ -3464,7 +3476,7 @@ def _rpu_qwen3vl_forward(
     rope_sin_il = None
 
     if position_ids_cpu_il is not None and partial_mrope_enabled:
-        if decode_position_prepared is not None:
+        if decode_position_prepared is not None and logical_seq_len == execution_seq_len:
             pos_il_cpu = decode_position_prepared[
                 "partial_position_ids_cpu_il"
             ]

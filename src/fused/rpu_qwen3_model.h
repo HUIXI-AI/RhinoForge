@@ -5522,7 +5522,7 @@ protected:
             } else if (plan.chunk_mode == ChunkMode::SEQUENTIAL &&
                 qwen3vl_4b_prefill_swiglu(physical_len, chunk.len, position,
                     layout.is_causal, layout.use_attn_mask, layout.batch_size)) {
-                if (lingbot_prefill_gateup_for_plan(plan, physical_len, position,
+                if (lightnav_shared_prefill_chunk(chunk.len) || lingbot_prefill_gateup_for_plan(plan, physical_len, position,
                         layout.is_causal, layout.use_attn_mask, layout.batch_size,
                         layout.attention_policy)) {
                     append(FmbRouteFamily::LINEAR, LINGBOT2_PREFILL_GATEUP_SHARED_A_SITE,
@@ -7257,7 +7257,7 @@ protected:
 
     void emit_qwen3vl_4b_prefill_mlp(const LayerWeights& lw, const ChunkInfo& chunk) {
         const int64_t rows = chunk.len;
-        if (lingbot_prefill_gateup_for_plan(ctx().stage_plan, ctx().seq_len, ctx().position,
+        if (lightnav_shared_prefill_chunk(rows) || lingbot_prefill_gateup_for_plan(ctx().stage_plan, ctx().seq_len, ctx().position,
                 ctx().is_causal, ctx().attention_mask.has_value(), ctx().batch_size,
                 ctx().attention_policy)) {
             ctx().consume_physical_route(FmbRouteFamily::LINEAR,
@@ -9866,6 +9866,11 @@ protected:  // LingBot2 sparse-MoE subclass reuses the decoder's layer state.
             }
         }
         return KernelCache::instance().has_loaded(KernelId::LINGBOT2_PREFILL_GATEUP_SHARED_A_W8_M224);
+    }
+
+    bool lightnav_shared_prefill_chunk(int64_t rows) const {
+        return rows == 224 && !lightnav_heads_.empty() && qwen3vl_4b_w8_profile_ &&
+            KernelCache::instance().has_loaded(KernelId::LINGBOT2_PREFILL_GATEUP_SHARED_A_W8_M224);
     }
 
     bool lingbot_prefill_gateup_for_plan(

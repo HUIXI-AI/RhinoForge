@@ -145,6 +145,8 @@ def test_lightnav_position_heads_follow_the_five_token_grammar():
 
 
 def test_lightnav_candidate_head_reconfigures_native_decode_once(monkeypatch):
+    from rpu_backend.quant.convert_qwen3_vl import LIGHTNAV_ACTIVATION_VISION_PROFILE
+
     class Cache:
         def __init__(self):
             self.events = []
@@ -164,7 +166,7 @@ def test_lightnav_candidate_head_reconfigures_native_decode_once(monkeypatch):
     token_ids = torch.tensor([1, 2])
     weight = torch.ones((128, 16), dtype=torch.float16)
     model = types.SimpleNamespace(
-        config=object(),
+        config=types.SimpleNamespace(quant_config={"profile": LIGHTNAV_ACTIVATION_VISION_PROFILE}),
         model=types.SimpleNamespace(language_model=text),
         _rpu_lightnav_candidate_token_ids=token_ids,
         _rpu_lightnav_candidate_lm_head_w=weight,
@@ -203,6 +205,10 @@ def test_lightnav_candidate_head_reconfigures_native_decode_once(monkeypatch):
     assert [call[0] for call in native_calls] == ["set", "heads", "index", "plan"]
     assert model._rpu_lightnav_constrained_head_enabled is True
 
+    assert qwen3_vl._use_partial_mrope(text, 322, 0)
+    assert not qwen3_vl._use_partial_mrope(text, 1, 322)
+    assert not qwen3_vl._use_partial_mrope(text, 4, 322)
+
     qwen3_vl.set_lightnav_constrained_lm_head(model)
     assert [call[0] for call in native_calls] == ["set", "heads", "index", "plan"]
 
@@ -212,6 +218,10 @@ def test_lightnav_candidate_head_reconfigures_native_decode_once(monkeypatch):
         "set", "heads", "index", "plan", "clear_heads", "clear", "plan",
     ]
     assert model._rpu_lightnav_constrained_head_enabled is False
+    assert not qwen3_vl._use_partial_mrope(text, 322, 0)
+    model.config.quant_config = {}
+    qwen3_vl.set_lightnav_constrained_lm_head(model)
+    assert not qwen3_vl._use_partial_mrope(text, 322, 0)
 
 
 def test_benchmark_adds_current_frame_and_only_caches_history():

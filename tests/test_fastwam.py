@@ -306,6 +306,52 @@ def test_text_scale_recovery_preserves_normal_route_and_reuses_only_matching_ids
         encoder._finish(normal, mask)
 
 
+def test_prompt_results_survive_reuse_of_the_same_graph_output():
+    encoder = TextEncoder.__new__(TextEncoder)
+    encoder._tail_prepared = True
+    encoder._early_ids = None
+    slot = torch.zeros((3, 4), dtype=torch.float16)
+    encoder.buffers = {"output": slot}
+    mask = torch.tensor([[True, True, False]])
+    ids = torch.tensor([2, 1, 0])
+
+    def run(early):
+        slot.zero_()
+        if early or not overflow:
+            slot[:2].fill_(value)
+
+    encoder._tail = run
+    value, overflow = 1, False
+    first = encoder._finish(ids, mask)
+    value, overflow = 2, True
+    recovered = encoder._finish(ids + 1, mask)
+    value = 3
+    direct = encoder._finish(ids + 1, mask)
+    slot.zero_()
+    for i, result in enumerate((first, recovered, direct), 1):
+        assert (result[:2] == i).all() and not result[2:].any()
+        assert result.data_ptr() != slot.data_ptr()
+
+
+@pytest.mark.parametrize("horizon,channels", [(1, 7), (32, 7), (32, 128), (17, 131)])
+def test_action_result_survives_next_denoise(horizon, channels):
+    from rpu_backend.adapters.fastwam.runtime import FastWAMRuntime
+
+    cfg = FastWAMConfig(32, 32, (1,), channels, 8, horizon=horizon)
+    slot = torch.ones(align(horizon), cfg.action_pitch, dtype=torch.float16)
+    runtime = SimpleNamespace(
+        config=cfg, context=torch.empty(align(cfg.context_length), 4), state=torch.empty(16, 16),
+        graphs=SimpleNamespace(run=lambda *args: None), _build_state=None,
+        vae=SimpleNamespace(encode=lambda x: x), video=SimpleNamespace(prefill=lambda *args: None),
+        action=SimpleNamespace(denoise=lambda *args: slot),
+    )
+    result = FastWAMRuntime._forward(runtime, torch.zeros(3, 32, 32), torch.zeros(16, 16),
+                                     torch.zeros(cfg.text_length, 4), None, 16)
+    slot.zero_()
+    assert result.shape == (horizon, channels) and result.is_contiguous()
+    assert result.data_ptr() != slot.data_ptr() and (result == 1).all()
+
+
 def test_graph_capacity_and_process_plan(monkeypatch):
     from rpu_backend.adapters.fastwam import graph
 

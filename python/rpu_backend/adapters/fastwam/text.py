@@ -155,12 +155,14 @@ class TextEncoder(Buffers):
         early = self._early_ids is not None and torch.equal(self._early_ids, ids)
         self._tail(early)
         output = self.buffers["output"].cpu()
-        if valid_embedding(output, mask):
-            return output
-        if not early:
+        if not valid_embedding(output, mask):
+            if early:
+                raise RuntimeError("UMT5 produced invalid FP16 prompt embeddings")
             self._tail(True)
             output = self.buffers["output"].cpu()
-            if valid_embedding(output, mask):
-                self._early_ids = ids.clone()
-                return output
-        raise RuntimeError("UMT5 produced invalid FP16 prompt embeddings")
+            if not valid_embedding(output, mask):
+                raise RuntimeError("UMT5 produced invalid FP16 prompt embeddings")
+            self._early_ids = ids.clone()
+        # R1 exposes a CPU view of shared DDR. The next prompt writes
+        # the same graph slot, even when it takes a different tail.
+        return output.clone()

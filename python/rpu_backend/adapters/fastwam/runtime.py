@@ -162,7 +162,9 @@ class FastWAMRuntime(Buffers):
         latents = self.vae.encode(packed)
         self.video.prefill(latents, self.context, bucket)
         output = self.action.denoise(noise, self.context, bucket)
-        return output[:config.horizon, :config.action_dim].contiguous()
+        # Aligned and single-row slices can already be contiguous views
+        # of the replay slot. Always return caller-owned CPU storage.
+        return output[:config.horizon, :config.action_dim].clone(memory_format=torch.contiguous_format)
 
     def close(self):
         self.graphs.clear()

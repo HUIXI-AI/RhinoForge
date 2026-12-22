@@ -418,10 +418,15 @@ def _backend_leaf_path(relative):
     """Locate a source/compiled backend leaf without importing the backend."""
     path = ROOT / "python/rpu_backend" / relative
     if not path.is_file():
+        # Preserve the release bundle's own distribution when a second
+        # public wheel is installed in the interpreter's site-packages.
         try:
             dist = metadata.distribution("rpu_backend")
-        except metadata.PackageNotFoundError as exc:
-            raise ConfigError("release examples require the matching installed rpu_backend wheel") from exc
+        except metadata.PackageNotFoundError:
+            try:
+                dist = metadata.distribution("rhinoforge")
+            except metadata.PackageNotFoundError as exc:
+                raise ConfigError("release examples require the matching installed rpu_backend wheel") from exc
         stem = "rpu_backend/" + relative.removesuffix(".py")
         names = {stem + suffix for suffix in [".py", *machinery.EXTENSION_SUFFIXES]}
         matches = [dist.locate_file(item) for item in (dist.files or ())
@@ -672,6 +677,12 @@ def load_config(path: Path) -> dict:
         except (TypeError, ValueError) as exc:
             raise ConfigError(str(exc)) from exc
         return config
+    if "fastwam" in config:
+        try:
+            _fastwam_runner().validate_example_config(config)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(str(exc)) from exc
+        return config
     if "g05" in config:
         try:
             _g05_runner().validate_example_config(config)
@@ -842,6 +853,10 @@ def _pi05_runner():
     return import_module("examples.runners.pi05.optimized")
 
 
+def _fastwam_runner():
+    return import_module("examples.runners.fastwam.runner")
+
+
 def _lingbot2_runner():
     return import_module("examples.runners.lingbot2.optimized")
 
@@ -852,7 +867,7 @@ def _hyvla_runner():
 
 def config_target(config):
     """Return the existing runner target of a validated, runnable configuration."""
-    for target in ("wall_oss", "wall_oss_sorting", "g05", "pi05", "hy_vla", "lingbot2", "qwen3_asr", "qwen3_tts"):
+    for target in ("wall_oss", "wall_oss_sorting", "g05", "pi05", "hy_vla", "lingbot2", "fastwam", "qwen3_asr", "qwen3_tts"):
         if target in config:
             return target
     return config.get("example", {}).get("target")

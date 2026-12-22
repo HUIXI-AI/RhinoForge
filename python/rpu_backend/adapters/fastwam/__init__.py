@@ -1,0 +1,1 @@
+"""FastWAM policy adapter."""

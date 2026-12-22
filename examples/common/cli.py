@@ -7,7 +7,7 @@ import tomllib
 
 from examples.common.config import (
     ConfigError, load_config, example_profiles, _g05_runner, _pi05_runner,
-    _hyvla_runner, _lingbot2_runner, _wall_base_runner, _wall_sorting_runner,
+    _hyvla_runner, _fastwam_runner, _lingbot2_runner, _wall_base_runner, _wall_sorting_runner,
 )
 
 
@@ -42,6 +42,11 @@ def main(argv=None, *, keep_logging_until_exit=False) -> int:
                 config["run"][flag] = bool(getattr(args, flag) or config["run"].get(flag, False))
         if args.check_config:
             return _dispatch(config, args)
+        if "fastwam" in config:
+            try:
+                _fastwam_runner().resolve_paths(config)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
         from examples.common.logging import logging_session
         with logging_session(config, keep_until_exit=keep_logging_until_exit):
             return _dispatch(config, args)
@@ -73,11 +78,13 @@ def _dispatch(config, args):
             configuration_checked(f"configuration OK: {args.config} (Wall-OSS; syntax only)")
             return 0
         return engine.run_example_config(config)
-    if any(name in config for name in ("g05", "pi05", "hy_vla", "lingbot2")):
+    if any(name in config for name in ("g05", "pi05", "hy_vla", "lingbot2", "fastwam")):
         if "g05" in config:
             engine = _g05_runner()
         elif "pi05" in config:
             engine = _pi05_runner()
+        elif "fastwam" in config:
+            engine = _fastwam_runner()
         elif "lingbot2" in config:
             engine = _lingbot2_runner()
         else:

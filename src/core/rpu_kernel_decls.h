@@ -6229,7 +6229,7 @@ void rpu_launch_conv2d_spm_kernel(
     int cout, int kh, int kw,
     int padh, int padH, int padw, int padW,
     int strideh, int stridew, int dilationh, int dilationw,
-    int groups, bool has_bias);
+    int groups, bool has_bias, int local_cores = 1);
 
 void rpu_launch_conv2d_ddr_kernel(
     const c10::Half* input_nhwc, const c10::Half* weight_nhwc,

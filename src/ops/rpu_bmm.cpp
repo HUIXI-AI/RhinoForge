@@ -264,8 +264,8 @@ void rpu_launch_bmm_kernel(const at::Tensor &input_a, const at::Tensor &input_b,
 
 // ============ BMM SPM Kernel Launch (multi-core, fused-graph) ============
 // SPM-resident batched matmul: out[batch,M,N] = A[batch,M,K] @ B[batch,K,N], fp16.
-// SAME gemm_fp16_spm_16b kernel + register math as the eager rpu_launch_bmm_kernel
-// above (verbatim copy of the tile/v16/reg logic). Differs ONLY in:
+// Shares the eager gemm_fp16_spm_16b register math. Differences:
+//   - nt uses the registered tile set (the graph cannot load arbitrary variants);
 //   - operands are ALREADY in SPM: caller passes byte addresses, no DDR<->SPM DMA;
 //   - graph-aware kernel fetch (RpuKernelGraph::active().get_kernel_reset) so the
 //     launch records into the fused graph instead of hitting the §12.4 raw-kernel
@@ -285,7 +285,7 @@ void rpu_launch_bmm_spm_kernel(uint32_t a_spm_addr, uint32_t b_spm_addr,
   uint64_t Mv16 = 0, Nv16 = 0, Kv16 = 0;
   uint64_t Mv16Tail = 0, Nv16Tail = 0, Kv16Tail = 0, Kv16Pad = 0;
 
-  /* set kernel tiles (verbatim from the eager path) */
+  /* Select from the eager tiles, subject to graph kernel availability. */
   uint64_t tile_k_per_warp = 0, tile_m_per_warp = 0, tile_n_per_warp = 0;
   if (K <= 64) {
     tile_k_per_warp = 64;
@@ -331,6 +331,14 @@ void rpu_launch_bmm_spm_kernel(uint32_t a_spm_addr, uint32_t b_spm_addr,
     tile_n_per_warp = 128;
   }
 
+  // Graph replay resolves names through KernelCache. Only 64x64, 64x128
+  // and 128x128 are registered for nt, each with a 64 or 128 reduction.
+  // The univ kernel takes the true M/N/K and handles partial tiles.
+  if (mode == BmmMode::RowByCol && graph_dma::active()) {
+    tile_m_per_warp = M <= 64 ? 64 : 128;
+    tile_n_per_warp = (M <= 64 && N <= 64) ? 64 : 128;
+    tile_k_per_warp = K <= 64 ? 64 : 128;
+  }
   uint64_t tile_k = tile_k_per_warp;
 
   Mv16 = CeilDiv(M, 16);

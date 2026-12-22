@@ -408,7 +408,7 @@ from rpu_backend.runtime.registry import get_adapter, list_adapters, register_ad
 ```
 
 Built-in binding 在 `rpu_backend.adapters._manifest.BUILTIN_ADAPTERS`，当前包含
-`Qwen3ForCausalLM`、`LlamaForCausalLM`、`DINOv3ViTModel`、
+`FastWAM`、`Qwen3ForCausalLM`、`LlamaForCausalLM`、`DINOv3ViTModel`、
 `Gemma4ForConditionalGeneration`、`Qwen3_5ForConditionalGeneration`、
 `Qwen3_5MoeForConditionalGeneration`、`Qwen4MoeForConditionalGeneration`、
 `Qwen3VLForConditionalGeneration`。

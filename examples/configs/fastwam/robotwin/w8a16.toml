@@ -1,0 +1,26 @@
+[fastwam]
+precision = "w8a16"
+height = 384
+width = 320
+camera_rows = [1, 2]
+action_dim = 14
+state_dim = 14
+horizon = 32
+steps = 10
+shift = 5.0
+normalization = "z-score"
+
+[input]
+checkpoint = "$FASTWAM_ASSETS/fastwam_release/robotwin_uncond_3cam_384.pt"
+stats_path = "$FASTWAM_ASSETS/fastwam_release/robotwin_uncond_3cam_384_dataset_stats.json"
+vae_path = "$FASTWAM_ASSETS/DiffSynth-Studio/Wan-Series-Converted-Safetensors/Wan2.2_VAE.safetensors"
+observations = ["$FASTWAM_INPUT"]
+
+[cpu]
+threads = 4
+
+[run]
+warmup = 2
+runs = 5
+seed = 42
+output_dir = "$FASTWAM_OUTPUT"

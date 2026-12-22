@@ -1,0 +1,27 @@
+[fastwam]
+precision = "w8a16"
+height = 224
+width = 448
+camera_rows = [2]
+action_dim = 7
+state_dim = 8
+horizon = 32
+steps = 10
+shift = 5.0
+normalization = "min/max"
+gripper_index = 6
+
+[input]
+checkpoint = "$FASTWAM_ASSETS/fastwam_release/libero_uncond_2cam224.pt"
+stats_path = "$FASTWAM_ASSETS/fastwam_release/libero_uncond_2cam224_dataset_stats.json"
+vae_path = "$FASTWAM_ASSETS/DiffSynth-Studio/Wan-Series-Converted-Safetensors/Wan2.2_VAE.safetensors"
+observations = ["$FASTWAM_INPUT"]
+
+[cpu]
+threads = 4
+
+[run]
+warmup = 2
+runs = 5
+seed = 42
+output_dir = "$FASTWAM_OUTPUT"

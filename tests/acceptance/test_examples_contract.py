@@ -64,7 +64,10 @@ def test_integration_configs_remain_runnable_without_public_documentation(exampl
     configs = checker.load_configs()
     catalog = checker.catalog(configs)
     private_paths = [path for path in configs if not checker.documented_config(path)]
-    assert len(private_paths) == 12
+    fastwam = {checker.CONFIGS / 'fastwam' / task / 'w8a16.toml' for task in ('libero', 'robotwin')}
+    assert fastwam.issubset(private_paths)
+    assert len(set(private_paths) - fastwam) == 12
+    assert all(checker.COMMON.config_target(configs[path]) == 'fastwam' for path in fastwam)
     assert len(configs) > len(private_paths)
     rendered = checker.render_config_index(configs)
     for language in ('en', 'zh'):

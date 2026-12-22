@@ -491,6 +491,7 @@ from rpu_backend.runtime.registry import (
 Built-in architecture bindings are declared in
 `rpu_backend.adapters._manifest.BUILTIN_ADAPTERS`. The current manifest binds:
 
+- `FastWAM`
 - `Qwen3ForCausalLM`;
 - `LlamaForCausalLM`;
 - `DINOv3ViTModel`;

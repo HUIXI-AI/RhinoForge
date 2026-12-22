@@ -26,6 +26,7 @@ RETIRED_PUBLIC_CONFIG_PROFILES = {
 # Retained integration fixtures are validated with the full inventory, but are
 # not part of the published example documentation.
 UNDOCUMENTED_CONFIG_DIRS = (
+    Path("fastwam"),
     Path("g05"),
     Path("wall_oss/rtc"),
     Path("wall_oss/sorting"),

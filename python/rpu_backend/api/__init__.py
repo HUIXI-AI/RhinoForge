@@ -23,6 +23,7 @@ from .cache import RPUCache
 from .qwen3_5_cache import Qwen3_5Cache
 from .qwen3_5_moe_cache import Qwen3_5MoeCache
 from .policy import Pi05Policy
+from .fastwam import FastWAMActionOutput, FastWAMConfig, FastWAMPolicy
 from .paligemma import PaliGemmaPolicy
 from .rhinovla import RhinoVLAPolicy
 from .wall_oss import WallOssActionOutput, WallOssPolicy
@@ -57,6 +58,9 @@ __all__ = [
     "Qwen3_5Cache",
     "Qwen3_5MoeCache",
     "Pi05Policy",
+    "FastWAMActionOutput",
+    "FastWAMConfig",
+    "FastWAMPolicy",
     "PaliGemmaPolicy",
     "RhinoVLAPolicy",
     "WallOssActionOutput",

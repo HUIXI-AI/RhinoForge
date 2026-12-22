@@ -2,7 +2,12 @@
 // This fragment must remain in that translation unit: it is source organization,
 // not an independently compiled registration component.
 
+void register_fastwam_ops(torch::Library& m);
+void register_fastwam_model(torch::Library& m);
+
 TORCH_LIBRARY(rpu, m) {
+  register_fastwam_ops(m);
+  register_fastwam_model(m);
   m.def("lingbot_v2_moe_debug_packed", &rpu_lingbot_v2_moe_debug_packed);
   m.def("lingbot_v2_moe_debug_sparse_route_stage", &rpu_lingbot_v2_moe_debug_sparse_route_stage);
   m.def("lingbot_v2_moe_debug_ccap", &rpu_lingbot_v2_moe_debug_ccap);

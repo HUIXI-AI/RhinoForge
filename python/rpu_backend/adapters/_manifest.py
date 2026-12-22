@@ -9,6 +9,11 @@ from __future__ import annotations
 
 BUILTIN_ADAPTERS = (
     (
+        "FastWAM",
+        "rpu_backend.adapters.fastwam.adapter",
+        "FastWAMAdapter",
+    ),
+    (
         "Qwen3ForCausalLM",
         "rpu_backend.adapters.qwen3",
         "Qwen3Adapter",

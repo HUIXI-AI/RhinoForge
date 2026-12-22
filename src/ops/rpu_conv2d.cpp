@@ -264,8 +264,11 @@ void rpu_launch_conv2d_spm_kernel(
     int padh, int padH, int padw, int padW,
     int strideh, int stridew,
     int dilationh, int dilationw,
-    int groups, bool has_bias)
+    int groups, bool has_bias, int local_cores)
 {
+    TORCH_CHECK(local_cores >= 1 && local_cores <= UNIFIED_NUM_CORES &&
+                (local_cores == 1 || graph_dma::active()),
+                "conv2d: independent local tiles require an active graph with 1..8 cores");
     int outh, outw;
     compute_conv_output_dims(inh, inw, kh, kw, padh, padH, padw, padW,
                              strideh, stridew, dilationh, dilationw,
@@ -282,7 +285,8 @@ void rpu_launch_conv2d_spm_kernel(
     uint16_t grid_dim_y = CeilDiv(outhw, DEFAULT_TILE_M);
     uint16_t grid_dim_z = batch * groups;
 
-      // Immediate execution on core 0
+      // The lpaddr kernel uses only local SPM. With identical geometry on
+      // each core the same registers can process independent spatial tiles.
       Kernel_t* kernel = GET_KERNEL(kid);
       TORCH_CHECK(kernel, "rpu_conv2d_spm: kernel not found for KernelId=",
                   static_cast<int>(kid));
@@ -295,8 +299,11 @@ void rpu_launch_conv2d_spm_kernel(
           groups, has_bias, outh, outw, tile_k,
           grid_dim_x, grid_dim_y, grid_dim_z);
 
-      auto* wq = GET_QUEUE(1);
-      wq->enqueu_kernel(*kernel, {grid_dim_x, grid_dim_y, grid_dim_z}, {0});
+      auto* wq = GET_QUEUE(local_cores);
+      if (local_cores > 1) wq->set_broadcast_mode(true);
+      std::vector<uint8_t> cores(local_cores);
+      for (int i = 0; i < local_cores; ++i) cores[i] = static_cast<uint8_t>(i);
+      wq->enqueu_kernel(*kernel, {grid_dim_x, grid_dim_y, grid_dim_z}, cores);
 }
 
 // =============================================================================

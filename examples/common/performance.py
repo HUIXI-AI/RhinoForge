@@ -10,7 +10,7 @@ import math
 import statistics
 
 
-_VLA_TARGETS = {"pi05", "g05", "hy_vla", "lingbot", "lingbot2", "wall_oss",
+_VLA_TARGETS = {"fastwam", "pi05", "g05", "hy_vla", "lingbot", "lingbot2", "wall_oss",
                 "wall_oss_sorting", "wall_oss_rtc", "gr00t", "rhinovla", "internvla_n1"}
 
 

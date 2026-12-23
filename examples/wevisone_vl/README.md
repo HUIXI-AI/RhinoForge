@@ -38,7 +38,16 @@ for h in 20 28; do
     grid=${h}x28
     d=work/$grid
     python export_pixel.py "$CHECKPOINT/mask_decoder.pt" "$IMAGE" "$d" --grid "$h" 28
-    python prepare_ref_onnx.py "$d/pixel-decoder.onnx" "$d/pool.onnx" --pool-group-norm
+    python - "$d" <<'PYTHON'
+import pathlib, sys
+import onnxruntime as ort
+directory = pathlib.Path(sys.argv[1])
+options = ort.SessionOptions()
+options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+options.optimized_model_filepath = str(directory / "basic.onnx")
+ort.InferenceSession(str(directory / "pixel-decoder.onnx"), options, providers=["CPUExecutionProvider"])
+PYTHON
+    python prepare_ref_onnx.py "$d/basic.onnx" "$d/pool.onnx" --pool-group-norm
     python rewrite_box_position.py "$d/pool.onnx" "$d/final.onnx"
     "$MLIR_PYTHON" compile_ref.py "$d/final.onnx" "$d/inputs-0.npz" "refs/$grid"
 done
@@ -145,6 +154,6 @@ finally:
 ```
 
 `python package_refs.py refs "$CHECKPOINT/mask_decoder.pt" extension.tar.gz`
-生成独立像素包。2B 与 4B 使用各自的官方像素权重和两档编译产物。
+生成独立像素包。加上 `--engine-dir "$ENGINE_DIR"` 可同时打入 aarch64 CPython 3.12 的 REF 引擎。2B 与 4B 使用各自的官方像素权重和两档编译产物。
 
 交付包中的 `engine/` 适用于 Linux aarch64 和 CPython 3.12。启动前将该目录加入 `PYTHONPATH` 和 `LD_LIBRARY_PATH`，并确保它所在的文件系统允许加载动态库。

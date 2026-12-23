@@ -8,8 +8,9 @@ from rpu_backend.api.errors import UnsupportedModelError
 from test_qwen3_vl_runtime_quant_loading import config
 
 
-def test_wevisone_preflight_binds_the_untied_fp16_profile():
-    cfg = config(source=True)
+@pytest.mark.parametrize("size", [2, 4])
+def test_wevisone_preflight_binds_the_untied_fp16_profile(size):
+    cfg = config(size=size, source=True)
     cfg.text_config.vocab_size = 152680
     cfg.tie_word_embeddings = cfg.text_config.tie_word_embeddings = False
     qwen3_vl.Qwen3VLAdapter.preflight(cfg)

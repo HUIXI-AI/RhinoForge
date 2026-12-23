@@ -121,3 +121,30 @@ R1 八核，单张图片，使用相同种子 17 生成的同尺寸合成权重�
 | 人物抠图 10 步 | 15.44 ms | 11.64 ms | 155.1 ms | 117.0 ms | 24.6% |
 
 两种精度预热后均正常重放计算图。两者首选 token 在客厅检测中有 52/60 步一致，人物抠图中有 10/10 步一致。抠图各步始终选中同一个 token。固定输入不会将预测差异传递到下一步，正式权重结果见文首。
+
+### 单图推理入口
+
+将对应型号的像素扩展包解压到本地目录。在 RhinoForge 环境中安装上游
+WeVisOne Python 模块（提交 `80ecbdddb9526727c312f2c837d97e0ddf04e01f`）。
+像素任务还需要与本机 Python 和 R1 匹配的 `py_rrt_engine`。主干使用 Launch 1.2。
+输入为 RGB 单图，像素任务当前限单个目标，视觉网格为 20×28 或 28×28。
+
+```python
+from PIL import Image
+from wevisone_vl.prompts import build_prompt
+from rpu_backend.adapters.wevisone_vl.model import WeVisOneVL
+
+image = Image.open("person.jpg").convert("RGB").resize((448, 320))
+runner = WeVisOneVL(checkpoint, refs=unpacked_ref_directory)
+try:
+    result = runner.predict(image, build_prompt("matting", "person", image_size=image.size), pixels=True)
+    print(result["response"])
+    alpha = result["alpha"]  # [1,1,H,W]，未生成目标框时为 None
+finally:
+    runner.close()
+```
+
+`python package_refs.py refs "$CHECKPOINT/mask_decoder.pt" extension.tar.gz`
+生成独立像素包。2B 与 4B 使用各自的官方像素权重和两档编译产物。
+
+交付包中的 `engine/` 适用于 Linux aarch64 和 CPython 3.12。启动前将该目录加入 `PYTHONPATH` 和 `LD_LIBRARY_PATH`，并确保它所在的文件系统允许加载动态库。

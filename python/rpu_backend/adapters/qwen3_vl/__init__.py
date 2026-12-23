@@ -32,6 +32,10 @@ import torch
 import torch.nn as nn
 
 import rpu_backend
+from rpu_backend.quant.qwen3_vl_padded_head import (
+    _WEVISONE_HEAD_WIDTH, _WEVISONE_VOCAB, _pad_wevisone_lm_head,
+    _quantize_wevisone_head, _quantize_wevisone_text, validate_backbone,
+)
 from rpu_backend.runtime.log import _LOG
 from rpu_backend.api.causal_lm import _claim_live_instance, _release_live_instance
 from rpu_backend.api._execution import (
@@ -122,8 +126,7 @@ _SUPPORTED_TEXT_DETAILS = {
     (2560, 9728, 36, 8): (32, 128),
     _QWEN3_VL_8B_TEXT_PROFILE: (32, 128),
 }
-_WEVISONE_VOCAB = 152680
-_WEVISONE_HEAD_WIDTH = 152704
+
 _MROPE_STABLE_SLOT_LIMIT = 128
 _QWEN3_VL_8B_TEXT_SEMANTICS = (
     "qwen3_vl_text", "silu", 1e-6, 151936, False, True,
@@ -646,22 +649,7 @@ def _check_profile(config) -> None:
 
 
     if getattr(text_cfg, "vocab_size", None) == _WEVISONE_VOCAB:
-        rope = (getattr(text_cfg, "rope_parameters", None)
-                or getattr(text_cfg, "rope_scaling", None) or {})
-        if (profile != (2048, 6144, 28, 8)
-                or getattr(config, "architectures", None) != ["Qwen3VLForConditionalGeneration"]
-                or getattr(config, "tie_word_embeddings", None) is not False
-                or getattr(text_cfg, "tie_word_embeddings", None) is not False
-                or _qwen3_vl_has_quant_metadata(config)
-                or (text_cfg.model_type, text_cfg.hidden_act, text_cfg.rms_norm_eps,
-                    text_cfg.attention_bias, text_cfg.use_cache) != (
-                        "qwen3_vl_text", "silu", 1e-6, False, True)
-                or (rope.get("rope_type"), rope.get("rope_theta"),
-                    rope.get("mrope_interleaved"), tuple(rope.get("mrope_section", ())))
-                    != ("default", 5_000_000, True, (24, 20, 20))):
-            raise UnsupportedModelError(
-                "WeVisOne-VL requires the dense untied FP16 Qwen3-VL 2B profile."
-            )
+        validate_backbone(config, profile, _qwen3_vl_has_quant_metadata(config))
 
 
 def _qwen3_vl_core_topology(config, execution_config):
@@ -888,34 +876,6 @@ def _qwen3_vl_text_scale_lists(text_model):
         [layer.get_submodule(name).weight_scale for layer in layers]
         for name in _QWEN3_VL_TEXT_PROJECTIONS
     )
-
-
-def _quantize_wevisone_text(text_model):
-    from rpu_backend.quant._common import quantize_linear_per_channel
-
-    for layer in text_model.layers:
-        for name in _QWEN3_VL_TEXT_PROJECTIONS:
-            projection = layer.get_submodule(name)
-            weight, scale = quantize_linear_per_channel(projection.weight)
-            projection.weight = nn.Parameter(weight, requires_grad=False)
-            projection.register_buffer("weight_scale", scale)
-
-
-def _quantize_wevisone_head(weight):
-    from rpu_backend.quant._common import quantize_linear_per_channel
-
-    # Bound FP32 staging for the 152,704-row projection.
-    packed = torch.empty_like(weight, dtype=torch.int8)
-    scales = weight.new_empty(weight.size(0))
-    for start in range(0, weight.size(0), 4096):
-        rows = slice(start, start + 4096)
-        packed[rows], scales[rows] = quantize_linear_per_channel(weight[rows])
-    return packed, scales
-
-
-def _pad_wevisone_lm_head(weight):
-    # Keep the logical vocabulary in the HF config and the embedding table.
-    return torch.nn.functional.pad(weight, (0, 0, 0, _WEVISONE_HEAD_WIDTH - _WEVISONE_VOCAB))
 
 
 def _apply_prefill_lm_head(model, hidden, slice_indices):
@@ -1934,7 +1894,7 @@ class Qwen3VLAdapter:
             vision_model = self.model.model.visual
             is_wevisone = getattr(text_cfg, "vocab_size", None) == _WEVISONE_VOCAB
             if quantized_text and (
-                not is_wevisone or self._topology is not None
+                not is_wevisone or text_cfg.hidden_size != 2048 or self._topology is not None
                 or not _qwen3_vl_text_projection_weights_are_fp16(text_model)
                 or self._text_execution.get("prefill", {}).get("linear_acc32", False)
             ):
@@ -2040,7 +2000,7 @@ class Qwen3VLAdapter:
             elif wevisone_text_w8:
                 from rpu_backend.quant.load import _move_materialized_decoder_for_rpu
 
-                _quantize_wevisone_text(text_model)
+                _quantize_wevisone_text(text_model, _QWEN3_VL_TEXT_PROJECTIONS)
                 _move_materialized_decoder_for_rpu(self.model, dtype=torch.int8)
                 self.model._wevisone_text_w8 = True
             elif runtime_quant:

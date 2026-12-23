@@ -2593,7 +2593,7 @@ public:
             batch_slot > 0 || has_batched_cache;
         TORCH_CHECK(!return_pre_norm ||
                         (vocab_size_ == 152704 && has_mrope_ && num_cores() == 8 &&
-                         num_layers() == 28 && hidden_size() == 2048 &&
+                         (qwen3vl_fp16_decode_profile_ || (num_layers() == 28 && hidden_size() == 2048)) &&
                          (layer_weights_.front().q_w.scalar_type() == at::kHalf || wevisone_quantized_text()) &&
                          !batch_decode_request && is_causal && position == 0 &&
                          seq_len_in > 1 && !fuse_prefill_last_lm_head_ &&

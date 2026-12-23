@@ -448,7 +448,7 @@ bool CausalDecoderModel::begin_qwen3vl_decode_replay(
     const bool ordinary = qwen3vl_ordinary_resident_prefill_profile_ || qwen3vl_4b_w8_profile_ || exact_8b || tts_predictor;
     const bool geometry = (num_layers() == 28 && hidden_size() == 2048 && intermediate_size() == 6144 && num_q_heads() == 16) ||
         (num_layers() == 36 && hidden_size() == 2560 && intermediate_size() == 9728 && num_q_heads() == 32) || exact_8b || tts_predictor;
-    const bool wevisone_head = vocab_size_ == 152704 && num_layers() == 28 &&
+    const bool wevisone_head = vocab_size_ == 152704 && (num_layers() == 28 || qwen3vl_fp16_decode_profile_) &&
         qwen3vl_ordinary_resident_prefill_profile_ && (wevisone_quantized_text() ||
             (qwen3vl_fp16_decode_profile_ && lm_head_w_.defined() && lm_head_w_.scalar_type() == at::kHalf));
     const bool envelope = tts_predictor || (chunk_envelope().max_kv_len > 0 &&

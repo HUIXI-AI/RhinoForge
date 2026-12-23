@@ -48,3 +48,22 @@ def test_grid_routing_and_output_resize(tmp_path, monkeypatch):
         refs.decode({**inputs, "vit_11": inputs["vit_11"][:, :, :20]}, (320, 448))
     refs.close()
     assert len(opened) == len(closed) == 2
+
+
+def test_4b_package_rejects_2b_identity_and_features(tmp_path):
+    from rpu_backend.adapters.wevisone_vl.profiles import CHECKPOINTS
+
+    manifest = tmp_path / "manifest.json"
+    for width in (2048, 2560):
+        model, revision, sidecar = CHECKPOINTS[width]
+        manifest.write_text(json.dumps(dict(model=model, revision=revision, sidecar_sha256=sidecar)))
+        if width == 2048:
+            with pytest.raises(ValueError, match="checkpoint"):
+                PixelRefs(tmp_path, hidden_size=2560)
+    refs = PixelRefs(tmp_path, hidden_size=2560)
+    inputs = {"rgb": np.empty((1, 3, 1024, 1024), np.float32),
+              **{f"vit_{i}": np.empty((1, 1024, 20, 28), np.float32) for i in (5, 11, 17, 23)},
+              "obj": np.empty((1, 2048), np.float32), "box": np.empty((1, 4), np.float32)}
+    with pytest.raises(ValueError, match="obj requires"):
+        refs.decode(inputs, (320, 448))
+    assert not refs.engines

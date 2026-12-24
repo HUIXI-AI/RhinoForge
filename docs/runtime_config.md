@@ -88,6 +88,13 @@ quantized example templates explicitly select `true`. Specialized profile
 policies and native owner/Graph checks remain authoritative. These settings bind before
 weight installation; close the model and load a new instance to change them.
 
+For the eight-core FP16 WeVisOne-VL-2B profile, pass
+`rpu_execution={"vision": {"rpu_mergers": True}}` at load time to fuse Vision
+feature mergers and enable Vision graph replay. This profile uses automatic
+chunking and ACC16 and accepts one still image of 448×448 or 448×320 per request.
+See [WeVisOne 2B/4B input size limits and instructions for adding a grid](../examples/wevisone_vl/README.md#图片分辨率限制) (Chinese).
+See [WeVisOne-VL-2B precision options, TTFT, TPOT and end-to-end timings on R1](../examples/wevisone_vl/README.md) (Chinese).
+
 Omitting `model.num_cores` selects eight. For admitted reduced-core dense Qwen3, Qwen3-VL and Qwen3.5 profiles, a budget of four uses four attention/MLP/head cores; a budget of six uses four attention/head cores and six MLP cores. Their image tower uses four. Construct caches through the model's cache factory so storage matches the selected topology. Supported sizes and quantized variants are listed in each [configuration guide](../examples/configs/CONFIGURATIONS.md).
 
 Keep model switches scoped to that model's configuration or launch process. Explicit environment values override adapter `setdefault` values; the example runner applies its selected configuration before adapter import. Logging, allocator and Launch initialization settings must be present before importing the backend. Use the model template's opt-ins and defaults instead of exporting optimization flags globally.

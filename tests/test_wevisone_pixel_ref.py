@@ -67,3 +67,54 @@ def test_4b_package_rejects_2b_identity_and_features(tmp_path):
     with pytest.raises(ValueError, match="obj requires"):
         refs.decode(inputs, (320, 448))
     assert not refs.engines
+
+
+def test_combined_package_selects_checkpoint_and_preserves_legacy(tmp_path, monkeypatch):
+    import hashlib
+    import tarfile
+
+    from examples.wevisone_vl.package_refs import package
+    from rpu_backend.adapters.wevisone_vl.profiles import CHECKPOINTS
+
+    sources = []
+    for width, (model, revision, _) in CHECKPOINTS.items():
+        root = tmp_path / str(width)
+        root.mkdir()
+        sidecar = root / "mask_decoder.pt"
+        sidecar.write_bytes(model.encode())
+        digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        monkeypatch.setitem(CHECKPOINTS, width, (model, revision, digest))
+        for h in (20, 28):
+            grid = root / f"{h}x28"
+            grid.mkdir()
+            (grid / "model.ref").write_bytes(model.encode())
+            (grid / "model.json").write_text("{}")
+            inputs = [{"name": "obj", "shape": [1, width]},
+                      {"name": "vit_5", "shape": [1, 1024, h, 28]}]
+            (grid / "compile.json").write_text(json.dumps({"inputs": inputs, "ref_sha256": digest}))
+        sources.append((root, sidecar))
+
+    output = tmp_path / "combined.tar.gz"
+    with pytest.raises(ValueError, match="distinct"):
+        package(*sources[0], output, also=sources[0])
+    package(*sources[1], output, also=sources[0])
+    with tarfile.open(output) as archive:
+        archive.extractall(tmp_path, filter="data")
+    combined = tmp_path / "WeVisOne-VL-r1-extension"
+    for width, size in ((2048, "2B"), (2560, "4B")):
+        refs = PixelRefs(combined, hidden_size=width)
+        assert refs.root == combined / size
+        for grid in ("20x28", "28x28"):
+            assert (refs.root / grid / "model.ref").read_text() == CHECKPOINTS[width][0]
+    manifest = combined / "manifest.json"
+    info = json.loads(manifest.read_text())
+    info["models"]["4B"] = info["models"]["2B"]
+    manifest.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="checkpoint"):
+        PixelRefs(combined, hidden_size=2560)
+
+    legacy = tmp_path / "single.tar.gz"
+    package(*sources[1], legacy)
+    with tarfile.open(legacy) as archive:
+        archive.extractall(tmp_path, filter="data")
+    assert PixelRefs(tmp_path / "WeVisOne-VL-4B-pixel-refs", hidden_size=2560).packaged

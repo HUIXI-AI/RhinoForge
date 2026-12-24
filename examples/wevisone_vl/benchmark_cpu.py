@@ -8,7 +8,8 @@ import numpy as np
 import torch
 from wevisone_vl.config import Qwen3VLSegConfig
 from wevisone_vl.mask_decoder import WeVisOneMaskDecoder
-from export_pixel import INPUT_NAMES, PixelExport, SIDE_CAR_HASH, digest
+from export_pixel import INPUT_NAMES, PixelExport
+from rpu_backend.adapters.wevisone_vl.profiles import decoder_width
 
 REFINEMENT_INPUTS = ("rgb", "/decoder/pixel_fusion/Add_output_0",
                      "/decoder/Squeeze_output_0", "/decoder/mask_predictor/Add_output_0")
@@ -22,12 +23,12 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--refinement-only", action="store_true")
     args = parser.parse_args()
-    assert digest(args.sidecar) == SIDE_CAR_HASH
+    width = decoder_width(args.sidecar)
     torch.set_num_threads(8)
     torch.set_num_interop_threads(1)
     state = torch.load(args.sidecar, map_location="cpu", weights_only=True)
     cfg = Qwen3VLSegConfig.from_dict(state["cfg"])
-    decoder = WeVisOneMaskDecoder([1024] * 4, 2048, cfg).eval()
+    decoder = WeVisOneMaskDecoder([1024] * 4, width, cfg).eval()
     decoder.load_state_dict(state["state_dict"], strict=True)
     net = PixelExport(decoder).eval().to(memory_format=torch.channels_last)
     names = REFINEMENT_INPUTS if args.refinement_only else INPUT_NAMES

@@ -1,4 +1,4 @@
-"""Export a static grid of the WeVisOne 2B pixel decoder with known-weight CPU references."""
+"""Export a static grid of the WeVisOne 2B/4B pixel decoder with known-weight CPU references."""
 import argparse
 from collections import Counter
 import hashlib
@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import torch
-from rpu_backend.adapters.wevisone_vl.profiles import CHECKPOINTS
+from rpu_backend.adapters.wevisone_vl.profiles import CHECKPOINTS, decoder_width
 from wevisone_vl.config import Qwen3VLSegConfig
 from wevisone_vl.mask_decoder import WeVisOneMaskDecoder
 
@@ -53,11 +53,8 @@ def main():
     args = parser.parse_args()
     if any(n <= 0 or n % 2 for n in args.grid):
         parser.error("pre-merge grid dimensions must be positive and even")
-    sidecar_hash = digest(args.sidecar)
-    widths = [w for w, profile in CHECKPOINTS.items() if profile[2] == sidecar_hash]
-    if len(widths) != 1:
-        raise ValueError("Unsupported mask decoder checkpoint")
-    width = widths[0]
+    width = decoder_width(args.sidecar)
+    sidecar_hash = CHECKPOINTS[width][2]
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(8)
     torch.backends.mha.set_fastpath_enabled(False)

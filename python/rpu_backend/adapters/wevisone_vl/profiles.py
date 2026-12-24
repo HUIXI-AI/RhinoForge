@@ -7,3 +7,13 @@ CHECKPOINTS = {
     2560: ("tencent/WeVisOne-VL-4B", "6b44a45873b4bbc7dca383922504430dc60eca23",
            "8528460481bd09d0780c53559b08194c7abbd29dff0d51783b619158acbe7b46"),
 }
+
+
+def decoder_width(sidecar):
+    import hashlib
+
+    digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    for width, (_, _, expected) in CHECKPOINTS.items():
+        if digest == expected:
+            return width
+    raise ValueError("Unknown pixel decoder checkpoint")

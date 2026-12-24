@@ -28,7 +28,13 @@ class PixelRefs:
         self.packaged = manifest.is_file()
         if self.packaged:
             info = json.loads(manifest.read_text())
-            identity = (info["model"], info["revision"], info["sidecar_sha256"])
+            if "models" in info:
+                if hidden_size not in CHECKPOINTS:
+                    raise ValueError("Unsupported WeVisOne checkpoint width")
+                name = CHECKPOINTS[hidden_size][0].split("-")[-1]
+                info = info["models"].get(name, {})
+                self.root = self.root / name
+            identity = (info.get("model"), info.get("revision"), info.get("sidecar_sha256"))
             if identity != CHECKPOINTS.get(hidden_size):
                 raise ValueError("Pixel REF package does not match the requested checkpoint")
         elif hidden_size != 2048:

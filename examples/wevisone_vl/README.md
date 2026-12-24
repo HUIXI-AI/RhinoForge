@@ -1,6 +1,31 @@
 # WeVisOne-VL 在 R1 上的推理与验证
 
-2B 和 4B 共用[单图推理入口](#单图推理入口)，各自加载对应的像素 REF 扩展包。主干使用 Launch 1.2。
+2B 和 4B 共用[单图推理入口](#单图推理入口)，共用一个 R1 像素 REF 扩展包。主干使用 Launch 1.2。
+
+## 图片分辨率限制
+
+**2B 和 4B 的默认像素扩展包支持 448×320 和 448×448 两档视觉输入。** 图片尺寸按宽×高写，特征网格按高×宽写。选档依据是处理器输出的 `image_grid_thw`，原图文件的尺寸和最终 Alpha 尺寸都不参与选档。
+
+| 预处理后的图片（宽×高） | `image_grid_thw`（帧、高、宽） | Patch 数 | 默认抠图支持情况 |
+|---|---|---:|---|
+| 448×320 | `[1,20,28]` | 560 | 支持，使用 `20x28` |
+| 448×448 | `[1,28,28]` | 784 | 支持，使用 `28x28` |
+| 320×448 | `[1,28,20]` | 560 | 缺少竖图档，不能复用 `20x28` |
+| 640×480 | `[1,30,40]` | 1,200 | 超出主干入口限制，也没有对应 REF |
+
+- **原图**可以来自其他分辨率。优先在调用前等比缩放至已有档位，比例不一致时可补边。保存缩放和补边参数，输出后先去掉补边，再把掩码、框坐标映射回原图。当前入口不会自动选最近档或撤销补边。直接拉伸可能改变目标形状。
+- **主干**使用 16×16 Patch，合并前网格为 `(处理后高度 / 16, 处理后宽度 / 16)`。2×2 合并要求网格两边都是正偶数，建议输入两边均对齐到 32 像素。以实际 `inputs.image_grid_thw.tolist()` 为准。[单图编码入口](../../python/rpu_backend/adapters/wevisone_vl/pipeline.py)每次最多接收 784 个 Patch、512 个图文 token，抠图第二次编码也受此限制。启用 WeVisOne 视觉融合时另有两档网格检查。纯检测无需像素 REF，仍受主干限制。
+- **像素解码**当前限单图单目标。四层视觉特征必须匹配同一网格。缺档时会报错，不自动切换到 CPU。内部 RGB 和原生 Alpha 固定为 1024×1024。
+- **只改变输出尺寸无需重新编译。** 例如同一份 448×320 输入可用 `20x28` 档恢复出 896×640 Alpha。独立脚本使用 `--output-hw 640 896`（高、宽），`WeVisOneVL.predict` 默认返回传入图片的尺寸。放大输出不会增加视觉输入的细节。
+
+### 如何新增输入分辨率
+
+以下用 **320×448 竖图**说明扩展步骤。该档尚未随包交付或完成板端验证。建议先保留默认两档进行对照。
+
+1. **确认主干支持。** 用 `--matting-size 320 448`（宽、高）检查首次和第二次编码，预期网格为 `[1,28,20]`。若启用视觉融合，在 [vision.py](../../python/rpu_backend/adapters/qwen3_vl/vision.py) 的 `wevisone_fused` 网格检查中增加 `[[1, 28, 20]]` 并同步更新报错。先在开发分支验证视觉前向、特征读回和图重放，再发布新档。对于 640×480 等超过 784 个 Patch 的输入，还需评估视觉网格上限、图文序列长度、KV 缓存与设备内存，单改 REF 无法解决。
+2. **按型号编译。** 在[构建流程](#分别构建两个型号并合并打包)中将 `for grid in 20x28 28x28; do` 改为 `for grid in 20x28 28x28 28x20; do`。若已有前两档产物，可只循环 `28x20`。导出参数为 `--grid 28 20`，2B 和 4B 分别生成 `refs/2B/28x20/`、`refs/4B/28x20/`，两者的 OBJ 宽度不同，不能互换。
+3. **收录并打包。** [package_refs.py](package_refs.py) 的 `collect()` 按固定列表收集文件。把列表改为 `("20x28", "28x28", "28x20")`，再用下方合并命令输出到新文件并重新生成 SHA-256。用 `tar -tzf` 检查两个型号的新增目录都包含 `model.ref`、`model.json` 和 `compile.json`。单独添加编译目录不会自动进入发布包。
+4. **在 R1 验证。** 在 REF 环境用 `python benchmark_ref.py refs/2B/28x20 work/2B/28x20` 对比 CPU 参考，4B 同样执行。再用新包按下方推理流程传入 `--matting-size 320 448`，独立输出传入 `--output-hw 448 320`。检查 Alpha 为 `[1,1,448,320]`、数值有限、方向正确。记录掩码 IoU、Alpha 误差和热态耗时，切回两档旧网格验证结果和重放。通过后再更新支持表。
 
 ## 4B 人物抠图及 Qwen3-VL 回归（2026-12-23）
 
@@ -34,21 +59,52 @@
 - 以 FP16 主干配相同 REF 的掩码为对照，Alpha 阈值 0.5 时，INT8 / FP16、INT8 / INT8、INT4 / INT8 的掩码 IoU 分别为 99.85%、99.83%、99.01%。每种配置的四次生成文本均一致。这里衡量的是单张图片上的输出差异，未使用人工标注，也未评估整套数据集精度。
 - 独立 REF 进程退出时仍报告一个未释放的 `bufModule`，尚未验证长期运行的资源占用。
 
+## 安装 2B 和 4B 合并扩展包
+
+在 Linux aarch64、CPython 3.12、Launch 1.2 的 R1 上使用。先安装包含合并包支持的 RhinoForge 和上游 WeVisOne Python 模块。扩展包只提供像素 REF 和共享运行库，主干、分词器和官方 `mask_decoder.pt` 仍由各自的模型目录提供。
+
+```bash
+sha256sum -c WeVisOne-VL-r1-extension.tar.gz.sha256
+tar -xzf WeVisOne-VL-r1-extension.tar.gz
+export REFS="$PWD/WeVisOne-VL-r1-extension"
+export PYTHONPATH="$REFS/engine${PYTHONPATH:+:$PYTHONPATH}"
+export LD_LIBRARY_PATH="$REFS/engine${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+```text
+WeVisOne-VL-r1-extension/
+├── manifest.json     # 两个模型的版本、像素权重摘要和共享引擎摘要
+├── engine/           # py_rrt_engine 和 librhinort.so 各一份
+├── 2B/               # OBJ 宽度 2048
+│   ├── 20x28/
+│   └── 28x28/
+└── 4B/               # OBJ 宽度 2560
+    ├── 20x28/
+    └── 28x28/
+```
+
+两个型号都传入同一个根目录 `$REFS`，不要传入子目录。主干入口按模型配置选择型号，独立像素脚本按 OBJ 宽度选择型号。随后根据实际视觉网格选择 REF。加载前核对模型身份、输入规格和 REF 校验值。旧版单型号扩展包仍可使用原来的根目录。
+
 ## 按视觉特征网格选择像素解码 REF
 
 单目标抠图按四层合并前 ViT 特征的实际高度和宽度选档。RGB 固定为 1024×1024，REF 在 RPU 上完成像素解码和 Sigmoid，返回 `[1,1,1024,1024]` 的 Alpha。CPU 使用双线性插值恢复目标尺寸，`align_corners=False`。只改变输出尺寸时无需重新编译。网格变化时须有对应的 REF，程序不会自动拉伸特征或退回 CPU。
 
-### 构建两档
+2026-12-24 在 R1 上使用合并包内的共享引擎，以合成特征运行 2B、4B 各两档 REF。每档运行两次，输出有限且逐像素一致。此项验证覆盖选档和像素解码，全文中的正式模型计时来自此前的独立测试。
 
-在本目录运行。导出环境需包含上游 WeVisOne、PyTorch、ONNX 和 ONNX Runtime。编译使用 Rhino MLIR SDK 的 Python。网格参数和目录名均为高×宽。
+### 分别构建两个型号并合并打包
+
+在本目录运行。设置 `CHECKPOINTS` 为两个模型目录的父目录，`IMAGE` 为样例图，`ENGINE_DIR` 为共享运行库所在目录，`MLIR_PYTHON` 为编译环境解释器。导出环境需包含上游 WeVisOne、PyTorch、ONNX 和 ONNX Runtime。编译使用 Rhino MLIR SDK 的 Python。网格参数和目录名均为高×宽。
 
 ```bash
 set -e
-for h in 20 28; do
-    grid=${h}x28
-    d=work/$grid
-    python export_pixel.py "$CHECKPOINT/mask_decoder.pt" "$IMAGE" "$d" --grid "$h" 28
-    python - "$d" <<'PYTHON'
+for model in 2B 4B; do
+    checkpoint="$CHECKPOINTS/WeVisOne-VL-$model"
+    for grid in 20x28 28x28; do
+        h=${grid%x*}
+        w=${grid#*x}
+        d=work/$model/$grid
+        python export_pixel.py "$checkpoint/mask_decoder.pt" "$IMAGE" "$d" --grid "$h" "$w"
+        python - "$d" <<'PYTHON'
 import pathlib, sys
 import onnxruntime as ort
 directory = pathlib.Path(sys.argv[1])
@@ -57,17 +113,25 @@ options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
 options.optimized_model_filepath = str(directory / "basic.onnx")
 ort.InferenceSession(str(directory / "pixel-decoder.onnx"), options, providers=["CPUExecutionProvider"])
 PYTHON
-    python prepare_ref_onnx.py "$d/basic.onnx" "$d/pool.onnx" --pool-group-norm
-    python rewrite_box_position.py "$d/pool.onnx" "$d/final.onnx"
-    "$MLIR_PYTHON" compile_ref.py "$d/final.onnx" "$d/inputs-0.npz" "refs/$grid"
+        python prepare_ref_onnx.py "$d/basic.onnx" "$d/pool.onnx" --pool-group-norm
+        python rewrite_box_position.py "$d/pool.onnx" "$d/final.onnx"
+        "$MLIR_PYTHON" compile_ref.py "$d/final.onnx" "$d/inputs-0.npz" "refs/$model/$grid"
+    done
 done
+python package_refs.py refs/2B "$CHECKPOINTS/WeVisOne-VL-2B/mask_decoder.pt" \
+    WeVisOne-VL-r1-extension.tar.gz \
+    --also refs/4B "$CHECKPOINTS/WeVisOne-VL-4B/mask_decoder.pt" \
+    --engine-dir "$ENGINE_DIR"
+sha256sum WeVisOne-VL-r1-extension.tar.gz > WeVisOne-VL-r1-extension.tar.gz.sha256
 ```
+
+如果已有两份旧包，先分别解压，用两个解压目录替换命令中的 `refs/2B` 和 `refs/4B`，选择其中一份兼容的 `engine/` 作为 `ENGINE_DIR`，直接执行打包和校验命令即可。省略 `--also` 可生成旧版单型号包。
 
 每档保留 `compile.json`、`model.json` 和 `model.ref`。旧版内置输出缩放的 REF 不能直接用于此入口。新增网格需要单独编译和验证。
 
 ### 推理
 
-在 RhinoForge 环境运行第一条命令。示例图的 `--matting-size` 按宽、高传入，448×320 对应 20×28，448×448 对应 28×28。加上 `--export-pixel-inputs` 后跳过 CPU 像素解码，保存固定框的输入。有单个生成框时另存 `generated-pixel.npz`。特征文件只用于本地验证。
+在 RhinoForge 环境将 `CHECKPOINT` 设置为要使用的模型目录。示例图的 `--matting-size` 按宽、高传入，448×320 对应 20×28，448×448 对应 28×28。加上 `--export-pixel-inputs` 后跳过 CPU 像素解码，保存固定框的输入。有单个生成框时另存 `generated-pixel.npz`。特征文件只用于本地验证。
 
 ```bash
 python verify_wevisone_r1.py "$CHECKPOINT" "$UPSTREAM" trial --device rpu --matting-size 448 320 --export-pixel-inputs
@@ -76,10 +140,10 @@ python verify_wevisone_r1.py "$CHECKPOINT" "$UPSTREAM" trial --device rpu --matt
 在具备 py_rrt_engine 和 PyTorch 的 R1 环境运行以下命令。`--output-hw` 按高、宽传入。输出为 NCHW 格式的 FP32 数组。请按原图比例选档，若预处理含补边或裁剪，需要对应的逆变换。
 
 ```bash
-python pixel_ref.py refs trial/forced-pixel.npz alpha.npy --output-hw 640 896
+python pixel_ref.py "$REFS" trial/forced-pixel.npz alpha.npy --output-hw 640 896
 ```
 
-常驻进程可创建一个 `PixelRefs(root)`，串行调用 `decode(inputs, (height, width))`，最后在 `finally` 中调用 `close()`。首次使用某档时加载一次，后续按网格复用。独立命令每次启动会重新加载。
+常驻进程可按型号创建 `PixelRefs(root, hidden_size=2048)` 或 `PixelRefs(root, hidden_size=2560)`，串行调用 `decode(inputs, (height, width))`，最后在 `finally` 中调用 `close()`。首次使用某档时加载一次，后续按网格复用。独立命令每次启动会重新加载。
 
 ### R1 分档复测
 
@@ -143,18 +207,19 @@ R1 八核，单张图片，使用相同种子 17 生成的同尺寸合成权重�
 
 ### 单图推理入口
 
-将对应型号的像素扩展包解压到本地目录。在 RhinoForge 环境中安装上游
+按上文安装合并扩展包并将环境变量 `CHECKPOINT` 指向 2B 或 4B 模型目录。在 RhinoForge 环境中安装上游
 WeVisOne Python 模块（提交 `80ecbdddb9526727c312f2c837d97e0ddf04e01f`）。
 像素任务还需要与本机 Python 和 R1 匹配的 `py_rrt_engine`。主干使用 Launch 1.2。
 输入为 RGB 单图，像素任务当前限单个目标，视觉网格为 20×28 或 28×28。
 
 ```python
+import os
 from PIL import Image
 from wevisone_vl.prompts import build_prompt
 from rpu_backend.adapters.wevisone_vl.model import WeVisOneVL
 
 image = Image.open("person.jpg").convert("RGB").resize((448, 320))
-runner = WeVisOneVL(checkpoint, refs=unpacked_ref_directory)
+runner = WeVisOneVL(os.environ["CHECKPOINT"], refs=os.environ["REFS"])
 try:
     result = runner.predict(image, build_prompt("matting", "person", image_size=image.size), pixels=True)
     print(result["response"])
@@ -163,7 +228,4 @@ finally:
     runner.close()
 ```
 
-`python package_refs.py refs "$CHECKPOINT/mask_decoder.pt" extension.tar.gz`
-生成独立像素包。加上 `--engine-dir "$ENGINE_DIR"` 可同时打入 aarch64 CPython 3.12 的 REF 引擎。2B 与 4B 使用各自的官方像素权重和两档编译产物。
-
-交付包中的 `engine/` 适用于 Linux aarch64 和 CPython 3.12。启动前将该目录加入 `PYTHONPATH` 和 `LD_LIBRARY_PATH`，并确保它所在的文件系统允许加载动态库。
+运行前请确保 `engine/` 所在的文件系统允许加载动态库。

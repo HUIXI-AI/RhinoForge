@@ -1286,7 +1286,11 @@ def _rpu_qwen3_5_forward(self, input_ids=None, inputs_embeds=None,
         multimodal_prefill=pixel_values is not None,
         preflight_plan=text_preflight_plan,
         **({"_drive_real_len": request_len} if device_gather else {}),
-        _private_cpu_prefill=private_cpu_prefill)
+        _private_cpu_prefill=private_cpu_prefill,
+        _drive_cache_only=bool(_drive_planner_cache_only and _drive_device_prefill
+                              and getattr(self.config, "_rpu_qwen_drive_vision_w8a16", False)
+                              and attention_mask is None and not torch.rpu.get_debug_export()
+                              and hasattr(torch.ops.rpu, "qwen_drive_prefill_scene_cache")))
     if _drive_planner_cache_only:
         if _drive_device_prefill:
             return cache, position_ids[:, -1:].contiguous()

@@ -407,7 +407,7 @@ class _PlannerResidentPrefix:
         return host
 
     def sample_full(self, expert, cache, anchor, history, velocity, acceleration, nav, ego,
-                    noise, steps, min_remaining):
+                    noise, steps, min_remaining, noise_scale=1.0):
         if len(cache) != expert.config.num_kv_sources or any(
             not isinstance(prefix, _PlannerDevicePrefix) for prefix in cache
         ) or noise.shape != (1, 50, 3) or not 0 < steps <= 32:
@@ -438,11 +438,13 @@ class _PlannerResidentPrefix:
         angles = self._device(positions[self.axes, 0].t().contiguous()) * self.rotary_freqs
         cos, sin = angles.cos(), angles.sin()
         keys, values, rows = self._caches(cache)
-        waypoints = self._device(F.pad(noise.reshape(50, 3), (0, 13)))
+        waypoints = torch.ops.rpu.qwen_drive_planner_pad_noise(noise.contiguous(), noise_scale)
+        # The graph owns this request's scene cache and stable device inputs for the Euler loop.
+        step_graph = torch.classes.rpu.QwenDrivePlannerStep(
+            self.weights, self.parameters, cos, sin, keys, values, rows,
+            self.epsilon, self.out_weight, self.out_params)
         for step in range(steps):
-            point = waypoints[:, :3].contiguous().view(1, 50, 3)
-            angles = point.view(150, 1).expand(-1, self.fourier_freqs.numel()).contiguous() * self.fourier_freqs
-            features = torch.cat((angles.sin(), angles.cos()), dim=-1).view(1, 50, -1)
+            features = torch.ops.rpu.qwen_drive_planner_fourier(waypoints, self.fourier_freqs)
             # The trajectory projection already has zero weights in columns 3..15.
             trajectory = expert.trajectory_proj(waypoints.unsqueeze(0))
             queries = torch.ops.rpu.qwen_drive_waypoint_queries([
@@ -450,11 +452,7 @@ class _PlannerResidentPrefix:
             ])
             hidden = self._device_mlp(expert.query_fusion, queries)
             gain = (1.0 / steps) / max(1.0 - step / steps, min_remaining)
-            waypoints = torch.ops.rpu.qwen_drive_planner_resident_prefix(
-                hidden.reshape(50, 1024), self.weights, self.parameters, modulations,
-                cos, sin, keys, values, rows, self.epsilon,
-                self.out_weight, self.out_params, waypoints, gain, step,
-            )
+            waypoints = step_graph.run(hidden.reshape(50, 1024), modulations, waypoints, step, gain)
         return waypoints
 
     def plan_full(self, expert, cache, anchor, inputs, noise, steps, config):
@@ -469,8 +467,8 @@ class _PlannerResidentPrefix:
         )[1:, :3].contiguous().unsqueeze(0)
         waypoints = self.sample_full(
             expert, cache, anchor, history, inputs["history_velocity"], inputs["history_acceleration"],
-            inputs["nav_command"], inputs["ego_status"], self._device(noise) * config.noise_init_std,
-            steps, config.min_one_minus_t,
+            inputs["nav_command"], inputs["ego_status"], noise,
+            steps, config.min_one_minus_t, config.noise_init_std,
         )
         physical = torch.ops.rpu.qwen_drive_planner_trajectory_units(waypoints, parameters(scale), False)
         return physical.cpu()[:, :3].float().unsqueeze(0).numpy()

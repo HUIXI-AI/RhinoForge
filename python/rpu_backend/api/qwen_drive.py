@@ -94,8 +94,15 @@ def _encode_planner_images(processor, scene):
     config = processor.config
     budgets = [config.current_image_pixels if index % per_view == per_view - 1
                else config.history_image_pixels for index in range(len(frames))]
+    def pixels(index):
+        size = getattr(frames[index], "target_size", None)
+        return size[0] * size[1] if size else budgets[index]
+
+    # Start the largest resizes first, then assemble patches in camera and timestamp order.
     with ThreadPoolExecutor(max_workers=8) as workers:
-        patches, sizes = zip(*workers.map(processor._patchify, frames, budgets))
+        jobs = {i: workers.submit(processor._patchify, frames[i], budgets[i])
+                for i in sorted(range(len(frames)), key=pixels, reverse=True)}
+        patches, sizes = zip(*(jobs[i].result() for i in range(len(frames))))
     return (torch.cat(patches), torch.tensor([(1, height, width) for height, width in sizes]),
             [height * width // processor.merge_size**2 for height, width in sizes])
 
@@ -125,7 +132,8 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
         raise RuntimeError("The RhinoForge build lacks native Qwen-Drive Planner attention")
     if full and not all(hasattr(torch.ops.rpu, name) for name in (
         "qwen_drive_planner_device_condition", "qwen_drive_planner_device_mlp",
-        "qwen_drive_planner_trajectory_units", "qwen_drive_waypoint_queries",
+        "qwen_drive_planner_trajectory_units", "qwen_drive_waypoint_queries", "qwen_drive_planner_pad_noise",
+        "qwen_drive_planner_fourier",
         "qwen_drive_gather_text", "qwen3_5_set_fast_replay",
     )):
         raise RuntimeError("The RhinoForge build lacks the full-device Qwen-Drive kernels")
@@ -175,10 +183,9 @@ def load_planner(checkpoint, variant, *, backbone=None, backbone_device="cpu", m
                 capacity = min(max_seq_len, ((rows + 511) // 512) * 512)
             if self._rpu_cache is None or self._rpu_cache.max_seq_len < capacity:
                 self._rpu_cache = Qwen3_5Cache.from_model(self.vlm, capacity)
-            elif cache_only:
-                self._rpu_cache._reset_for_full_prefill()
             else:
-                self._rpu_cache.reset()
+                # The new multimodal prefix overwrites every KV row the next decode can read.
+                self._rpu_cache._reset_for_full_prefill()
             device_prefill = resident and hasattr(torch.ops.rpu, "qwen_drive_gather_text")
             output = self.vlm(**_vision_inputs(inputs, self.vlm.config, "rpu"),
                               past_key_values=self._rpu_cache, logits_to_keep=1,

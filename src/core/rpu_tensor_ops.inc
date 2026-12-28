@@ -769,6 +769,14 @@ static void rpu_elementwise_copy_impl(const Tensor &dst, const Tensor &src) {
               "rpu_elementwise_copy: sizes mismatch (use as_strided/reshape as "
               "needed)");
 
+  // Host strided copies read device-produced values and preserve gaps in the destination.
+  auto acquire = [](const Tensor& t) {
+    const auto bytes = at::detail::computeStorageNbytes(t.sizes(), t.strides(), t.element_size());
+    rpu_ddr_flush_force_sized(t.data_ptr(), bytes);
+  };
+  acquire(src);
+  if (!dst.is_contiguous()) acquire(dst);
+
   AT_DISPATCH_ALL_TYPES_AND3(
       at::ScalarType::Half, at::ScalarType::BFloat16, at::ScalarType::Bool,
       src.scalar_type(), "rpu_elementwise_copy",

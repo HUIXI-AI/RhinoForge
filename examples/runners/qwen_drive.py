@@ -405,6 +405,7 @@ def main():
     backbone = load_backbone(args.checkpoint, args.backbone, max_seq_len,
                              vlm_w8a16=args.vlm_w8a16)
     planner = None
+    geometry_worker = None
     prepare_inputs = None
     stage_timings = []
     try:
@@ -418,31 +419,34 @@ def main():
             frame = PerceptionFrame(frame_path)
             tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
             processor = PerceptionProcessor(tokenizer)
-            inputs, metadata = (_camera_inputs(processor, frame) if args.backbone == "rpu"
-                                else processor(frame))
             if args.backbone == "rpu":
                 text = backbone.model.language_model._rpu_qwen3_5
                 torch.ops.rpu.qwen3_5_set_fast_replay(text.handle, True)
             cache = (Qwen3_5Cache.from_model(backbone, max_seq_len)
                      if args.backbone == "rpu" else None)
-            feature_times = []
-            for index in range(args.warmup + args.runs):
+            feature_times, head_times = [], []
+
+            def backbone_features(inputs, metadata):
                 start = perf_counter()
-                vit, llm = extract_bev_features(
+                features = extract_bev_features(
                     backbone, inputs, metadata, cache=cache,
                     keep_half=bool(args.bev_dynamic_ref or (
                         args.bev_full_ref and hasattr(executor.engine_type, "process_fp16"))),
                 )
-                if index >= args.warmup:
-                    feature_times.append((perf_counter() - start) * 1000)
-            stage_timings = latency_timing(feature_times, "prepared cameras through backbone",
-                                           metric="backbone_latency")
-            if args.backbone == "rpu":
-                _close(backbone, "qwen3_5_vision")
-            backbone = cache = None
-            gc.collect()
-            if args.backbone == "rpu":
-                torch.rpu.empty_cache()
+                feature_times.append((perf_counter() - start) * 1000)
+                return features
+
+            if not args.bev_dynamic_ref:
+                inputs, metadata = (_camera_inputs(processor, frame) if args.backbone == "rpu"
+                                    else processor(frame))
+                for _ in range(args.warmup + args.runs):
+                    vit, llm = backbone_features(inputs, metadata)
+                if args.backbone == "rpu":
+                    _close(backbone, "qwen3_5_vision")
+                backbone = cache = None
+                gc.collect()
+                if args.backbone == "rpu":
+                    torch.rpu.empty_cache()
             head = load_bev_head(args.checkpoint, voxel_convolutions=args.bev_voxel_convolutions,
                                  deformable_sampling=args.bev_deformable_sampling)
             if args.bev_coarse_grid:
@@ -457,12 +461,30 @@ def main():
             if full_ref:
                 tables = None
                 if args.bev_dynamic_ref:
+                    from concurrent.futures import ThreadPoolExecutor
                     from examples.runners.qwen_drive_geometry import geometry_inputs
 
-                    start = perf_counter()
-                    tables = geometry_inputs(head.bev_modeling)
-                    tables(metadata)
-                    geometry_ms = (perf_counter() - start) * 1000
+                    geometry_worker = ThreadPoolExecutor(max_workers=1)
+                    geometry = geometry_inputs(head.bev_modeling)
+                    geometry_ms = None
+                    pending = None
+
+                    def prepare_tables(meta):
+                        nonlocal geometry_ms
+                        start = perf_counter()
+                        arrays = geometry(meta)
+                        if geometry_ms is None:
+                            geometry_ms = (perf_counter() - start) * 1000
+                        return arrays
+
+                    def prepare_inputs():
+                        nonlocal metadata, pending
+                        prepared, metadata = _camera_inputs(processor, PerceptionFrame(frame_path))
+                        pending = geometry_worker.submit(prepare_tables, metadata)
+                        return prepared
+
+                    def tables(_meta):
+                        return pending.result()
                 head.bev_modeling.forward = _bev_ref_head(executor, full_ref, tables)
             if adaptor_ref:
                 def adapt_bev(features):
@@ -508,7 +530,11 @@ def main():
                 head.bev_modeling.head.transformer.occ_pred_head.forward = classify_occupancy
 
             def infer():
-                return infer_bev_features(head, vit, llm, metadata)
+                features = backbone_features(inputs, metadata) if args.bev_dynamic_ref else (vit, llm)
+                start = perf_counter()
+                result = infer_bev_features(head, *features, metadata)
+                head_times.append((perf_counter() - start) * 1000)
+                return result
 
             sample = frame.token
         else:
@@ -577,10 +603,18 @@ def main():
                 if prepare_inputs is not None:
                     preprocessing_times.append((start - begin) * 1000)
                     complete_times.append((end - begin) * 1000)
-        stage_timings += (latency_timing(times, "normalized camera features through BEV head",
-                                         metric="head_latency")
-                          if args.task == "bev"
-                          else latency_timing(times, "prepared input through Planner task head"))
+        if args.task == "bev":
+            stage_timings = latency_timing(feature_times[args.warmup:], "prepared cameras through backbone",
+                                          metric="backbone_latency")
+            stage_timings.extend(latency_timing(head_times[args.warmup:], "camera features through BEV head",
+                                                metric="head_latency"))
+            if args.bev_dynamic_ref:
+                stage_timings.extend(latency_timing(preprocessing_times, "raw cameras through preprocessing",
+                                                    metric="preprocessing_latency"))
+                stage_timings.extend(latency_timing(complete_times, "raw cameras through BEV outputs",
+                                                    metric="end_to_end_latency"))
+        else:
+            stage_timings = latency_timing(times, "prepared input through Planner task head")
         report = {
             "task": args.task, "sample": sample, "backbone": args.backbone,
             "head": ("rpu" if args.planner_projection_attention == "rpu-full" else
@@ -636,6 +670,8 @@ def main():
             np.savez(args.output, **output)
         print(json.dumps(report, ensure_ascii=False))
     finally:
+        if geometry_worker is not None:
+            geometry_worker.shutdown()
         if planner is not None and args.planner_projection_attention != "cpu":
             planner.planning_expert._rpu_planner_execution.close()
         if isinstance(executor, _ResidentRefExecutor):

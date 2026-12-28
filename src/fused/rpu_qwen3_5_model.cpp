@@ -34,6 +34,7 @@
 #include "execution_coordinator.h"
 
 #include <c10/util/ScopeExit.h>
+#include <torch/library.h>
 #include <c10/util/Half.h>
 #include <algorithm>
 #include <cmath>     // std::sqrt (GDN qk_scale)
@@ -48,6 +49,9 @@ using namespace ::rhino_lkn;
 #define DWIDTH 2
 
 namespace {
+
+// The cache-only operator scopes its output contract to this synchronous graph emission.
+thread_local const v3::Qwen3_5Model* drive_cache_target = nullptr;
 
 constexpr uint32_t QWEN35_TEXT_KV_CAPABILITIES =
     KV_INSERT_CAP_V2 | KV_INSERT_CAP_V16 |
@@ -1660,6 +1664,14 @@ at::Tensor Qwen3_5Model::forward(
     int64_t position, bool is_causal,
     int64_t planned_chunk_size,
     at::IntArrayRef planned_stage_descriptor) {
+    if (drive_cache_target == this) {
+        TORCH_CHECK(!action_mode_ && !get_debug_export() && hidden_size() == 2560 &&
+                    num_layers() == 32 && layer_is_full_.back() && has_mrope_ && has_qk_norm_ &&
+                    position == 0 && is_causal && hidden_states.device().type() == at::kPrivateUse1 &&
+                    hidden_states.dim() == 3 && hidden_states.size(0) == 1 &&
+                    hidden_states.size(1) > 1 && !attention_mask.has_value(),
+                    "Drive cache-only prefill requires a fresh released multimodal prefix");
+    }
     TORCH_CHECK(!z2_bound_,
                 "Qwen3.5 text ordinary forward is unavailable while its Z2 lease is active");
     TORCH_CHECK(
@@ -2003,6 +2015,7 @@ void Qwen3_5Model::build_layer_subgraph(int layer_idx, const ChunkInfo& chunk) {
         // The exact owner-RMS route instead keeps owner raw there and full
         // normalized in residual1, reported only through this layer-local flag.
         build_full_attention(layer_idx, chunk, &text_owner_norm_emitted, &action_norm_emitted);
+        if (drive_cache_target == this && layer_idx == num_layers() - 1) return;
     } else {
         // decode = recurrent single step (chunk.len<=1); prefill = chunked delta-rule (L>1).
         // GDN uses the same full-raw fallback or original-owner raw ABI;
@@ -4441,6 +4454,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk,
     // input DMA + input_layernorm are done by build_layer_subgraph; the normed input is
     // in "input_norm", h_in stays in residual1 (for the all_reduce residual).
     // Phase 2: QKV linear (col-partition over tp cores)
+    const bool cache_tail = drive_cache_target == this && layer_idx == num_layers() - 1;
     const bool owner_cache = use_action_owner_cache(seq_len,ctx().position);
     if (use_action_gate_kv_owner(seq_len,ctx().position)) {
         launch_linear(chunk.idx, addr(0,"input_norm"), lw.q_w, addr(0,"q"),
@@ -4454,7 +4468,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk,
         const bool q_gate_pair = use_action_q_gate(seq_len);
         if (q_gate_pair) {
             launch_action_q_gate(layer_idx, chunk);
-        } else {
+        } else if (!cache_tail) {
             launch_linear(
                 chunk.idx,
                 addr(0, "input_norm"), lw.q_w, addr(0, "q"), seq_len, nq * hd, h,
@@ -4475,7 +4489,7 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk,
         // Gated-attention gate projection. Compute here while "input_norm" still
         // holds the Phase-1 input RMSNorm output (Phase 3 k_norm overwrites it).
         // Applied as sigmoid(gate) ⊙ attn_out after SDPA (Qwen3.5 attn_output_gate).
-        if (!q_gate_pair) {
+        if (!q_gate_pair && !cache_tail) {
             launch_linear(
                 chunk.idx,
                 addr(0, "input_norm"), lw.attn_gate_w, addr(0, "attn_gate"),
@@ -4533,11 +4547,13 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk,
         // Q: norm + partial RoPE stay in-place because the partial kernels write
         // only the rotary span. The legacy full-RoPE path remains out-of-place.
         if (has_mrope_) {
-            rpu_launch_rmsnorm_spm_kernel(
-                addr(0, "q"), addr(0, "q"),
-                layer_addr(layer_idx, 0, "q_norm_w"),
-                seq_len * local_q_heads, hd, eps_, rmsnorm_route(seq_len * local_q_heads, hd), auxiliary_cores);
-            emit_partial_rope(addr(0, "q"), local_q_heads);
+            if (!cache_tail) {
+                rpu_launch_rmsnorm_spm_kernel(
+                    addr(0, "q"), addr(0, "q"),
+                    layer_addr(layer_idx, 0, "q_norm_w"),
+                    seq_len * local_q_heads, hd, eps_, rmsnorm_route(seq_len * local_q_heads, hd), auxiliary_cores);
+                emit_partial_rope(addr(0, "q"), local_q_heads);
+            }
         } else {
             rpu_launch_rmsnorm_spm_kernel(
                 addr(0, "q"), addr(0, "output"),
@@ -4659,6 +4675,8 @@ void Qwen3_5Model::build_full_attention(int layer_idx, const ChunkInfo& chunk,
             // equal its logical horizon. Z2 also has no padded SPM tail.
             /*spm_rows=*/0, kv_plan);
     }
+
+    if (cache_tail) return;
 
     int64_t kv_seq_len = action_mode_
         ? action_prefix_lens_[layer_idx] + ctx().seq_len
@@ -7877,6 +7895,21 @@ at::Tensor rpu_qwen3_5_forward(
     return m->forward(
         hidden, kc, vc, gs, cs, mask, position, is_causal,
         planned_chunk_size, planned_stage_descriptor);
+}
+
+static void qwen_drive_prefill_scene_cache(
+    int64_t handle, const at::Tensor& hidden, at::TensorList keys, at::TensorList values,
+    at::TensorList gdn, at::TensorList conv, at::IntArrayRef descriptor) {
+    TORCH_CHECK(!drive_cache_target, "Nested Drive cache-only prefill");
+    drive_cache_target = Qwen3_5Registry::get(handle, "qwen_drive_prefill_scene_cache");
+    auto restore = c10::make_scope_exit([] { drive_cache_target = nullptr; });
+    (void)rpu_qwen3_5_forward(handle, hidden, keys, values, gdn, conv,
+                             std::nullopt, 0, true, 0, descriptor);
+}
+
+TORCH_LIBRARY_FRAGMENT(rpu, m) {
+    m.def("qwen_drive_prefill_scene_cache(int handle, Tensor hidden, Tensor(a!)[] keys, Tensor(b!)[] values, Tensor(c!)[] gdn, Tensor(d!)[] conv, int[] descriptor) -> ()",
+          TORCH_FN(qwen_drive_prefill_scene_cache));
 }
 
 at::Tensor rpu_qwen3_5_action_forward(

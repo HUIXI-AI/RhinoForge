@@ -1691,7 +1691,7 @@ def _qwen35_debug_prefill_cache(st):
     return debug_cache
 
 
-def _prepare_qwen35_prefill_capture(st, *, seq_len, real_len, planned_chunk_size, plan):
+def _prepare_qwen35_prefill_capture(st, *, seq_len, real_len, planned_chunk_size, plan, drive_cache_only=False):
     """Validate READY and retire stale RoPE users before any native mutation.
 
     Normal and debug graphs share native prefill cos/sin backing. A physical
@@ -1709,7 +1709,7 @@ def _prepare_qwen35_prefill_capture(st, *, seq_len, real_len, planned_chunk_size
     sig_attr = "prefill_debug_graph_sig" if debug else "prefill_graph_sig"
     family = "qwen3_5" if getattr(st, "public_retained_prefill", False) else "g05_qwen3_5"
     sig = _rb.graph.GraphSignature(
-        op_id=f"rpu_{family}_prefill" + ("_debug" if debug else ""),
+        op_id=f"rpu_{family}_prefill" + ("_cache_only" if drive_cache_only else "") + ("_debug" if debug else ""),
         shapes=[seq_len, st.hidden_size],
         dyn_dims=[st.num_layers, real_len, planned_chunk_size,
                   int(getattr(st, "execution_generation", 0)), *plan.graph_key_words()],
@@ -1911,7 +1911,7 @@ def _plan_qwen3_5_decode(text_model):
 
 def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
                      position_ids=None, multimodal_prefill=False,
-                     preflight_plan=None, _private_cpu_prefill=False, _drive_real_len=None):
+                     preflight_plan=None, _private_cpu_prefill=False, _drive_real_len=None, _drive_cache_only=False):
     """Drive the device text decoder for one forward and return the raw output.
 
     ``hidden`` is the already-embedded [B, seq, hidden] input (the orchestration
@@ -1973,10 +1973,12 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
                 dim=1)
             seq_len = pad_len
     is_prefill = seq_len > 1
+    if _drive_cache_only and (not is_prefill or not multimodal_prefill or cache.position != 0):
+        raise ValueError("Drive cache-only execution requires a fresh image prefill")
     if is_prefill:
         prefill_ctx = _prepare_qwen35_prefill_capture(
             st, seq_len=seq_len, real_len=real_len,
-            planned_chunk_size=planned_chunk_size, plan=prefill_plan_result)
+            planned_chunk_size=planned_chunk_size, plan=prefill_plan_result, drive_cache_only=_drive_cache_only)
         # Private plain-text gather stays on CPU through mandatory padding.
         # Publish the complete fresh input once, before entering capture.
         if (_private_cpu_prefill and not multimodal_prefill
@@ -2021,11 +2023,16 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
             dtypes=[torch.float16],
         ))
     with ctx:
-        out = torch.ops.rpu.qwen3_5_forward(
-            handle, hidden, cache.k_caches, cache.v_caches,
-            cache.gdn_states, cache.conv_states,
-            attention_mask, cache.position, True,
-            0, planned_stage_descriptor)
+        if _drive_cache_only:
+            torch.ops.rpu.qwen_drive_prefill_scene_cache(
+                handle, hidden, cache.k_caches, cache.v_caches,
+                cache.gdn_states, cache.conv_states, planned_stage_descriptor)
+        else:
+            out = torch.ops.rpu.qwen3_5_forward(
+                handle, hidden, cache.k_caches, cache.v_caches,
+                cache.gdn_states, cache.conv_states,
+                attention_mask, cache.position, True,
+                0, planned_stage_descriptor)
     st.has_dispatched = True
     if is_prefill:
         resolved = int(torch.ops.rpu.qwen3_5_get_resolved_chunk_size(handle))
@@ -2067,6 +2074,8 @@ def run_qwen3_5_text(text_model, hidden, cache, *, attention_mask=None,
     # off `out` (batch=1 ⇒ the narrow view is contiguous). The GDN carried states already
     # reflect real_len (build_gdn zeroed the pad tokens via set_valid_prefill_len).
     cache.update_position(real_len)
+    if _drive_cache_only:
+        return None
     if real_len != seq_len:
         out = out[:, :real_len]
     return out

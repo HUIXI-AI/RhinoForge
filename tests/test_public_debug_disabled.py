@@ -46,6 +46,13 @@ def test_text_prefill_keeps_retained_owner_with_debug_disabled(monkeypatch):
     assert calls == [("capture", "rpu_qwen3_5_prefill")]
     assert state.prefill_graph_cache is retained
 
+    with text._prepare_qwen35_prefill_capture(
+        state, seq_len=32, real_len=32, planned_chunk_size=32, plan=plan,
+        drive_cache_only=True,
+    ):
+        pass
+    assert calls[-1] == ("capture", "rpu_qwen3_5_prefill_cache_only")
+
 
 @pytest.mark.parametrize("graph_disabled", [False, True])
 def test_vision_planning_preserves_explicit_graph_mode_with_debug_disabled(monkeypatch, graph_disabled):

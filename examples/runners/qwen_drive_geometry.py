@@ -1,6 +1,4 @@
 """Prepare the seven additional inputs of the 200x200 eight-camera REF per calibration."""
-from copy import copy
-
 import torch
 
 from scripts.qwen_drive.voxel_pool import voxel_tables
@@ -37,18 +35,15 @@ def geometry(bev, meta):
         matrix = torch.as_tensor(meta[name])
         if matrix.shape != (8, 4, 4) or not torch.isfinite(matrix).all():
             raise ValueError(f"Invalid {name} calibration")
-    view = copy(bev.view_trans)
+    view = bev.view_trans
     if tuple(view.voxel_shape) != (200, 200, 16):
         raise ValueError("Expected original view transform")
-    dx, dy, dz = view.voxel_size
-    view.voxel_size = (dx, dy, dz)
-    view.voxel_shape = (BEV_GRID, BEV_GRID, 16)
     cameras = dict(meta, lidar2img=view._format_lidar2img(meta["lidar2img"][None]))
     coords, valid = view.coord_preparing([cameras])
     if valid.numel() != 8 * 118 * 32 * 56 or not valid.any():
         raise ValueError("Unexpected or empty BEV depth grid")
     points = valid.flatten().nonzero().flatten()
-    _, x, y, z = coords.reshape(-1, 4)[points].long().unbind(1)
+    _, x, y, z = coords.reshape(-1, 4)[points].int().unbind(1)
     pixels = 32 * 56
     sources = (points // (118 * pixels)) * pixels + points % pixels
     dest = (x * BEV_GRID + y) * 16 + z

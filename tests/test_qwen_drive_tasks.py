@@ -75,6 +75,25 @@ def test_planner_condition_groups_different_weights_in_order():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_device_mlp"),
+                    reason="requires the native Planner MLP")
+def test_planner_query_mlp_preserves_all_50_rows():
+    rng = torch.Generator().manual_seed(627)
+
+    def tensor(*shape):
+        return torch.randn(shape, generator=rng).mul_(0.02).half()
+
+    x = tensor(50, 7168).to("rpu")
+    first, second = [transform_linear_weight(tensor(1024, width), 1).to("rpu")
+                     for width in (7168, 1024)]
+    b0, b1 = (tensor(1024).to("rpu") for _ in range(2))
+    linear = torch.ops.rpu.linear_with_accumulation
+    hidden = torch.nn.functional.silu(linear(x, first, b0, 1, 8, True))
+    expected = linear(hidden, second, b1, 1, 8, True)
+    actual = torch.ops.rpu.qwen_drive_planner_device_mlp(x, first, second, b0, b1)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_resident_prefix"),
                     reason="requires the native Resident Planner graph")
 def test_planner_resident_prefix_preserves_identity_residual_across_steps():
@@ -98,6 +117,30 @@ def test_planner_resident_prefix_preserves_identity_residual_across_steps():
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_fourier"),
+                    reason="requires the native full-device Planner")
+def test_planner_step_graph_matches_fresh_steps_with_changing_inputs():
+    rng = torch.Generator().manual_seed(67)
+    def device(*shape):
+        return torch.randn(shape, generator=rng).mul_(0.01).half().to("rpu")
+
+    weights = [device(*shape) for shape in (
+        (12288, 1024), (1024, 4096), (7168, 1024), (1024, 3584))] * 32
+    keys, values = ([device(1, 4, 1, 16, 8, 16, 16)] * 32 for _ in range(2))
+    params, modulation = device(32, 2560), device(32, 3, 6144)
+    cos, sin, out_w, out_p = device(50, 32), device(50, 32), device(128, 1024), device(1152)
+    graph = torch.classes.rpu.QwenDrivePlannerStep(
+        weights, params, cos, sin, keys, values, 7, 1e-6, out_w, out_p)
+    with torch.inference_mode():
+        for step, gain in enumerate((0.1, 0.5, 1.0)):
+            hidden, points = device(50, 1024), device(50, 16)
+            reference = torch.ops.rpu.qwen_drive_planner_resident_prefix(
+                hidden, weights, params, modulation, cos, sin, keys, values, 7, 1e-6,
+                out_w, out_p, points, gain, step)
+            actual = graph.run(hidden, modulation, points, step, gain)
+            torch.testing.assert_close(actual.cpu(), reference.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_gather_text"),
                     reason="requires native Direct Planner token embedding")
 def test_drive_device_embedding_preserves_text_rows_across_image_gaps():
@@ -108,6 +151,49 @@ def test_drive_device_embedding_preserves_text_rows_across_image_gaps():
     text = ids != 255
     actual = torch.ops.rpu.qwen_drive_gather_text(vocab.to("rpu"), ids, 255).cpu()
     torch.testing.assert_close(actual[text], vocab[ids[text]], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_resident_prefix"),
+                    reason="requires the RPU tensor bridge")
+def test_planner_strided_copy_reads_latest_device_coordinates():
+    rng = torch.Generator().manual_seed(42)
+    for _ in range(3):
+        raw = torch.randn(50, 16, generator=rng).half()
+        expected = raw * 2
+        src = raw.to("rpu") * 2
+        packed = src[:, :3].contiguous()
+        torch.testing.assert_close(packed.cpu(), expected[:, :3], rtol=0, atol=0)
+        dst = raw.to("rpu") * -2
+        dst[:, 1:4].copy_(packed)
+        expected_dst = raw * -2
+        expected_dst[:, 1:4] = expected[:, :3]
+        torch.testing.assert_close(dst.cpu(), expected_dst, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_fourier"),
+                    reason="requires native waypoint Fourier features")
+def test_planner_fourier_keeps_sine_and_cosine_together_for_each_coordinate():
+    rng = torch.Generator().manual_seed(42)
+    frequencies = torch.logspace(0, 2, steps=16).mul(2 * torch.pi).half()
+    device_freq = frequencies.to("rpu")
+    for _ in range(3):
+        rows = torch.randn(50, 16, generator=rng).half()
+        angles = (rows[:, :3].reshape(150, 1) * frequencies).to("rpu")
+        expected = torch.cat((angles.sin().cpu(), angles.cos().cpu()), dim=-1).reshape(1, 50, 96)
+        actual = torch.ops.rpu.qwen_drive_planner_fourier(rows.to("rpu"), device_freq)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_pad_noise"),
+                    reason="requires RPU waypoint noise packing")
+def test_planner_noise_preserves_all_coordinates_on_reuse():
+    rng = torch.Generator().manual_seed(42)
+    for scale in (1.0, 0.5, 1.0):
+        source = torch.randn(1, 50, 3, generator=rng)
+        expected = torch.nn.functional.pad(source[0].half() * scale, (0, 13))
+        for noise in (source, source.half().to("rpu") * 1.0):
+            actual = torch.ops.rpu.qwen_drive_planner_pad_noise(noise, scale)
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not hasattr(torch.ops.rpu, "qwen_drive_planner_trajectory_units"),
@@ -541,6 +627,12 @@ def test_bev_geometry_padding_and_capacity():
     start = BUCKET_ROWS[0]
     assert points[start:start + 2].tolist() == [1, 1792]
     assert sources[start:start + 2].tolist() == [1, 0]
+    # Interleaved destinations retain point order, including a partially filled width-4 row.
+    points, sources, rows = voxel_tables(np.arange(6), np.arange(10, 16), np.array([8, 2, 8, 3, 8, 2]))
+    assert rows[[3, 2, 8]].tolist() == [0, BUCKET_ROWS[0], sum(BUCKET_ROWS[:2])]
+    start = BUCKET_ROWS[0] + 2 * BUCKET_ROWS[1]
+    assert points[start:start + 4].tolist() == [0, 2, 4, 0]
+    assert sources[start:start + 4].tolist() == [10, 12, 14, 1]
     too_many = np.zeros((1 << (len(BUCKET_ROWS) - 1)) + 1, np.int32)
     with pytest.raises(ValueError, match="exceeds"):
         voxel_tables(too_many, too_many, too_many)

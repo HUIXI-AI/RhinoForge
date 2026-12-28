@@ -2,6 +2,8 @@
 #include "rpu_spm_allocator.h"
 
 #include <torch/library.h>
+#include <torch/custom_class.h>
+#include <mutex>
 #include <cmath>
 
 namespace {
@@ -66,6 +68,77 @@ static at::Tensor qwen_drive_planner_trajectory_units(
   return output;
 }
 
+static at::Tensor qwen_drive_planner_pad_noise(const at::Tensor& noise, double scale) {
+  constexpr int rows = 50, dims = 3, padded = 16;
+  TORCH_CHECK(!RpuKernelGraph::has_active() && noise.is_contiguous() &&
+                  (noise.device().is_cpu() || noise.device().type() == at::kPrivateUse1) &&
+                  (noise.scalar_type() == at::kHalf || noise.scalar_type() == at::kFloat) &&
+                  noise.sizes() == at::IntArrayRef({1, rows, dims}) && std::isfinite(scale),
+              "Expected one contiguous 50-waypoint noise tensor and finite scale");
+  // Upload the 150 coordinates into a whole number of 16-byte DMA bursts.
+  auto options = noise.options().device(at::kPrivateUse1).dtype(at::kHalf);
+  constexpr int transfer = (rows * dims + 7) / 8 * 8;
+  auto staging = at::empty({transfer}, options);
+  staging.narrow(0, 0, rows * dims).copy_(noise.view({-1}));
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  SpmAllocator::ScopedTemporary scratch;
+  const auto src = SPM_ALLOC.alloc_temporary(transfer * sizeof(c10::Half));
+  const auto dst = SPM_ALLOC.alloc_temporary(rows * padded * sizeof(c10::Half));
+  auto output = at::empty({rows, padded}, options);
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    graph.keep_alive(staging);
+    graph.keep_alive(output);
+    rpu_launch_ddr_broadcast_spm_dma(staging, 0, transfer, SPM_ALLOC.addr(0, src), 1);
+    rpu_launch_pad_channel_spm(src, dst, rows, dims, 0, padded - dims, 1);
+    if (scale != 1.0)
+      rpu_launch_eltwise_binary_scalar_spm_kernel(SPM_ALLOC.addr(0, dst), c10::Half(scale),
+          SPM_ALLOC.addr(0, dst), rows * padded, ValuOpType::MUL, 1);
+    rpu_launch_spm_copy_ddr_dma(SPM_ALLOC.addr(0, dst), output, 0, output.numel());
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  return output;
+}
+
+static at::Tensor qwen_drive_planner_fourier(const at::Tensor& points, const at::Tensor& frequencies) {
+  constexpr int rows = 50, width = 16, coords = 3 * rows, count = coords * width;
+  TORCH_CHECK(!RpuKernelGraph::has_active() && points.device().type() == at::kPrivateUse1 &&
+                  points.device() == frequencies.device() && points.scalar_type() == at::kHalf &&
+                  frequencies.scalar_type() == at::kHalf && points.is_contiguous() &&
+                  frequencies.is_contiguous() && points.sizes() == at::IntArrayRef({rows, width}) &&
+                  frequencies.sizes() == at::IntArrayRef({width}), "Invalid Planner Fourier inputs");
+  if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+  SpmAllocator::ScopedTemporary scratch;
+  auto spm = [](int n) { return SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(n * sizeof(c10::Half))); };
+  const auto freq = spm(width), xyz = spm(coords), angles = spm(count);
+  const auto planes = spm(2 * count), interleaved = spm(2 * count);
+  auto output = at::empty({1, rows, 6 * width}, points.options());
+  RpuKernelGraph graph;
+  graph.begin();
+  try {
+    for (const auto& owner : {points, frequencies, output}) graph.keep_alive(owner);
+    rpu_launch_ddr_broadcast_spm_dma(points, 0, points.numel(), planes, 1);
+    rpu_launch_ddr_broadcast_spm_dma(frequencies, 0, width, freq, 1);
+    rpu_launch_slice_spm_kernel(planes, xyz, {rows, width}, {rows, 3}, {0, 0}, 1, true);
+    rpu_launch_tile_spm_kernel(xyz, angles, coords, 1, 1, 1, 1, width);
+    rpu_launch_eltwise_binary_1xC_NxC_spm_kernel(freq, angles, angles, coords, width,
+                                                   c10::Half(1), ValuOpType::MUL, false, 1);
+    rpu_launch_eltwise_unary_spm_kernel(angles, planes, count, ValuOpType::SIN, GeluMode::NONE, 1);
+    rpu_launch_eltwise_unary_spm_kernel(angles, planes + count * sizeof(c10::Half), count, ValuOpType::COS, GeluMode::NONE, 1);
+    rpu_launch_permute4d_0213_spm_kernel(planes, interleaved, 1, 2, coords, width, 1);
+    rpu_launch_spm_copy_ddr_dma(interleaved, output, 0, 2 * count);
+    graph.end();
+  } catch (...) {
+    graph.abort();
+    throw;
+  }
+  return output;
+}
+
 static at::Tensor qwen_drive_planner_device_mlp(
     const at::Tensor& input, const at::Tensor& first, const at::Tensor& second,
     const at::Tensor& first_bias, const at::Tensor& second_bias) {
@@ -90,7 +163,10 @@ static at::Tensor qwen_drive_planner_device_mlp(
   auto spm = [](int64_t elems) {
     return SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(elems * sizeof(c10::Half)));
   };
-  const auto tile = std::min(tile_rows, rows);
+  // Reuse each weight across all waypoint rows when their activations fit together.
+  auto bytes = [](int64_t elems) { return Align(elems * sizeof(c10::Half), SpmAllocator::ALIGN); };
+  const size_t full_bytes = bytes(rows * width) + bytes(rows * h) + bytes(rows * h / cores) + 2 * bytes(h);
+  const auto tile = full_bytes <= SPM_ALLOC.free_space() ? rows : std::min(tile_rows, rows);
   const auto input_spm = spm(tile * width), hidden_spm = spm(tile * h);
   const auto shard = spm(tile * h / cores), bias0 = spm(h), bias1 = spm(h);
   auto output = at::empty({rows, h}, input.options());
@@ -177,12 +253,13 @@ static at::Tensor qwen_drive_planner_device_condition(
   return output;
 }
 
-static at::Tensor qwen_drive_planner_resident_prefix(
+static at::Tensor run_planner_prefix(
     const at::Tensor& input, at::TensorList weights, const at::Tensor& parameters,
     const at::Tensor& modulation, const at::Tensor& cos, const at::Tensor& sin,
     at::TensorList keys, at::TensorList values, int64_t prefix, double epsilon,
     const c10::optional<at::Tensor>& out_weight, const c10::optional<at::Tensor>& out_params,
-    const c10::optional<at::Tensor>& waypoints, double gain, int64_t step) {
+    const c10::optional<at::Tensor>& waypoints, double gain, int64_t step,
+    RpuKernelGraph* retained = nullptr, const at::Tensor& pinned_output = {}) {
   constexpr int64_t m = 50, h = 1024, d = 256, cores = 8, a = 2 * d, f = 448;
   constexpr int64_t p = 2 * h + 2 * d, c = 6 * h, fused_qkv = 2 * a + 2 * d;
   const int64_t layers = keys.size();
@@ -238,7 +315,7 @@ static at::Tensor qwen_drive_planner_resident_prefix(
   auto absolute = [](uint32_t offset) { return SPM_ALLOC.addr(0, offset); };
   const auto state = absolute(allocate(m * h)), affine = absolute(allocate(c)), gamma = absolute(allocate(p));
   const auto projected = absolute(allocate(m * h / cores));
-  const auto output = at::empty({m, full ? 16 : h}, input.options());
+  const auto output = retained ? pinned_output : at::empty({m, full ? 16 : h}, input.options());
   auto rms = [&](uint32_t x, uint32_t y, uint32_t scale, int64_t n, int64_t width) {
     rpu_launch_rmsnorm_spm_kernel(x, y, scale, n, width, epsilon, RpuRmsNormSpmRoute::NEWTON, cores);
   };
@@ -281,9 +358,23 @@ static at::Tensor qwen_drive_planner_resident_prefix(
   };
   const auto plan = rpu_resolve_kvinsert_segment_plan_auto(prefix, m, m, cores, cores, d,
       KV_INSERT_CAP_V2 | KV_INSERT_CAP_V16 | KV_INSERT_CAP_HYBRID2 | KV_INSERT_CAP_HYBRID3);
-  RpuKernelGraph graph;
-  graph.begin();
+  RpuKernelGraph fresh;
+  auto& graph = retained ? *retained : fresh;
+  if (retained) {
+    GraphSignature signature;
+    signature.op_id_str = "qwen_drive_planner_step";
+    signature.op_id = 1;
+    signature.shapes = {layers, prefix, state, affine, gamma, projected};
+    graph.begin(signature);
+  } else {
+    graph.begin();
+  }
   try {
+    if (retained && graph.state() == RpuKernelGraph::State::REPLAYING) {
+      graph.skip_op_stream_for_fast_replay();
+      graph.end();
+      return output;
+    }
     for (const auto& owner : {input, parameters, modulation, cos, sin, output}) graph.keep_alive(owner);
     for (const auto& owner : weights) graph.keep_alive(owner);
     for (const auto& owner : keys) graph.keep_alive(owner);
@@ -382,9 +473,117 @@ static at::Tensor qwen_drive_planner_resident_prefix(
   }
   return output;
 }
+static at::Tensor qwen_drive_planner_resident_prefix(
+    const at::Tensor& input, at::TensorList weights, const at::Tensor& parameters,
+    const at::Tensor& modulation, const at::Tensor& cos, const at::Tensor& sin,
+    at::TensorList keys, at::TensorList values, int64_t prefix, double epsilon,
+    const c10::optional<at::Tensor>& out_weight, const c10::optional<at::Tensor>& out_params,
+    const c10::optional<at::Tensor>& waypoints, double gain, int64_t step) {
+  return run_planner_prefix(input, weights, parameters, modulation, cos, sin, keys, values,
+                            prefix, epsilon, out_weight, out_params, waypoints, gain, step);
+}
+
+class DrivePlannerStep final : public torch::CustomClassHolder {
+ public:
+  DrivePlannerStep(std::vector<at::Tensor> weights, at::Tensor parameters,
+                   at::Tensor cos, at::Tensor sin, std::vector<at::Tensor> keys,
+                   std::vector<at::Tensor> values, int64_t prefix, double epsilon,
+                   at::Tensor out_weight, at::Tensor out_params)
+      : weights_(std::move(weights)), parameters_(std::move(parameters)),
+        cos_(std::move(cos)), sin_(std::move(sin)), keys_(std::move(keys)),
+        values_(std::move(values)), prefix_(prefix), epsilon_(epsilon),
+        out_weight_(std::move(out_weight)), out_params_(std::move(out_params)) {
+    TORCH_CHECK(cos_.device().type() == at::kPrivateUse1 && cos_.scalar_type() == at::kHalf,
+                "Planner replay requires FP16 RPU operands");
+    hidden_ = at::empty({50, 1024}, cos_.options());
+    affine_ = at::empty({32, 1, 6144}, cos_.options());
+    endpoint_ = at::empty({50, 16}, cos_.options());
+  }
+
+  at::Tensor run(const at::Tensor& hidden, const at::Tensor& modulation,
+                 const at::Tensor& waypoints, int64_t step, double gain) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    TORCH_CHECK(!RpuKernelGraph::has_active() && hidden.sizes() == hidden_.sizes() &&
+                waypoints.sizes() == endpoint_.sizes() && modulation.dim() == 3 &&
+                modulation.size(0) == 32 && modulation.size(2) == 6144 &&
+                step >= 0 && step < modulation.size(1) && std::isfinite(gain) && gain > 0,
+                "Invalid Planner replay step");
+    for (const auto& operand : {hidden, modulation, waypoints}) {
+      TORCH_CHECK(operand.device() == cos_.device() && operand.scalar_type() == at::kHalf &&
+                  operand.is_contiguous(), "Planner replay expects contiguous FP16 device inputs");
+    }
+
+    // Only these two inputs change between steps. All recorded DDR operands belong to this request.
+    if (!SPM_ALLOC.is_initialized()) SPM_ALLOC.init();
+    {
+      SpmAllocator::ScopedTemporary scratch;
+      const auto tmp = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(hidden_.nbytes()));
+      RpuKernelGraph stage;
+      stage.begin();
+      try {
+        rpu_launch_ddr_broadcast_spm_dma(hidden, 0, hidden.numel(), tmp, 1);
+        rpu_launch_spm_copy_ddr_dma(tmp, hidden_, 0, hidden.numel());
+        for (int layer = 0; layer < 32; ++layer) {
+          const auto offset = (layer * modulation.size(1) + step) * 6144;
+          rpu_launch_ddr_broadcast_spm_dma(modulation, offset, 6144, tmp, 1);
+          rpu_launch_spm_copy_ddr_dma(tmp, affine_, layer * 6144, 6144);
+        }
+        stage.end();
+      } catch (...) {
+        stage.abort();
+        throw;
+      }
+    }
+    run_planner_prefix(hidden_, weights_, parameters_, affine_, cos_, sin_, keys_, values_,
+                       prefix_, epsilon_, out_weight_, out_params_, endpoint_, 1., 0,
+                       &graph_, endpoint_);
+    // The last step publishes the endpoint directly, preserving the original FP16 rounding.
+    const auto count = endpoint_.numel();
+    auto result = at::empty_like(endpoint_);
+    SpmAllocator::ScopedTemporary scratch;
+    const auto update = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(endpoint_.nbytes()));
+    RpuKernelGraph euler;
+    euler.begin();
+    try {
+      rpu_launch_ddr_broadcast_spm_dma(endpoint_, 0, count, update, 1);
+      if (c10::Half(gain) != c10::Half(1)) {
+        const auto current = SPM_ALLOC.addr(0, SPM_ALLOC.alloc_temporary(endpoint_.nbytes()));
+        rpu_launch_ddr_broadcast_spm_dma(waypoints, 0, count, current, 1);
+        rpu_launch_eltwise_sub_spm_kernel(update, current, update, count, 1);
+        rpu_launch_eltwise_binary_scalar_spm_kernel(update, c10::Half(gain), update, count,
+                                                   ValuOpType::MUL, 1);
+        rpu_launch_eltwise_add_spm_kernel(current, update, update, count, 1);
+      }
+      rpu_launch_spm_copy_ddr_dma(update, result, 0, count);
+      euler.end();
+    } catch (...) {
+      euler.abort();
+      throw;
+    }
+    return result;
+  }
+
+ private:
+  std::vector<at::Tensor> weights_;
+  at::Tensor parameters_, cos_, sin_;
+  std::vector<at::Tensor> keys_, values_;
+  int64_t prefix_;
+  double epsilon_;
+  at::Tensor out_weight_, out_params_, hidden_, affine_, endpoint_;
+  std::mutex mutex_;
+  RpuKernelGraph graph_;
+};
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(rpu, m) {
+  m.class_<DrivePlannerStep>("QwenDrivePlannerStep")
+      .def(torch::init<std::vector<at::Tensor>, at::Tensor, at::Tensor, at::Tensor,
+                       std::vector<at::Tensor>, std::vector<at::Tensor>, int64_t, double,
+                       at::Tensor, at::Tensor>())
+      .def("run", &DrivePlannerStep::run);
+  m.def("qwen_drive_planner_fourier(Tensor points, Tensor frequencies) -> Tensor", TORCH_FN(qwen_drive_planner_fourier));
+  m.def("qwen_drive_planner_pad_noise(Tensor noise, float scale=1.) -> Tensor", TORCH_FN(qwen_drive_planner_pad_noise));
   m.def("qwen_drive_planner_trajectory_units(Tensor poses, Tensor parameters, bool normalize_history) -> Tensor",
         TORCH_FN(qwen_drive_planner_trajectory_units));
   m.def("qwen_drive_planner_device_mlp(Tensor input, Tensor first, Tensor second, Tensor first_bias, Tensor second_bias) -> Tensor",

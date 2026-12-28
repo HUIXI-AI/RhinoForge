@@ -121,7 +121,8 @@ def main():
                         help="Save inputs for the standalone pixel REF instead of CPU decoding")
     parser.add_argument("--matting-size", type=int, nargs=2, metavar=("W", "H"), default=(448, 320))
     parser.add_argument("--synthetic", action="store_true")
-    parser.add_argument("--optimized", action="store_true")
+    parser.add_argument("--optimized", action=argparse.BooleanOptionalAction,
+                        help="Fuse vision mergers and use mapped greedy picks (default for 2B FP16 on RPU)")
     text = parser.add_mutually_exclusive_group()
     text.add_argument("--text-w4", action="store_true", help="Use grouped INT4 text with INT8 head")
     text.add_argument("--text-w8", action="store_true",
@@ -136,6 +137,11 @@ def main():
         parser.error("Quantized text requires RPU")
     if args.optimized and (args.device != "rpu" or args.synthetic):
         parser.error("--optimized requires the original weights on RPU")
+    if args.optimized is None:
+        args.optimized = False
+        if args.device == "rpu" and not (args.synthetic or args.text_w8 or args.text_w4):
+            config = AutoConfig.from_pretrained(args.checkpoint, local_files_only=True)
+            args.optimized = config.text_config.hidden_size == 2048
     args.output.mkdir(exist_ok=False)
     dtype = torch.float16
     start = time.perf_counter()

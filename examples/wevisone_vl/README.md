@@ -14,7 +14,7 @@
 | 640×480 | `[1,30,40]` | 1,200 | 超出主干入口限制，也没有对应 REF |
 
 - **原图**可以来自其他分辨率。优先在调用前等比缩放至已有档位，比例不一致时可补边。保存缩放和补边参数，输出后先去掉补边，再把掩码、框坐标映射回原图。当前入口不会自动选最近档或撤销补边。直接拉伸可能改变目标形状。
-- **主干**使用 16×16 Patch，合并前网格为 `(处理后高度 / 16, 处理后宽度 / 16)`。2×2 合并要求网格两边都是正偶数，建议输入两边均对齐到 32 像素。以实际 `inputs.image_grid_thw.tolist()` 为准。[单图编码入口](../../python/rpu_backend/adapters/wevisone_vl/pipeline.py)每次最多接收 784 个 Patch、512 个图文 token，抠图第二次编码也受此限制。启用 WeVisOne 视觉融合时另有两档网格检查。纯检测无需像素 REF，仍受主干限制。
+- **主干**使用 16×16 Patch，合并前网格为 `(处理后高度 / 16, 处理后宽度 / 16)`。2×2 合并要求网格两边都是正偶数，建议输入两边均对齐到 32 像素。以实际 `inputs.image_grid_thw.tolist()` 为准。[单图编码入口](../../python/rpu_backend/adapters/wevisone_vl/pipeline.py)每次最多接收 784 个 Patch、512 个图文 token，抠图第二次编码也受此限制。2B FP16 默认开启视觉融合，检测和抠图都限表中前两档网格。纯检测无需像素 REF，若需尝试主干范围内的其他网格，加载时传入 `optimized=False`。关闭融合不会增加像素 REF 档位。
 - **像素解码**当前限单图单目标。四层视觉特征必须匹配同一网格。缺档时会报错，不自动切换到 CPU。内部 RGB 和原生 Alpha 固定为 1024×1024。
 - **只改变输出尺寸无需重新编译。** 例如同一份 448×320 输入可用 `20x28` 档恢复出 896×640 Alpha。独立脚本使用 `--output-hw 640 896`（高、宽），`WeVisOneVL.predict` 默认返回传入图片的尺寸。放大输出不会增加视觉输入的细节。
 
@@ -32,6 +32,21 @@
 使用腾讯 WeVisOne-VL-4B 官方版本 `6b44a45873b4bbc7dca383922504430dc60eca23`，以 FP16 运行主干。输入 `seabreeze.jpg`（448×320），请求抠出人物。模型生成目标框和 `<OBJ>` 后，20×28 REF 生成透明度遮罩。连续四次的遮罩逐像素一致，按 0.5 二值化后前景均为 38,200 像素。腾讯官方 CPU FP32 实现在同一张图上生成相同目标框，端到端遮罩 IoU 为 99.93%，Alpha 平均绝对误差为 0.000250。
 
 ## 2B 正式模型端到端性能（R1 八核）
+
+### FP16 单图入口
+
+在 R1 八核、SDK 08L、Launch 1.2.0、PyTorch 2.10.0 和 Transformers 5.3.0 上，使用合并扩展包和官方 2B 权重。按下方示例创建一次 `WeVisOneVL`，每个场景预热 2 次，再调用 5 次，每列取中位数，单位为毫秒。
+
+| 场景 | 输入（宽×高） | 输出 token | TTFT | TPOT | REF 含缩放 | predict 总耗时 |
+|---|---|---:|---:|---:|---:|---:|
+| 客厅检测 | 448×448 | 61 | 100.0 | 27.31 | — | 1738.9 |
+| 人物抠图 | 448×320 | 11 | 94.1 | 26.67 | 338.2 | 810.2 |
+
+计时从传入已缩放的 RGB 图片和提示词开始，到 `predict` 返回文本或 Alpha 为止，不含模型加载、读图、外部缩放和写盘。TTFT 计至首个 token 选出，TPOT 包含后续选词和结束符。抠图总耗时包含第二次图文前向、特征整理、REF 和 Alpha 尺寸恢复，直接在同一进程计时。
+
+两张样例分别有 40/61 和 10/11 步直接采用映射选词结果。与关闭优化相比，检测仍返回 7 个框，仅沙发左边界变化 1/1000。人物框一致，Alpha 按 0.5 二值化后的掩码 IoU 为 99.96%。这是两条执行路径的一致性对比，未使用人工标注。
+
+### 不同精度对比（含读图，抠图分段计时）
 
 使用[腾讯 WeVisOne-VL-2B 官方权重](https://huggingface.co/tencent/WeVisOne-VL-2B/tree/fcf8c8ca7fa481b514005ef591c8b72bed39618a)，已校验主干和像素解码器 SHA-256。以 RhinoForge `10e2196` 的配置测试。视觉及激活保持 FP16，量化在加载时进行。开启视觉融合、图重放和贪心选词，重复惩罚 1.05。每步把模型选出的 token 送入下一步，全部请求都生成结束符。使用模型生成的框和 OBJ 特征抠图。
 
@@ -53,7 +68,7 @@
 - 客厅检测使用 `livingroom.jpg`，448×448，输入 237 个 token。端到端直接计时到检测框解析完成。两档 INT8 的输出文本相同，和 FP16 相比框坐标最大偏差为归一化坐标的 2/1000。
 - 人物抠图使用 `seabreeze.jpg`，448×320，输入 179 个 token。文本结束后还需重新编码、第二次图文前向、特征读回及整理。20×28 REF 在独立进程接收本档最后一次请求的特征，输出原生 Alpha，再由 CPU 恢复到 448×320。**≈ 表示分段实测相加**，取读图至 REF 输入就绪的中位数加像素阶段中位数，不含进程间交接和 REF 初始化。
 - 以 FP16 主干配相同 REF 的掩码为对照，Alpha 阈值 0.5 时，INT8 / FP16、INT8 / INT8、INT4 / INT8 的掩码 IoU 分别为 99.85%、99.83%、99.01%。每种配置的四次生成文本均一致。这里衡量的是单张图片上的输出差异，未使用人工标注，也未评估整套数据集精度。
-- 独立 REF 进程退出时仍报告一个未释放的 `bufModule`，尚未验证长期运行的资源占用。
+- 使用 REF 的进程退出时仍报告一个未释放的 `bufModule`，尚未验证长期运行的资源占用。
 
 ## 安装 2B 和 4B 合并扩展包
 
@@ -125,7 +140,9 @@ sha256sum WeVisOne-VL-r1-extension.tar.gz > WeVisOne-VL-r1-extension.tar.gz.sha2
 
 ### 推理
 
-2B 的 [验证脚本](verify_wevisone_r1.py) 在 `--device rpu` 下默认使用 FP16。仅量化文本主干用 `--text-w8`，同时量化输出头用 `--text-w8 --head-w8`，INT4 主干搭配 INT8 输出头用 `--text-w4`。视觉编码器、词嵌入和激活保留 FP16。输出头补齐至 152,704 行，生成只使用前 152,680 列。
+2B 的[验证脚本](verify_wevisone_r1.py) 在 `--device rpu` 下默认使用 FP16，自动开启与单图入口相同的优化。输出摘要中应有 `"optimized": true`。可用 `--no-optimized` 关闭两项优化做对照。量化配置需显式加 `--optimized` 才会开启这两项优化。
+
+仅量化文本主干用 `--text-w8`，同时量化输出头用 `--text-w8 --head-w8`，INT4 主干搭配 INT8 输出头用 `--text-w4`。视觉编码器、词嵌入和激活保留 FP16。输出头补齐至 152,704 行，生成只使用前 152,680 列。
 
 在 RhinoForge 环境将 `CHECKPOINT` 设置为要使用的模型目录。示例图的 `--matting-size` 按宽、高传入，448×320 对应 20×28，448×448 对应 28×28。加上 `--export-pixel-inputs` 后跳过 CPU 像素解码，保存固定框的输入。有单个生成框时另存 `generated-pixel.npz`。特征文件只用于本地验证。
 
@@ -148,6 +165,10 @@ WeVisOne Python 模块（提交 `80ecbdddb9526727c312f2c837d97e0ddf04e01f`）。
 像素任务还需要与本机 Python 和 R1 匹配的 `py_rrt_engine`。主干使用 Launch 1.2。
 输入为 RGB 单图，像素任务当前限单个目标，视觉网格为 20×28 或 28×28。
 
+**2B 无需额外参数。** `WeVisOneVL` 在加载时将视觉特征合并放入 RPU 执行图，生成时通过 DMA-BUF 映射选词。若候选 token 已出现，仍在 CPU 上计算重复惩罚。返回的 `mapped_pick_steps` 统计直接采用映射结果的次数。4B 的默认配置保持不变。
+
+对照测试时，先关闭当前实例，再用 `WeVisOneVL(checkpoint, refs=refs, optimized=False)` 加载。连续请求应复用同一实例，让执行图和各档 REF 在预热后复用。
+
 ```python
 import os
 from PIL import Image
@@ -157,11 +178,14 @@ from rpu_backend.adapters.wevisone_vl.model import WeVisOneVL
 image = Image.open("person.jpg").convert("RGB").resize((448, 320))
 runner = WeVisOneVL(os.environ["CHECKPOINT"], refs=os.environ["REFS"])
 try:
-    result = runner.predict(image, build_prompt("matting", "person", image_size=image.size), pixels=True)
-    print(result["response"])
+    prompt = build_prompt("matting", "person", image_size=image.size)
+    result = runner.predict(image, prompt, pixels=True)
+    print(result["response"], result["mapped_pick_steps"])
     alpha = result["alpha"]  # [1,1,H,W]，未生成目标框时为 None
 finally:
     runner.close()
 ```
+
+复测上表时，抠图使用 `seabreeze.jpg`。检测将图片换成 `livingroom.jpg`，缩放至 448×448，使用 `build_prompt("detection", ["sofa", "pillow", "coffee table", "lamp"])`，调用 `runner.predict(image, prompt)`。只计时 `predict` 调用，验证脚本的特征导出耗时不等于单图推理耗时。
 
 运行前请确保 `engine/` 所在的文件系统允许加载动态库。

@@ -105,12 +105,13 @@ def ref_inputs(cfg, rgb, maps, query, box):
 
 
 @torch.inference_mode()
-def predict(model, processor, image, prompt, cache, *, pixel_refs=None, max_tokens=96):
+def predict(model, processor, image, prompt, cache, *, pixel_refs=None, max_tokens=96, mapped_pick=False):
     """Return generated text and optional single-object alpha at the input image size."""
     if not 1 <= max_tokens <= 256:
         raise ValueError("max_tokens must be between 1 and 256")
     cache.reset_to_position(0)
-    result = generate(model, encode(processor, image, prompt), processor, cache, max_tokens)
+    result = generate(model, encode(processor, image, prompt), processor, cache, max_tokens,
+                      mapped_pick=mapped_pick)
     if pixel_refs is None:
         return result
     if not parse_seg_boxes(result["response"]):

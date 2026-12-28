@@ -12,7 +12,7 @@ from .profiles import CHECKPOINTS
 
 
 class WeVisOneVL:
-    def __init__(self, checkpoint, *, refs=None):
+    def __init__(self, checkpoint, *, refs=None, optimized=None):
         checkpoint = Path(checkpoint)
         config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
         width = config.text_config.hidden_size
@@ -20,6 +20,7 @@ class WeVisOneVL:
         if (profile is None or config.text_config.vocab_size != 152680
                 or hashlib.sha256((checkpoint / "mask_decoder.pt").read_bytes()).hexdigest() != profile[2]):
             raise ValueError("Expected an official WeVisOne-VL checkpoint and matching mask decoder")
+        self._optimized = width == 2048 if optimized is None else optimized
         self.pixel_refs = PixelRefs(refs, hidden_size=width) if refs is not None else None
         self.processor = AutoProcessor.from_pretrained(
             checkpoint, local_files_only=True, trust_remote_code=False,
@@ -32,6 +33,7 @@ class WeVisOneVL:
         with torch.inference_mode(False):
             self.model = RPUModelForConditionalGeneration.from_pretrained(
                 str(checkpoint), dtype=torch.float16, device="rpu", max_seq_len=768,
+                rpu_execution={"vision": {"rpu_mergers": True}} if self._optimized else None,
                 local_files_only=True, trust_remote_code=False)
         try:
             self.cache = RPUCache.from_model(self.model.model.language_model, max_seq_len=768)
@@ -43,7 +45,8 @@ class WeVisOneVL:
         if pixels and self.pixel_refs is None:
             raise ValueError("Pixel requests require the matching REF package")
         return predict(self.model, self.processor, image, prompt, self.cache,
-                       pixel_refs=self.pixel_refs if pixels else None, max_tokens=max_tokens)
+                       pixel_refs=self.pixel_refs if pixels else None, max_tokens=max_tokens,
+                       mapped_pick=self._optimized)
 
     def close(self):
         try:
